@@ -1,0 +1,879 @@
+"""Hardware probing (GPU/CPU/Host-RAM with cgroup v1 & v2), EvalBatchController, and process runner."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from typing import Any, Callable
+
+from velarun.scheduler.budget import (
+    DEADLINE_EXIT_CODE,
+    EtaOverrunGuard,
+    effective_job_timeout_s,
+    parse_step_hb,
+    should_stop_for_deadline,
+)
+
+OOM_PAT = re.compile(
+    r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDA error: out of memory",
+    re.IGNORECASE,
+)
+FLASH_EVICT_EXIT_CODE = 86
+
+_OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+memory in use", re.IGNORECASE)
+_OOM_ALLOC_RE = re.compile(r"([0-9.]+)\s*(GiB|MiB)\s+already allocated", re.IGNORECASE)
+_OOM_TRIED_RE = re.compile(r"Tried to allocate\s+([0-9.]+)\s*(GiB|MiB)", re.IGNORECASE)
+
+
+def _to_gb(val: str, unit: str) -> float:
+    x = float(val)
+    return x / 1024.0 if unit.lower() == "mib" else x
+
+
+def parse_oom_gb(log_text: str) -> float | None:
+    """Extract estimated VRAM need (GiB) from a PyTorch CUDA OOM traceback."""
+    inuse = [
+        _to_gb(m.group(1), m.group(2))
+        for m in _OOM_INUSE_RE.finditer(log_text)
+    ]
+    if not inuse:
+        inuse = [
+            _to_gb(m.group(1), m.group(2))
+            for m in _OOM_ALLOC_RE.finditer(log_text)
+        ]
+    tried = [
+        _to_gb(m.group(1), m.group(2))
+        for m in _OOM_TRIED_RE.finditer(log_text)
+    ]
+    if not inuse and not tried:
+        return None
+    base = max(inuse) if inuse else 0.0
+    extra = max(tried) if tried else 0.0
+    return round(base + extra, 2)
+
+
+def is_oom_log(log_text: str) -> bool:
+    return bool(OOM_PAT.search(log_text or ""))
+
+
+def gpus() -> list[tuple[int, str, float]]:
+    """Return `[(gpu_idx, gpu_name, total_vram_gb), ...]` respecting `CUDA_VISIBLE_DEVICES`."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return []
+    rows: list[tuple[int, str, float]] = []
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 3:
+            try:
+                rows.append((int(parts[0]), parts[1], round(float(parts[2]) / 1024.0, 2)))
+            except ValueError:
+                continue
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "").strip()
+    if cvd:
+        try:
+            vis = [int(x) for x in cvd.split(",") if x.strip() != ""]
+            filtered = [r for r in rows if r[0] in vis]
+            if filtered:
+                return filtered
+        except ValueError:
+            pass
+    return rows
+
+
+def gpu_used() -> dict[int, float]:
+    """Return `{gpu_idx: used_vram_gb}` via `nvidia-smi`."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return {}
+    res: dict[int, float] = {}
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 2:
+            try:
+                res[int(parts[0])] = round(float(parts[1]) / 1024.0, 3)
+            except ValueError:
+                continue
+    return res
+
+
+def gpu_total() -> dict[int, float]:
+    return {idx: tot for idx, _name, tot in gpus()}
+
+
+def gpu_util() -> dict[int, float]:
+    """Return `{gpu_idx: sm_util_pct}` via `nvidia-smi`."""
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return {}
+    res: dict[int, float] = {}
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 2:
+            try:
+                res[int(parts[0])] = float(parts[1])
+            except ValueError:
+                continue
+    return res
+
+
+def _gpu_uuid_to_index() -> dict[str, int]:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return {}
+    res: dict[str, int] = {}
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) >= 2:
+            try:
+                res[parts[1]] = int(parts[0])
+            except ValueError:
+                continue
+    return res
+
+
+def smi_apps() -> dict[int, tuple[int, float]]:
+    """Return `{pid: (gpu_idx, used_vram_gb)}` via `nvidia-smi --query-compute-apps`."""
+    uuid_map = _gpu_uuid_to_index()
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return {}
+    res: dict[int, tuple[int, float]] = {}
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 3:
+            continue
+        try:
+            gidx = uuid_map.get(parts[0], 0)
+            pid = int(parts[1])
+            used_gb = round(float(parts[2]) / 1024.0, 3)
+            res[pid] = (gidx, used_gb)
+        except ValueError:
+            continue
+    return res
+
+
+def sid_of(pid: int) -> int | None:
+    """Return POSIX session ID of `pid` from `/proc/<pid>/stat` (or `os.getsid`)."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="ignore") as fh:
+            tail = fh.read().rsplit(")", 1)[-1].split()
+        if len(tail) >= 4:
+            return int(tail[3])
+    except (OSError, ValueError, IndexError):
+        pass
+    if hasattr(os, "getsid"):
+        try:
+            return int(os.getsid(int(pid)))
+        except OSError:
+            pass
+    return None
+
+
+def cpu_quota() -> float:
+    """Return effective CPU core quota respecting cgroup v2 (`cpu.max`) and v1 (`cfs_quota_us`)."""
+    _, n_cpu = cpu_load()
+    try:
+        with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as fh:
+            parts = fh.read().strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            q, p = float(parts[0]), float(parts[1])
+            if q > 0 and p > 0:
+                return round(min(float(n_cpu), q / p), 2)
+    except (OSError, ValueError):
+        pass
+    try:
+        q = _read_int_file("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        p = _read_int_file("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if q is not None and p is not None and q > 0 and p > 0:
+            return round(min(float(n_cpu), float(q) / float(p)), 2)
+    except Exception:
+        pass
+    return float(n_cpu)
+
+
+def sid_rss_gb(sid: int) -> float:
+    """Sum `VmRSS` (GiB) across all `/proc/<pid>` processes belonging to session `sid`."""
+    if not os.path.isdir("/proc") or sid <= 0:
+        return 0.0
+    total_kb = 0
+    try:
+        for ent in os.listdir("/proc"):
+            if not ent.isdigit():
+                continue
+            pid = int(ent)
+            if sid_of(pid) != sid:
+                continue
+            try:
+                with open(f"/proc/{pid}/status", encoding="utf-8", errors="ignore") as fh:
+                    for ln in fh:
+                        if ln.startswith("VmRSS:"):
+                            total_kb += int(ln.split()[1])
+                            break
+            except (OSError, ValueError, IndexError):
+                continue
+    except OSError:
+        return 0.0
+    return round(total_kb / (1024.0 * 1024.0), 3)
+
+
+def disk_avail_gb(path: str | None = None) -> float:
+    try:
+        return round(shutil.disk_usage(path or os.getcwd()).free / (1024.0 ** 3), 2)
+    except OSError:
+        return 999.0
+
+
+def cpu_load() -> tuple[float, int]:
+    """Return `(1min_load_avg, cpu_count)` (returns `(0.0, n_cpu)` on Windows)."""
+    try:
+        n_cpu = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n_cpu = os.cpu_count() or 1
+    try:
+        l1 = float(os.getloadavg()[0])
+    except (AttributeError, OSError):
+        l1 = 0.0
+    return round(l1, 2), max(1, int(n_cpu))
+
+
+def _read_int_file(path: str) -> int | None:
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = fh.read().strip()
+        if not raw or raw == "max":
+            return None
+        return int(raw)
+    except (OSError, ValueError):
+        return None
+
+
+def _read_kv_file(path: str) -> dict[str, int]:
+    out: dict[str, int] = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for ln in fh:
+                parts = ln.split()
+                if len(parts) >= 2:
+                    try:
+                        out[parts[0]] = int(parts[1])
+                    except ValueError:
+                        pass
+    except OSError:
+        pass
+    return out
+
+
+def host_avail_ram_gb(
+    *,
+    meminfo_path: str = "/proc/meminfo",
+    cgroup_root: str | None = None,
+    proc_cgroup: str = "/proc/self/cgroup",
+    cgroup_v2_dir: str = "/sys/fs/cgroup",
+    cgroup_v1_dir: str = "/sys/fs/cgroup/memory",
+) -> float | None:
+    """Return effective available Host RAM (GiB), respecting both cgroup v2 & cgroup v1 limits.
+
+    Accounts for reclaimable page cache (`inactive_file`) inside cgroups so cached model
+    shards do not falsely appear as unavailable RAM.
+    """
+    if cgroup_root is not None:
+        cgroup_v2_dir = cgroup_root
+        cgroup_v1_dir = os.path.join(cgroup_root, "memory")
+
+    host_avail_bytes: int | None = None
+    try:
+        with open(meminfo_path, encoding="utf-8") as fh:
+            mem_free = mem_cached = mem_buffers = mem_avail = None
+            for ln in fh:
+                if ln.startswith("MemAvailable:"):
+                    mem_avail = int(ln.split()[1]) * 1024
+                elif ln.startswith("MemFree:"):
+                    mem_free = int(ln.split()[1]) * 1024
+                elif ln.startswith("Cached:"):
+                    mem_cached = int(ln.split()[1]) * 1024
+                elif ln.startswith("Buffers:"):
+                    mem_buffers = int(ln.split()[1]) * 1024
+            if mem_avail is not None:
+                host_avail_bytes = mem_avail
+            elif mem_free is not None:
+                host_avail_bytes = mem_free + (mem_cached or 0) + (mem_buffers or 0)
+    except (OSError, ValueError):
+        pass
+
+    cg_avail_bytes: int | None = None
+    v2_dirs = [cgroup_v2_dir]
+    v1_dirs = [cgroup_v1_dir]
+    if proc_cgroup:
+        try:
+            with open(proc_cgroup, encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    parts = ln.strip().split(":", 2)
+                    if len(parts) != 3:
+                        continue
+                    if parts[0] == "0" and parts[2].startswith("/"):
+                        rel = parts[2].strip("/")
+                        while rel:
+                            v2_dirs.append(os.path.join(cgroup_v2_dir, rel))
+                            rel = os.path.dirname(rel)
+                    elif "memory" in parts[1].split(",") and parts[2].startswith("/"):
+                        sub = parts[2].strip("/")
+                        if sub:
+                            v1_dirs.insert(0, os.path.join(cgroup_v1_dir, sub))
+        except OSError:
+            pass
+    v2_cands: list[int] = []
+    for d2 in v2_dirs:
+        v2_max = _read_int_file(os.path.join(d2, "memory.max"))
+        v2_cur = _read_int_file(os.path.join(d2, "memory.current"))
+        if v2_max is not None and v2_cur is not None and v2_max > 0 and v2_max < (1 << 55):
+            stat = _read_kv_file(os.path.join(d2, "memory.stat"))
+            reclaim = int(stat.get("inactive_file", 0))
+            effective_used = max(0, v2_cur - reclaim)
+            v2_cands.append(max(0, v2_max - effective_used))
+    if v2_cands:
+        cg_avail_bytes = min(v2_cands)
+    else:
+        for d1 in v1_dirs:
+            v1_max = _read_int_file(os.path.join(d1, "memory.limit_in_bytes"))
+            v1_cur = _read_int_file(os.path.join(d1, "memory.usage_in_bytes"))
+            if v1_max is not None and v1_cur is not None and v1_max > 0 and v1_max < (1 << 55):
+                stat = _read_kv_file(os.path.join(d1, "memory.stat"))
+                reclaim = int(stat.get("total_inactive_file", stat.get("inactive_file", 0)))
+                effective_used = max(0, v1_cur - reclaim)
+                cg_avail_bytes = max(0, v1_max - effective_used)
+                break
+
+    cands = [b for b in (host_avail_bytes, cg_avail_bytes) if b is not None]
+    if not cands:
+        return None
+    return round(min(cands) / (1024.0 ** 3), 2)
+
+
+def dynamic_vram_reserve_gb(
+    total_or_free_gb: float,
+    *,
+    frac: float = 0.03,
+    floor_gb: float = 0.0,
+    explicit_gb: float | None = None,
+) -> float:
+    """Compute GPU VRAM reserve dynamically from live remaining/total GiB (zero hardcoded floor by default)."""
+    if explicit_gb is not None:
+        return round(max(0.0, float(explicit_gb)), 2)
+    val = max(0.0, float(total_or_free_gb)) * max(0.0, float(frac))
+    return round(max(float(floor_gb), val), 2)
+
+
+def dynamic_ram_reserve_gb(
+    avail_ram_gb: float | None = None,
+    *,
+    frac: float = 0.10,
+    floor_gb: float = 0.0,
+    explicit_gb: float | None = None,
+) -> float:
+    """Compute Host RAM reserve dynamically from live available GiB."""
+    if explicit_gb is not None:
+        return round(max(0.0, float(explicit_gb)), 2)
+    if avail_ram_gb is None:
+        return round(max(0.0, float(floor_gb)), 2)
+    val = max(0.0, float(avail_ram_gb)) * max(0.0, float(frac))
+    return round(max(float(floor_gb), val), 2)
+
+
+class EvalBatchController:
+    """Single-controller dynamic eval batch-size coordinator (file-backed IPC with worker).
+
+    Protocol:
+      - Controller writes `{"target_bs": N, "seq": K, "reason": "..."}` atomically to `ctrl_path`.
+      - Worker polls `ctrl_path` between batches, adopts `target_bs`, and writes
+        `{"ack_seq": K, "active_bs": N, "step": S, "spd_s": ...}` to `ctrl_path + ".ack"`,
+        OR reports an in-process CUDA OOM rollback via `{"oom_bs": N, "fallback_bs": M, ...}`.
+      - Supports proven-safe 1.5x intermediate rollback on OOM and phase-change unlock (`clear_oom_cap`).
+    """
+
+    def __init__(
+        self,
+        job_name: str,
+        initial_bs: int,
+        *,
+        ctrl_dir: str | None = None,
+        max_bs: int = 0,
+        min_bs: int = 1,
+    ) -> None:
+        self.job_name = str(job_name)
+        self.initial_bs = max(int(min_bs), int(initial_bs))
+        self.cur_bs = self.initial_bs
+        self.proven_safe_bs = self.initial_bs
+        env_max = os.environ.get("VR_MAX_EVAL_BS", "").strip()
+        if int(max_bs or 0) > 0:
+            self.max_bs = max(self.initial_bs, int(max_bs))
+        elif env_max:
+            try:
+                self.max_bs = max(self.initial_bs, int(env_max))
+            except ValueError:
+                self.max_bs = 0
+        else:
+            self.max_bs = 0  # 0 = uncapped (bounded dynamically by live VRAM & OOM ceiling)
+        self.min_bs = max(1, int(min_bs))
+        self.oom_cap_bs: int | None = None
+        self.oom_was_contention: bool = False
+        self.oom_phase: str = ""
+        self.oom_lanes: int = 1
+        self.oom_free_gb: float = 0.0
+        self.oom_count: int = 0
+        self.solo_ooms: int = 0
+        self.pending_target: int | None = None
+        self.pending_seq: int = 0
+        self.seq: int = 0
+        self.step_count: int = 0
+        self.last_phase: str = ""
+        self.last_spd_s: float | None = None
+        self.last_change_ts: float = time.time()
+        self.bs_vram_samples: list[tuple[int, float]] = []
+        self.bs_spd_samples: dict[int, float] = {}
+
+        base_dir = ctrl_dir or tempfile.gettempdir()
+        os.makedirs(base_dir, exist_ok=True)
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", self.job_name)[:64]
+        self.ctrl_path = os.path.join(base_dir, f"vr_eval_bs_{safe}_{os.getpid()}.json")
+        self.ack_path = self.ctrl_path + ".ack"
+        self._write_ctrl(self.cur_bs, reason="init")
+
+    def _write_ctrl(self, target_bs: int, *, reason: str = "", allow_reprobe: bool = False) -> None:
+        self.seq += 1
+        payload = {
+            "job": self.job_name,
+            "seq": self.seq,
+            "target_bs": int(target_bs),
+            "batch_size": int(target_bs),
+            "allow_reprobe": bool(allow_reprobe),
+            "reason": str(reason),
+            "ts": time.time(),
+        }
+        tmp = f"{self.ctrl_path}.tmp.{os.getpid()}"
+        try:
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh)
+            os.replace(tmp, self.ctrl_path)
+        except OSError:
+            pass
+
+    def request_bs(self, target_bs: int, *, reason: str = "upshift", allow_reprobe: bool = False) -> int:
+        t = max(self.min_bs, int(target_bs))
+        if self.max_bs > 0:
+            t = min(self.max_bs, t)
+        if self.oom_cap_bs is not None and not allow_reprobe:
+            t = min(t, max(self.min_bs, self.oom_cap_bs - 1))
+        if t == self.cur_bs and self.pending_target is None:
+            return self.cur_bs
+        self.pending_target = t
+        self._write_ctrl(t, reason=reason, allow_reprobe=allow_reprobe)
+        self.pending_seq = self.seq
+        self.last_change_ts = time.time()
+        return t
+
+    def observe_heartbeat(self, hb: dict) -> None:
+        """Update controller state from parsed `[step-hb]` stdout telemetry."""
+        phase = str(hb.get("phase") or "")
+        if phase and self.last_phase and phase != self.last_phase:
+            self.bs_vram_samples.clear()
+            self.bs_spd_samples.clear()
+            if self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase):
+                self.clear_oom_cap()
+        if phase:
+            self.last_phase = phase
+        done = int(hb.get("done") or 0)
+        if done > self.step_count:
+            self.step_count = done
+        if "bs" in hb:
+            bs = int(hb["bs"])
+            if bs > 0:
+                self.cur_bs = bs
+                if self.pending_target is not None and bs == self.pending_target:
+                    self.pending_target = None
+                if bs > self.proven_safe_bs and done >= 1:
+                    self.proven_safe_bs = bs
+        if "spd_s" in hb:
+            spd = float(hb["spd_s"])
+            if spd > 0:
+                self.last_spd_s = spd
+                self.bs_spd_samples[self.cur_bs] = spd
+
+    def poll_ack(self, *, lanes_on_card: int = 1, free_gb: float = 0.0) -> dict | None:
+        """Read worker ack JSON (supporting both canonical `active_bs`/`oom_bs` and `batch_size`/`oom_ceiling`)."""
+        if not os.path.isfile(self.ack_path):
+            return None
+        try:
+            with open(self.ack_path, encoding="utf-8") as fh:
+                ack = json.load(fh)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(ack, dict):
+            return None
+        phase = str(ack.get("phase") or "")
+        if phase and self.last_phase and phase != self.last_phase:
+            self.bs_vram_samples.clear()
+            self.bs_spd_samples.clear()
+            if self.oom_cap_bs is not None:
+                self.clear_oom_cap()
+        if phase:
+            self.last_phase = phase
+        oom_val = ack.get("oom_bs") if ack.get("oom_bs") is not None else ack.get("oom_ceiling")
+        ack_oom_cnt = int(ack.get("oom_count") or 0)
+        if oom_val and (ack_oom_cnt > self.oom_count or (ack_oom_cnt == 0 and self.oom_cap_bs != int(oom_val))):
+            is_cont = bool(ack.get("contention", False)) or int(lanes_on_card) > 1
+            self.on_oom_stepdown(
+                int(oom_val),
+                contention=is_cont,
+                lanes_on_card=int(lanes_on_card),
+                free_gb=float(free_gb),
+                phase=str(ack.get("oom_phase") or phase),
+                emit_ctrl=ack.get("batch_size") is None,
+            )
+            if ack_oom_cnt > self.oom_count:
+                self.oom_count = ack_oom_cnt
+        active = int(ack.get("active_bs") or ack.get("batch_size") or 0)
+        ack_seq = int(ack.get("ack_seq") if ack.get("ack_seq") is not None else (ack.get("seq") or 0))
+        if active > 0:
+            self.cur_bs = active
+            if self.pending_target is not None and ack_seq >= self.pending_seq:
+                self.pending_target = None
+                self.last_change_ts = time.time()
+        step = int(ack.get("step") or 0)
+        if step > self.step_count:
+            self.step_count = step
+            if self.cur_bs > self.proven_safe_bs and step >= 1:
+                self.proven_safe_bs = self.cur_bs
+        return ack
+
+    def record_vram_sample(self, vram_gb: float) -> None:
+        if vram_gb > 0 and self.cur_bs > 0:
+            self.bs_vram_samples.append((int(self.cur_bs), float(vram_gb)))
+            if len(self.bs_vram_samples) > 32:
+                self.bs_vram_samples = self.bs_vram_samples[-32:]
+
+    def on_oom_stepdown(
+        self,
+        failed_bs: int,
+        *,
+        contention: bool = False,
+        lanes_on_card: int = 1,
+        free_gb: float = 0.0,
+        phase: str = "",
+        emit_ctrl: bool = True,
+    ) -> int:
+        """Record OOM ceiling & context, stepping down to a proven-safe or 1.5x intermediate bs."""
+        fb = max(self.min_bs, int(failed_bs))
+        self.oom_cap_bs = fb if self.oom_cap_bs is None else min(self.oom_cap_bs, fb)
+        self.oom_was_contention = bool(contention or int(lanes_on_card) > 1)
+        self.oom_lanes = max(1, int(lanes_on_card))
+        self.oom_free_gb = float(free_gb)
+        self.oom_phase = str(phase or self.last_phase)
+        self.oom_count += 1
+        if not self.oom_was_contention:
+            self.solo_ooms += 1
+        mid = int(round(self.proven_safe_bs * 1.5))
+        if mid > self.proven_safe_bs and mid < fb:
+            target = mid
+        else:
+            target = max(self.min_bs, min(self.proven_safe_bs, max(self.min_bs, fb // 2)))
+        self.cur_bs = target
+        self.pending_target = None
+        if emit_ctrl:
+            self._write_ctrl(target, reason=f"oom_rollback_from_{fb}")
+        self.last_change_ts = time.time()
+        return target
+
+    def clear_oom_cap(self) -> None:
+        self.oom_cap_bs = None
+        self.oom_was_contention = False
+
+    def export_oom_context(self) -> dict[str, Any]:
+        return {
+            "oom_cap_bs": self.oom_cap_bs,
+            "oom_phase": self.oom_phase,
+            "oom_lanes": self.oom_lanes,
+            "oom_free_gb": round(self.oom_free_gb, 2),
+            "oom_count": self.oom_count,
+            "solo_ooms": self.solo_ooms,
+            "oom_was_contention": self.oom_was_contention,
+        }
+
+    def restore_oom_context(self, ctx: dict[str, Any] | None) -> None:
+        if not isinstance(ctx, dict):
+            return
+        cap = ctx.get("oom_cap_bs")
+        if cap is not None and int(cap) > 0:
+            self.oom_cap_bs = int(cap)
+        self.oom_phase = str(ctx.get("oom_phase") or "")
+        self.oom_lanes = max(1, int(ctx.get("oom_lanes") or 1))
+        self.oom_free_gb = float(ctx.get("oom_free_gb") or 0.0)
+        self.oom_count = max(0, int(ctx.get("oom_count") or 0))
+        self.solo_ooms = max(0, int(ctx.get("solo_ooms") or 0))
+        self.oom_was_contention = bool(ctx.get("oom_was_contention", False))
+
+    def cleanup(self) -> None:
+        for p in (self.ctrl_path, self.ack_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+
+
+def _autoprof_hook_dir() -> str:
+    return str(Path(__file__).resolve().parent.parent / "profiler" / "hook")
+
+
+def task_env(
+    device: int | None = None,
+    *,
+    base: dict[str, str] | None = None,
+    cpu: bool = False,
+    eval_bs_ctrl_path: str | None = None,
+    autoprof_out: str | None = None,
+    autoprof_job: str | None = None,
+    autoprof_root: str | None = None,
+) -> dict[str, str]:
+    """Construct isolated child process environment (GPU visibility, thread cap, IPC, autoprof)."""
+    env = dict(os.environ if base is None else base)
+    env["CUDA_VISIBLE_DEVICES"] = "" if cpu else ("" if device is None else str(device))
+    env.setdefault("OMP_NUM_THREADS", "1")
+    env.setdefault("MKL_NUM_THREADS", "1")
+    env.setdefault("TOKENIZERS_PARALLELISM", "false")
+    env.setdefault("PYTHONUNBUFFERED", "1")
+    if not cpu:
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    if eval_bs_ctrl_path:
+        ctrl_s = str(eval_bs_ctrl_path)
+        ack_s = f"{ctrl_s}.ack"
+        env["VR_EVAL_BS_CTRL"] = ctrl_s
+        env["VR_EVAL_BS_ACK"] = ack_s
+    if autoprof_out:
+        hook_dir = _autoprof_hook_dir()
+        prev_pp = env.get("PYTHONPATH", "")
+        parts = [p for p in prev_pp.split(os.pathsep) if p] if prev_pp else []
+        if hook_dir not in parts:
+            parts.insert(0, hook_dir)
+        env["PYTHONPATH"] = os.pathsep.join(parts)
+        env["VR_AUTOPROF"] = "1"
+        env["VR_AUTOPROF_OUT"] = str(autoprof_out)
+        env["VR_AUTOPROF_JOB"] = str(autoprof_job or "")
+        env["VR_AUTOPROF_IS_GPU"] = "0" if cpu else "1"
+        if autoprof_root:
+            env["VR_AUTOPROF_ROOT"] = str(autoprof_root)
+        env.pop("VR_AUTOPROF_OWNER_PID", None)
+    return env
+
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    """Terminate a child subprocess and its entire process group cleanly."""
+    if proc.poll() is not None:
+        return
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+        else:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=5.0)
+        return
+    except Exception:
+        pass
+    try:
+        if os.name == "posix":
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+        else:
+            proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=3.0)
+    except Exception:
+        pass
+
+
+def run_one(
+    name: str,
+    cmd: str,
+    log_dir: str,
+    timeout_s: float,
+    *,
+    env: dict[str, str] | None = None,
+    cwd: str | None = None,
+    step_timeout_s: float = 0.0,
+    eta_overrun_ratio: float = 0.0,
+    eval_ctrl: EvalBatchController | None = None,
+    on_heartbeat: Callable[[str, dict], None] | None = None,
+    cancel_event: threading.Event | None = None,
+) -> tuple[str, bool, float, str, int, int]:
+    """Execute one job subprocess, streaming logs, watching `[step-hb]`, timeouts, and deadlines.
+
+    Returns `(name, ok, elapsed_s, log_path, pid, returncode)`.
+    """
+    os.makedirs(log_dir, exist_ok=True)
+    log_path = os.path.join(log_dir, f"{name}.log")
+    t0 = time.monotonic()
+
+    if should_stop_for_deadline():
+        with open(log_path, "a", encoding="utf-8") as lf:
+            lf.write(f"[vr-par] skipped before launch: session deadline reached (rc={DEADLINE_EXIT_CODE})\n")
+        return name, False, 0.0, log_path, 0, DEADLINE_EXIT_CODE
+
+    eff_timeout = effective_job_timeout_s(timeout_s) or float(timeout_s or 0.0)
+    eta_guard = (
+        EtaOverrunGuard(timeout_s=eff_timeout, ratio=eta_overrun_ratio)
+        if (eta_overrun_ratio > 0 and eff_timeout > 0)
+        else None
+    )
+
+    popen_kw: dict[str, Any] = {
+        "shell": True,
+        "cwd": cwd,
+        "env": env,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "bufsize": 1,
+    }
+    if os.name == "posix":
+        popen_kw["start_new_session"] = True
+
+    proc = subprocess.Popen(cmd, **popen_kw)
+    pid = int(proc.pid or 0)
+    last_hb_ts = time.monotonic()
+    last_output_ts = last_hb_ts
+    abort_note: list[str] = []
+    abort_rc: list[int] = []
+    reader_done = threading.Event()
+
+    def _reader() -> None:
+        nonlocal last_hb_ts, last_output_ts
+        try:
+            with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    lf.write(line)
+                    lf.flush()
+                    now_m = time.monotonic()
+                    last_output_ts = now_m
+                    hb = parse_step_hb(line)
+                    if hb is not None:
+                        last_hb_ts = now_m
+                        if eval_ctrl is not None:
+                            eval_ctrl.observe_heartbeat(hb)
+                        if on_heartbeat is not None:
+                            try:
+                                on_heartbeat(name, hb)
+                            except Exception:
+                                pass
+                        if eta_guard is not None:
+                            reason = eta_guard.observe(hb, elapsed_s=now_m - t0)
+                            if reason and not abort_note:
+                                abort_note.append(f"[vr-par] aborting {name}: {reason}")
+                                abort_rc.append(124)
+                                _kill_proc_tree(proc)
+                                break
+        finally:
+            reader_done.set()
+
+    rt = threading.Thread(target=_reader, daemon=True)
+    rt.start()
+
+    while proc.poll() is None:
+        now_m = time.monotonic()
+        elapsed = now_m - t0
+        if cancel_event is not None and cancel_event.is_set():
+            abort_note.append(f"[vr-par] cancelled {name}")
+            abort_rc.append(130)
+            _kill_proc_tree(proc)
+            break
+        if should_stop_for_deadline():
+            abort_note.append(f"[vr-par] stopping {name}: session deadline reached (rc={DEADLINE_EXIT_CODE})")
+            abort_rc.append(DEADLINE_EXIT_CODE)
+            _kill_proc_tree(proc)
+            break
+        if eff_timeout > 0 and elapsed > eff_timeout:
+            abort_note.append(f"[vr-par] timeout {name}: exceeded {eff_timeout:.0f}s")
+            abort_rc.append(124)
+            _kill_proc_tree(proc)
+            break
+        if step_timeout_s > 0:
+            idle_s = now_m - max(last_hb_ts, last_output_ts)
+            if idle_s > float(step_timeout_s):
+                abort_note.append(f"[vr-par] step timeout {name}: silent for {idle_s:.0f}s > {step_timeout_s:.0f}s")
+                abort_rc.append(124)
+                _kill_proc_tree(proc)
+                break
+        if eval_ctrl is not None:
+            eval_ctrl.poll_ack()
+        time.sleep(0.25)
+
+    rt.join(timeout=5.0)
+    rc = abort_rc[0] if abort_rc else int(proc.returncode if proc.returncode is not None else 1)
+    if abort_note:
+        try:
+            with open(log_path, "a", encoding="utf-8") as lf:
+                for note in abort_note:
+                    lf.write(note + "\n")
+        except OSError:
+            pass
+    elapsed_s = round(time.monotonic() - t0, 3)
+    return name, (rc == 0), elapsed_s, log_path, pid, rc

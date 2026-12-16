@@ -1,0 +1,525 @@
+"""Lazy-torch worker helpers: FlashAttention/SDPA guard, model loading, left-padding & auto-VRAM batching.
+
+This module imports `torch` / `transformers` lazily so `velarun` remains zero-mandatory-dependency.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import gc
+import importlib
+import os
+import re
+import time
+from typing import Any, Callable, Sequence
+
+FLASH_ATTN_EXIT_CODE = 86
+
+_SDPA_EVICTION_TOKENS = (
+    "no available kernel",
+    "scaled_dot_product_attention",
+    "flash attention",
+    "flash_attention",
+    "efficient attention",
+    "cudnn attention",
+    "sdpbackend",
+    "sdp kernel",
+)
+
+_REMOTE_CODE_REQUIRED_MARKERS = (
+    "trust_remote_code",
+    "does not recognize this architecture",
+    "unrecognized model",
+    "custom code",
+)
+
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+_ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED: bool = False
+_ACTIVE_SDPA_ALLOW_MATH_FALLBACK: bool = False
+
+
+class FlashAttentionEvictedError(RuntimeError):
+    """Raised when CUDA SDPA falls back out of Flash/fused kernels into O(L^2) math attention."""
+
+
+def _import_torch() -> Any:
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        return torch
+    except ImportError:
+        return None
+
+
+def _allow_math_sdpa_env() -> bool:
+    return os.environ.get("VR_ALLOW_MATH_SDPA") == "1"
+
+
+def _is_cuda_device(device: Any) -> bool:
+    torch = _import_torch()
+    return (
+        torch is not None
+        and getattr(device, "type", None) == "cuda"
+        and bool(torch.cuda.is_available())
+    )
+
+
+def _allowed_sdpa_backends(allow_efficient: bool) -> list[Any]:
+    from torch.nn.attention import SDPBackend  # type: ignore[import-not-found]
+
+    backends = [SDPBackend.FLASH_ATTENTION]
+    cudnn_b = getattr(SDPBackend, "CUDNN_ATTENTION", None)
+    if cudnn_b is not None:
+        backends.append(cudnn_b)
+    if allow_efficient:
+        eff_b = getattr(SDPBackend, "EFFICIENT_ATTENTION", None)
+        if eff_b is not None:
+            backends.append(eff_b)
+    return backends
+
+
+def _looks_sdpa_rejection(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    if "out of memory" in msg or "cudaerrormemoryallocation" in msg:
+        return False
+    return any(tok in msg for tok in _SDPA_EVICTION_TOKENS)
+
+
+def model_sdpa_head_dims(cfg: Any) -> tuple[int, int, int, int]:
+    """Return `(h_q, h_kv, d_k, d_v)`, accounting for MLA models where `d_k != d_v`."""
+    h_q = max(1, int(getattr(cfg, "num_attention_heads", 8)))
+    h_kv = max(1, int(getattr(cfg, "num_key_value_heads", h_q)))
+    qk_nope = int(getattr(cfg, "qk_nope_head_dim", 0) or 0)
+    qk_rope = int(getattr(cfg, "qk_rope_head_dim", 0) or 0)
+    if qk_nope > 0 and qk_rope > 0:
+        d_k = qk_nope + qk_rope
+        d_v = int(getattr(cfg, "v_head_dim", None) or d_k)
+    else:
+        d_k = int(
+            getattr(cfg, "head_dim", None)
+            or (int(getattr(cfg, "hidden_size", h_q * 64)) // h_q)
+        )
+        d_v = d_k
+    return h_q, h_kv, d_k, d_v
+
+
+def probe_cuda_flash_attn(model: Any, device: Any) -> str:
+    """Verify at startup that CUDA SDPA dispatches to Flash/cuDNN (unmasked) and fused (masked) kernels.
+
+    Fails fast with `FlashAttentionEvictedError` instead of silently burning GPU compute in O(L^2)
+    math SDPA. Supports MLA models (`d_k != d_v`) by falling back to `EFFICIENT_ATTENTION` before math.
+    Bypass with `VR_ALLOW_MATH_SDPA=1` when debugging.
+    """
+    global _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED, _ACTIVE_SDPA_ALLOW_MATH_FALLBACK
+    _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED = False
+    _ACTIVE_SDPA_ALLOW_MATH_FALLBACK = False
+
+    if not _is_cuda_device(device):
+        return "cpu"
+    if _allow_math_sdpa_env():
+        print("[flash-guard] WARN: ALLOW_MATH_SDPA=1 -> FlashAttention guard bypassed", flush=True)
+        return "bypassed"
+
+    torch = _import_torch()
+    cfg = getattr(model, "config", None)
+    attn_impl = str(getattr(cfg, "_attn_implementation", "") or "").lower()
+    if attn_impl not in ("sdpa", "flash_attention_2"):
+        raise FlashAttentionEvictedError(
+            f"[FLASH_ATTN_GUARD] Model loaded with attn_implementation={attn_impl!r} "
+            f"(expected 'sdpa' or 'flash_attention_2'); aborting to avoid O(L^2) eager/math attention."
+        )
+    if attn_impl == "flash_attention_2":
+        print("[flash-guard] Model uses native flash_attention_2 backend", flush=True)
+        return "flash_attention_2"
+
+    from torch.nn.attention import sdpa_kernel  # type: ignore[import-not-found]
+
+    p0 = next(model.parameters(), None)
+    dtype = p0.dtype if (p0 is not None and p0.is_floating_point()) else torch.bfloat16
+    if dtype not in (torch.float16, torch.bfloat16):
+        raise FlashAttentionEvictedError(
+            f"[FLASH_ATTN_GUARD] Model dtype={dtype} is incompatible with FlashAttention (requires fp16/bf16)."
+        )
+    h_q, h_kv, d_k, d_v = model_sdpa_head_dims(cfg)
+    unequal_kv_dim = d_k != d_v
+    gqa_kw = {"enable_gqa": True} if (h_q != h_kv) else {}
+
+    def _run_probes(allow_eff_unmasked: bool) -> None:
+        with torch.no_grad():
+            q_pre = torch.zeros((1, h_q, 128, d_k), dtype=dtype, device=device)
+            k_pre = torch.zeros((1, h_kv, 128, d_k), dtype=dtype, device=device)
+            v_pre = torch.zeros((1, h_kv, 128, d_v), dtype=dtype, device=device)
+            try:
+                with sdpa_kernel(_allowed_sdpa_backends(allow_efficient=allow_eff_unmasked)):
+                    torch.nn.functional.scaled_dot_product_attention(
+                        q_pre, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=True, **gqa_kw
+                    )
+            except RuntimeError as exc:
+                raise FlashAttentionEvictedError(
+                    f"[FLASH_ATTN_GUARD] Startup probe failed on unmasked causal prefill "
+                    f"(dtype={dtype}, Hq={h_q}, Hkv={h_kv}, Dk={d_k}, Dv={d_v}): {exc}"
+                ) from exc
+
+            q_dec = torch.zeros((1, h_q, 1, d_k), dtype=dtype, device=device)
+            try:
+                with sdpa_kernel(_allowed_sdpa_backends(allow_efficient=allow_eff_unmasked)):
+                    torch.nn.functional.scaled_dot_product_attention(
+                        q_dec, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=False, **gqa_kw
+                    )
+            except RuntimeError as exc:
+                raise FlashAttentionEvictedError(
+                    f"[FLASH_ATTN_GUARD] Startup probe failed on unmasked single-token decode "
+                    f"(dtype={dtype}, Hq={h_q}, Hkv={h_kv}, Dk={d_k}, Dv={d_v}): {exc}"
+                ) from exc
+
+            q_m = torch.zeros((1, h_q, 64, d_k), dtype=dtype, device=device)
+            k_m = torch.zeros((1, h_q, 64, d_k), dtype=dtype, device=device)
+            v_m = torch.zeros((1, h_q, 64, d_v), dtype=dtype, device=device)
+            m_bool = torch.ones((1, 1, 64, 64), dtype=torch.bool, device=device)
+            try:
+                with sdpa_kernel(_allowed_sdpa_backends(allow_efficient=True)):
+                    torch.nn.functional.scaled_dot_product_attention(
+                        q_m, k_m, v_m, attn_mask=m_bool, dropout_p=0.0, is_causal=False
+                    )
+            except RuntimeError as exc:
+                raise FlashAttentionEvictedError(
+                    f"[FLASH_ATTN_GUARD] Startup probe failed on masked 8-aligned prefill "
+                    f"(dtype={dtype}, Hq={h_q}, Dk={d_k}, Dv={d_v}): {exc}"
+                ) from exc
+
+    if not unequal_kv_dim:
+        _run_probes(allow_eff_unmasked=False)
+        print(
+            f"[flash-guard] CUDA SDPA verified (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, D={d_k}: "
+            f"unmasked=FLASH/CUDNN, masked=FUSED, MATH=BANNED)",
+            flush=True,
+        )
+        return "sdpa_verified"
+
+    try:
+        _run_probes(allow_eff_unmasked=False)
+        print(
+            f"[flash-guard] CUDA SDPA verified for MLA (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
+            f"Dk={d_k}, Dv={d_v}: unmasked=FLASH/CUDNN, masked=FUSED, MATH=BANNED)",
+            flush=True,
+        )
+        return "sdpa_verified"
+    except FlashAttentionEvictedError:
+        pass
+
+    try:
+        _run_probes(allow_eff_unmasked=True)
+        _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED = True
+        print(
+            f"[flash-guard] CUDA SDPA verified for unequal-dim MLA (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
+            f"Dk={d_k}, Dv={d_v}: unmasked+masked=FUSED/EFFICIENT, MATH=BANNED)",
+            flush=True,
+        )
+        return "sdpa_verified_efficient_mla"
+    except FlashAttentionEvictedError as exc:
+        _ACTIVE_SDPA_ALLOW_MATH_FALLBACK = True
+        print(
+            f"[flash-guard] WARN: unequal-dim MLA (Dk={d_k} != Dv={d_v}) unsupported by fused SDPA on this GPU "
+            f"({exc}); enabling MATH SDPA fallback for this MLA model only",
+            flush=True,
+        )
+        return "sdpa_math_fallback_mla"
+
+
+@contextlib.contextmanager
+def flash_attn_guard(device: Any, *, allow_efficient: bool = False, phase: str = "") -> Any:
+    """Forbid PyTorch SDPA from silently falling back to O(L^2) MATH attention on CUDA."""
+    if (
+        (not _is_cuda_device(device))
+        or _allow_math_sdpa_env()
+        or _ACTIVE_SDPA_ALLOW_MATH_FALLBACK
+    ):
+        yield
+        return
+
+    from torch.nn.attention import sdpa_kernel  # type: ignore[import-not-found]
+
+    eff_allow = bool(allow_efficient or _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED)
+    mode = "FLASH/CUDNN/EFFICIENT (no MATH)" if eff_allow else "FLASH/CUDNN only"
+    backends = _allowed_sdpa_backends(allow_efficient=eff_allow)
+    try:
+        with sdpa_kernel(backends):
+            yield
+    except RuntimeError as exc:
+        if _looks_sdpa_rejection(exc):
+            raise FlashAttentionEvictedError(
+                f"[FLASH_ATTN_GUARD] Evicted from {mode} in phase={phase!r}: {exc}"
+            ) from exc
+        raise
+
+
+def preimport_dynamo_and_generation() -> None:
+    """Pre-import `torch._dynamo`, `torch.compiler`, and `GenerationMixin` outside any `meta` context."""
+    for mod_name in ("torch._dynamo", "torch.compiler", "transformers.generation"):
+        try:
+            importlib.import_module(mod_name)
+        except ImportError:
+            pass
+    try:
+        from transformers.generation import GenerationMixin  # noqa: F401
+    except ImportError:
+        pass
+
+
+def load_with_native_preferred(loader_fn: Callable[..., Any], load_source: str, **kwargs: Any) -> Any:
+    """Try `trust_remote_code=False` first; fall back to `True` only for unrecognized custom architectures."""
+    preimport_dynamo_and_generation()
+    try:
+        return loader_fn(load_source, trust_remote_code=False, **kwargs)
+    except (ValueError, KeyError) as exc:
+        msg = str(exc).lower()
+        if any(m in msg for m in _REMOTE_CODE_REQUIRED_MARKERS):
+            return loader_fn(load_source, trust_remote_code=True, **kwargs)
+        raise
+
+
+def load_frozen_base_model(
+    model_repo: str,
+    device: Any,
+    *,
+    verify_flash_attn: bool = True,
+    resolve_path_fn: Callable[[str], str] | None = None,
+    **model_kwargs: Any,
+) -> tuple[Any, Any]:
+    """Load an eval-mode frozen CausalLM + left-padded tokenizer with optional FlashAttention probe."""
+    torch = _import_torch()
+    if torch is None:
+        raise RuntimeError("torch is required for load_frozen_base_model")
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
+
+    load_source = model_repo
+    if isinstance(model_repo, str) and not os.path.isdir(model_repo) and _REPO_ID_RE.match(model_repo):
+        if resolve_path_fn is not None:
+            load_source = resolve_path_fn(model_repo)
+        else:
+            from velarun.models import resolve_model_path
+
+            load_source = resolve_model_path(model_repo)
+
+    tok = load_with_native_preferred(AutoTokenizer.from_pretrained, load_source)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
+
+    dev = torch.device(device)
+    dtype = (
+        torch.bfloat16
+        if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+        else (torch.float16 if dev.type == "cuda" else torch.float32)
+    )
+    kw = dict(model_kwargs)
+    kw.setdefault("torch_dtype", dtype)
+    model = load_with_native_preferred(AutoModelForCausalLM.from_pretrained, load_source, **kw).to(dev)
+    model.eval()
+    for p in model.parameters():
+        p.requires_grad_(False)
+    if verify_flash_attn:
+        probe_cuda_flash_attn(model, dev)
+    return model, tok
+
+
+def left_pad_token_ids(
+    tok: Any,
+    encoded: Sequence[Sequence[int]],
+    device: Any,
+    *,
+    pad_to_multiple: int = 1,
+    pad_only_if_ragged: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Left-pad pre-tokenized sequences onto `device` via a single stacked H2D transfer."""
+    torch = _import_torch()
+    if torch is None:
+        raise RuntimeError("torch is required for left_pad_token_ids")
+    pad_id = tok.pad_token_id if tok.pad_token_id is not None else tok.eos_token_id
+    max_len = max((len(x) for x in encoded), default=0)
+    if pad_to_multiple > 1 and max_len > 0:
+        is_ragged = any(len(x) != max_len for x in encoded)
+        if (not pad_only_if_ragged) or is_ragged:
+            max_len = ((max_len + pad_to_multiple - 1) // pad_to_multiple) * pad_to_multiple
+    b = len(encoded)
+    ids_cpu = torch.full((b, max_len), int(pad_id), dtype=torch.long)
+    mask_cpu = torch.zeros((b, max_len), dtype=torch.long)
+    for i, seq in enumerate(encoded):
+        seq_len = len(seq)
+        if seq_len > 0:
+            ids_cpu[i, max_len - seq_len :] = torch.tensor(seq, dtype=torch.long)
+            mask_cpu[i, max_len - seq_len :] = 1
+    pos_cpu = (mask_cpu.cumsum(dim=1) - 1).clamp(min=0)
+    dev = torch.device(device)
+    if dev.type == "cpu":
+        return ids_cpu, mask_cpu, pos_cpu
+    packed = torch.stack((ids_cpu, mask_cpu, pos_cpu), dim=0).to(dev)
+    return packed[0], packed[1], packed[2]
+
+
+def left_pad_encode(
+    tok: Any,
+    texts: Sequence[str],
+    device: Any,
+    *,
+    pad_to_multiple: int = 1,
+    pad_only_if_ragged: bool = False,
+) -> tuple[Any, Any, Any]:
+    """Tokenize and left-pad `texts` onto `device`."""
+    encoded = [tok.encode(t, add_special_tokens=False) for t in texts]
+    return left_pad_token_ids(
+        tok,
+        encoded,
+        device,
+        pad_to_multiple=pad_to_multiple,
+        pad_only_if_ragged=pad_only_if_ragged,
+    )
+
+
+def sync_ms(ev_start: Any, ev_end: Any, t_wall0: float) -> float:
+    """Measure elapsed ms via CUDA events when available, else wall-clock `perf_counter`."""
+    torch = _import_torch()
+    if ev_start is not None and ev_end is not None and torch is not None and torch.cuda.is_available():
+        torch.cuda.synchronize()
+        return float(ev_start.elapsed_time(ev_end))
+    return (time.perf_counter() - float(t_wall0)) * 1000.0
+
+
+def clear_cuda(
+    device: Any = None,
+    *,
+    reset_peak: bool = False,
+    on_clear: Callable[[], None] | None = None,
+) -> None:
+    """Run optional cache-clear callback, Python GC, and `torch.cuda.empty_cache()`."""
+    if on_clear is not None:
+        try:
+            on_clear()
+        except Exception:
+            pass
+    gc.collect()
+    torch = _import_torch()
+    if torch is not None and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+        if reset_peak and device is not None and getattr(device, "type", "") == "cuda":
+            torch.cuda.reset_peak_memory_stats(device)
+
+
+def peak_gb(device: Any) -> float:
+    """Return peak CUDA allocated memory in GiB (0.0 on CPU)."""
+    torch = _import_torch()
+    if torch is not None and getattr(device, "type", "") == "cuda" and torch.cuda.is_available():
+        return round(float(torch.cuda.max_memory_allocated(device)) / float(1024**3), 2)
+    return 0.0
+
+
+def collect_eos_ids(model: Any, tok: Any) -> set[int]:
+    """Gather all stop token IDs (`eos_token_id`, `<|im_end|>`, `<|eot_id|>`, `<|endoftext|>`)."""
+    out: set[int] = set()
+    for src in (
+        getattr(tok, "eos_token_id", None),
+        getattr(getattr(model, "generation_config", None), "eos_token_id", None),
+        getattr(getattr(model, "config", None), "eos_token_id", None),
+    ):
+        if isinstance(src, int):
+            out.add(int(src))
+        elif isinstance(src, (list, tuple, set)):
+            for x in src:
+                if isinstance(x, int):
+                    out.add(int(x))
+    for tok_str in ("<|im_end|>", "<|eot_id|>", "<|endoftext|>"):
+        try:
+            tid = tok.convert_tokens_to_ids(tok_str)
+            if isinstance(tid, int) and tid >= 0 and tid != getattr(tok, "unk_token_id", -1):
+                out.add(int(tid))
+        except Exception:
+            pass
+    return out
+
+
+def strip_think_block(raw: str) -> str:
+    """Remove `<think>...</think>` reasoning blocks from model outputs."""
+    return _THINK_BLOCK_RE.sub("", str(raw or "")).strip()
+
+
+def parse_batch_size_arg(raw: str | int) -> int:
+    """Parse `--batch-size`: accepts a positive integer or `'auto'` / `'0'`."""
+    s = str(raw).strip().lower()
+    if s in ("auto", "0"):
+        return 0
+    try:
+        val = int(s)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected positive int or 'auto', got {raw!r}") from exc
+    if val < 1:
+        raise argparse.ArgumentTypeError(f"Expected positive int or 'auto', got {raw!r}")
+    return val
+
+
+def resolve_auto_batch_size(
+    model: Any,
+    *,
+    seq_len: int,
+    max_new_tokens: int = 64,
+    arm_rates: Sequence[float] = (1.0,),
+    recent_win: int = 32,
+    device: Any = None,
+    max_bs: int = 64,
+    fallback_cpu: int = 4,
+    vram_util: float = 0.75,
+    safety: float = 1.40,
+    tag: str = "[auto-bs]",
+) -> int:
+    """Compute a power-of-2 batch size analytically from `model.config` KV geometry and live free VRAM."""
+    torch = _import_torch()
+    if (
+        torch is None
+        or device is None
+        or getattr(device, "type", str(device)) != "cuda"
+        or not torch.cuda.is_available()
+    ):
+        return max(1, min(int(max_bs), int(fallback_cpu)))
+    cfg = getattr(model, "config", None)
+    n_layers = int(getattr(cfg, "num_hidden_layers", 32) or 32)
+    n_q = int(getattr(cfg, "num_attention_heads", 32) or 32)
+    n_kv = int(getattr(cfg, "num_key_value_heads", n_q) or n_q)
+    qk_nope = int(getattr(cfg, "qk_nope_head_dim", 0) or 0)
+    qk_rope = int(getattr(cfg, "qk_rope_head_dim", 0) or 0)
+    v_hdim = int(getattr(cfg, "v_head_dim", 0) or 0)
+    if qk_nope > 0 and v_hdim > 0:
+        kv_dim_sum = (qk_nope + qk_rope) + v_hdim
+        eff_kv_heads = n_q
+    else:
+        head_dim = int(
+            getattr(cfg, "head_dim", 0)
+            or (int(getattr(cfg, "hidden_size", 4096) or 4096) // max(1, n_q))
+        )
+        kv_dim_sum = 2 * head_dim
+        eff_kv_heads = n_kv
+    dtype_bytes = 2
+    try:
+        dtype_bytes = int(next(model.parameters()).element_size())
+    except StopIteration:
+        pass
+    bytes_per_tok = n_layers * eff_kv_heads * kv_dim_sum * dtype_bytes
+    rates = [max(1.0, float(r)) for r in (arm_rates or (1.0,))]
+    eff_toks_per_item = sum(
+        (float(seq_len) + float(max_new_tokens)) / r + float(recent_win)
+        for r in rates
+    )
+    kv_gb_per_item = (bytes_per_tok * eff_toks_per_item) / float(1024**3)
+    try:
+        free_b, _ = torch.cuda.mem_get_info(device)
+        free_gb = max(0.5, float(free_b) / float(1024**3))
+    except Exception:
+        return max(1, min(int(max_bs), int(fallback_cpu)))
+    raw_bs = int((free_gb * float(vram_util)) // max(0.05, kv_gb_per_item * float(safety)))
+    chosen = 1 if raw_bs <= 1 else (1 << (min(int(max_bs), raw_bs).bit_length() - 1))
+    print(
+        f"{tag} free_vram={free_gb:.1f}GB kv_per_item={kv_gb_per_item:.2f}GB "
+        f"(L={n_layers} kv_h={eff_kv_heads} n_arms={len(rates)} seq={seq_len}+{max_new_tokens}) -> B={chosen}",
+        flush=True,
+    )
+    return int(chosen)

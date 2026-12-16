@@ -1,0 +1,273 @@
+"""Background telemetry monitor, live VRAM watermark tracking, and online peak profile healing."""
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+import threading
+from typing import Any, Callable
+
+from velarun.scheduler import gpu as gpu_mod
+
+
+def learn_peaks(
+    profile: dict[str, float],
+    *,
+    profile_key: str,
+    measured_peak_gb: float,
+    sibling_rungs: list[tuple[int, str]] | None = None,
+    current_bs: int = 0,
+    blend_down_alpha: float = 0.25,
+) -> float:
+    """Update VRAM profile with measured peak and enforce reverse-monotonicity across batch rungs.
+
+    - Upward observations take immediate effect (`max`).
+    - Slightly lower clean observations gently decay stale conservative estimates (`blend_down_alpha`).
+    - Reverse-monotonicity: any larger batch rung (`bs_other > current_bs`) already in `profile`
+      is raised to at least `updated_gb` so larger batches never estimate less VRAM than smaller ones.
+    """
+    meas = round(max(0.0, float(measured_peak_gb)), 2)
+    if meas <= 0:
+        return float(profile.get(profile_key, 0.0))
+    prev = float(profile.get(profile_key) or 0.0)
+    if prev <= 0 or meas >= prev:
+        updated = meas
+    else:
+        updated = round(prev * (1.0 - float(blend_down_alpha)) + meas * float(blend_down_alpha), 2)
+    profile[profile_key] = updated
+
+    if sibling_rungs and current_bs > 0:
+        for bs_other, pkey_other in sibling_rungs:
+            if bs_other > current_bs and pkey_other in profile:
+                if float(profile[pkey_other]) < updated:
+                    profile[pkey_other] = updated
+    return updated
+
+
+class Monitor:
+    """Background daemon polling GPU VRAM/util, CPU load, Host RAM, and Disk space."""
+
+    def __init__(
+        self,
+        *,
+        sample_s: float = 2.0,
+        gpu_used_probe: Callable[[], dict[int, float]] | None = None,
+        gpu_util_probe: Callable[[], dict[int, float]] | None = None,
+        smi_apps_probe: Callable[[], dict[int, tuple[int, float]]] | None = None,
+        disk_probe: Callable[[], float] | None = None,
+        ram_probe: Callable[[], float | None] | None = None,
+        active_snapshot_path: str | None = None,
+    ) -> None:
+        self.sample_s = max(0.0, float(sample_s))
+        self._gpu_used_probe = gpu_used_probe
+        self._gpu_util_probe = gpu_util_probe
+        self._smi_apps_probe = smi_apps_probe
+        self._disk_probe = disk_probe
+        self._ram_probe = ram_probe
+        self.active_snapshot_path = active_snapshot_path
+
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self.used_gb: dict[int, float] = {}
+        self.peak_used_gb: dict[int, float] = {}
+        self.util_pct: dict[int, float] = {}
+        self.disk_free_gb: float = 999.0
+        self.avail_ram_gb: float | None = None
+        self.load1: float = 0.0
+        self.n_cpu: int = 1
+
+        # Running jobs registered by engine: {name: {gpu, started, vram_est, live_peak, ctrl, ...}}
+        self._active: dict[str, dict[str, Any]] = {}
+
+    def register_job(self, name: str, info: dict[str, Any]) -> None:
+        with self._lock:
+            self._active[name] = dict(info)
+
+    def unregister_job(self, name: str) -> dict[str, Any] | None:
+        with self._lock:
+            return self._active.pop(name, None)
+
+    def update_job(self, name: str, **fields: Any) -> None:
+        with self._lock:
+            rec = self._active.get(name)
+            if rec is not None:
+                rec.update(fields)
+
+    def active_jobs(self) -> dict[str, dict[str, Any]]:
+        with self._lock:
+            return {k: dict(v) for k, v in self._active.items()}
+
+    def sample_once(self) -> None:
+        used = self._gpu_used_probe() if self._gpu_used_probe else {}
+        util = self._gpu_util_probe() if self._gpu_util_probe else {}
+        apps = self._smi_apps_probe() if self._smi_apps_probe else {}
+        disk = self._disk_probe() if self._disk_probe else 999.0
+        ram = self._ram_probe() if self._ram_probe else None
+        l1, ncpu = gpu_mod.cpu_load()
+
+        with self._lock:
+            self.used_gb = dict(used)
+            for g, u in used.items():
+                self.peak_used_gb[g] = max(self.peak_used_gb.get(g, 0.0), float(u))
+            self.util_pct = dict(util)
+            self.disk_free_gb = float(disk)
+            self.avail_ram_gb = ram
+            self.load1 = l1
+            self.n_cpu = ncpu
+            self._sync_live_vram_watermarks_locked(used, apps)
+            snap_jobs = {
+                name: {
+                    "gpu": rec.get("gpu"),
+                    "dev": rec.get("gpu"),
+                    "started": rec.get("started"),
+                    "started_at": rec.get("started_wall") or rec.get("started"),
+                    "vram_gb": round(float(rec.get("live_peak_gb") or rec.get("vram_est") or 0.0), 2),
+                    "live_peak_gb": round(float(rec.get("live_peak_gb") or 0.0), 2),
+                    "cur_bs": rec.get("cur_bs"),
+                    "rung": f"B{rec['cur_bs']}" if rec.get("cur_bs") else "",
+                    "phase": rec.get("phase", ""),
+                    "done": rec.get("done"),
+                    "total": rec.get("total"),
+                }
+                for name, rec in self._active.items()
+            }
+
+        if self.active_snapshot_path:
+            self._write_active_snapshot(snap_jobs, used, util, ram, disk)
+
+    def _sync_live_vram_watermarks_locked(
+        self,
+        used: dict[int, float],
+        apps: dict[int, tuple[int, float]] | None = None,
+    ) -> None:
+        """Promote live card/SID VRAM into active jobs' high-water marks and eval-bs controllers."""
+        by_gpu: dict[int, list[dict[str, Any]]] = {}
+        for rec in self._active.values():
+            g = rec.get("gpu")
+            if isinstance(g, int) and g >= 0:
+                by_gpu.setdefault(g, []).append(rec)
+
+        # Build per-SID attributed VRAM when compute-apps data is available
+        sid_vram: dict[tuple[int, int], float] = {}
+        if apps:
+            for pid, (gidx, u_gb) in apps.items():
+                sid = gpu_mod.sid_of(pid)
+                if sid is not None and sid > 0:
+                    key = (int(gidx), int(sid))
+                    sid_vram[key] = sid_vram.get(key, 0.0) + float(u_gb)
+
+        for g, recs in by_gpu.items():
+            card_u = float(used.get(g, 0.0))
+            if card_u <= 0 and not sid_vram:
+                continue
+            if len(recs) == 1:
+                r = recs[0]
+                sid = int(r.get("sid") or 0)
+                val = sid_vram.get((g, sid), card_u) if sid > 0 else card_u
+                if val <= 0:
+                    val = card_u
+                r["live_cur_gb"] = val
+                r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                ctrl = r.get("eval_ctrl")
+                if ctrl is not None and val > 0:
+                    ctrl.record_vram_sample(val)
+            else:
+                share = card_u / float(len(recs)) if card_u > 0 else 0.0
+                for r in recs:
+                    sid = int(r.get("sid") or 0)
+                    val = sid_vram.get((g, sid), 0.0) if sid > 0 else 0.0
+                    if val <= 0:
+                        val = share
+                    r["live_cur_gb"] = val
+                    r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                    ctrl = r.get("eval_ctrl")
+                    if ctrl is not None and val > 0 and sid > 0 and (g, sid) in sid_vram:
+                        ctrl.record_vram_sample(val)
+
+    def _write_active_snapshot(
+        self,
+        jobs: dict[str, dict[str, Any]],
+        used: dict[int, float],
+        util: dict[int, float],
+        ram: float | None,
+        disk: float,
+    ) -> None:
+        assert self.active_snapshot_path is not None
+        payload = {
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "gpu_used_gb": used,
+            "gpu_util_pct": util,
+            "avail_ram_gb": ram,
+            "disk_free_gb": disk,
+            "active_jobs": jobs,
+            "running": jobs,
+        }
+        try:
+            d = os.path.dirname(os.path.abspath(self.active_snapshot_path))
+            if d:
+                os.makedirs(d, exist_ok=True)
+            tmp = f"{self.active_snapshot_path}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.active_snapshot_path)
+        except OSError:
+            pass
+
+    def format_fill_line(
+        self,
+        *,
+        done_n: int,
+        fail_n: int,
+        pending_n: int,
+        total_vram_by_card: dict[int, float],
+    ) -> str:
+        with self._lock:
+            gpu_bits = []
+            for g in sorted(total_vram_by_card):
+                u = self.used_gb.get(g, 0.0)
+                t = total_vram_by_card[g]
+                ut = self.util_pct.get(g)
+                ut_s = f" {ut:.0f}%" if ut is not None else ""
+                gpu_bits.append(f"G{g}:{u:.1f}/{t:.0f}G{ut_s}")
+            active_bits = []
+            for nm, rec in sorted(self._active.items()):
+                bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
+                prog = (
+                    f"({rec['done']}/{rec['total']})"
+                    if rec.get("done") is not None and rec.get("total")
+                    else ""
+                )
+                active_bits.append(f"{nm}{bs_s}{prog}")
+            ram_s = f" ram={self.avail_ram_gb:.1f}G" if self.avail_ram_gb is not None else ""
+            disk_s = f" disk={self.disk_free_gb:.1f}G" if self.disk_free_gb < 900 else ""
+            return (
+                f"[vr-par] done={done_n} fail={fail_n} pend={pending_n} "
+                f"run={len(self._active)} [{' '.join(gpu_bits)}]{ram_s}{disk_s}"
+                + (f" active={','.join(active_bits[:6])}" if active_bits else "")
+            )
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.sample_s):
+            try:
+                self.sample_once()
+            except Exception:
+                pass
+
+    def start(self) -> None:
+        if self.sample_s <= 0 or self._thread is not None:
+            return
+        self.sample_once()
+        self._thread = threading.Thread(target=self._loop, name="vr-monitor", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t is not None and t.is_alive():
+            try:
+                t.join(timeout=2.0)
+            except Exception:
+                pass
+        self._thread = None

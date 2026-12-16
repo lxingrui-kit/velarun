@@ -1,0 +1,1328 @@
+#!/usr/bin/env python3
+"""Resource-aware multi-GPU DAG batch scheduler (`vr-par`) — v2 modular engine.
+
+Coordinates:
+  - Manifest DAG dependencies (`after=`, `wait=`, `out=`) & critical-path ranking (`planner`)
+  - Multi-dimensional vector bin-packing across VRAM, Host RAM (cgroup v1/v2), CPU,
+    `exclusive=1` cards, `mpc=` caps, `group_caps`, and model co-residency affinity
+  - Adaptive micro-batch (`FlexBatchPlugin`) & eval batch (`EvalBatchPlugin`) rungs
+  - Single-controller live hot-eval-bs upshifting (`hot_ctrl`)
+  - OOM learning, reverse-monotonic profile healing, `rc=137` Host-RAM step-down,
+    `rc=86` FlashAttention eviction solo retry, `rc=85` session deadline graceful drain,
+    `step_timeout_s`, and `EtaOverrunGuard`
+  - Ephemeral warm-state persistence (`host.warm_state`) & zero-touch `profiler.autoprof`
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass, field
+import json
+import math
+import os
+import sys
+import time
+from typing import Any, Callable
+
+from velarun.host import gpu_profile, warm_state
+from velarun.notify import feishu as notify
+from velarun.scheduler import gpu as gpu_mod
+from velarun.scheduler import perf
+from velarun.scheduler.budget import DEADLINE_EXIT_CODE, should_stop_for_deadline
+from velarun.scheduler.gpu import (
+    FLASH_EVICT_EXIT_CODE,
+    OOM_PAT,
+    EvalBatchController,
+    dynamic_ram_reserve_gb,
+    dynamic_vram_reserve_gb,
+    gpu_total,
+    gpu_used,
+    gpus,
+    host_avail_ram_gb,
+    is_oom_log,
+    parse_oom_gb,
+    run_one,
+    task_env,
+)
+from velarun.scheduler.hot_ctrl import HotEvalState, manage_dyn_eval_bs
+from velarun.scheduler.manifest import Job, Manifest, Variant
+from velarun.scheduler.monitor import Monitor, learn_peaks
+from velarun.scheduler.planner import (
+    _solve_card_pack,
+    build_edges,
+    estimates_s,
+    make_span,
+    plan_admit,
+    ranks_s,
+)
+from velarun.scheduler.plugin import (
+    AdaptiveTaskPlugin,
+    DefaultTaskPlugin,
+    EvalBatchPlugin,
+    FlexBatchPlugin,
+    TaskPlugin,
+    load_plugin,
+)
+
+
+@dataclass
+class SchedOptions:
+    """Configuration options for `Scheduler.run()` and `vr-par` CLI."""
+
+    log_dir: str = ""
+    timeout_s: float = 14400.0
+    step_timeout_s: float = 0.0
+    eta_overrun_ratio: float = 0.0
+    budget_ratio: float = 0.96
+    reserve_gb: float = 0.0
+    min_job_gb: float = 1.0
+    peak_margin: float = 1.05
+    max_per_card: int = 0
+    oom_retries: int = 2
+    retry_backoff_s: float = 2.0
+    admit_retry_s: float = 1.0
+    sample_s: float = 2.0
+    heartbeat_s: float = 30.0
+    disk_warn_gb: float = 4.0
+    disk_abort_gb: float = 1.5
+    no_disk_notify: bool = False
+    no_gpu_probe: bool = False
+    no_cpu_probe: bool = False
+    no_ram_probe: bool = False
+    ram_reserve_gb: float = 0.0
+    total_vram_gb: float | None = None
+    gpu_override: list[int] | None = None
+    cpu_cap: int = 0
+    group_caps: dict[str, int] = field(default_factory=dict)
+    profile_path: str = ""
+    perf_path: str = ""
+    run_id: str = ""
+    dry_run: bool = False
+    enable_hot_eval_bs: bool = True
+    enable_autoprof: bool = False
+    enable_warm_state: bool = True
+    flash_evict_policy: str = "retry_solo"  # "retry_solo" | "abort"
+    start_gap_s: float = 0.0
+    starvation_timeout_s: float = 600.0
+    max_eval_bs: int = 0  # 0 = uncapped
+    allow_multilane_upshift: bool = False
+    enable_rollout: bool = True
+    write_failed_json: bool = True
+
+
+@dataclass
+class RunResult:
+    """Outcome summary returned by `Scheduler.run()`."""
+
+    done: list[tuple[str, float]]
+    fails: list[tuple[str, str]]
+    skipped: list[str]
+    disk_full: bool = False
+    deadline_stopped: bool = False
+    wall_s: float = 0.0
+    rc: int = 0
+    stats: dict[str, Any] = field(default_factory=dict)
+
+
+def _read_tail(path: str, max_bytes: int = 16384) -> str:
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            sz = fh.tell()
+            fh.seek(max(0, sz - max_bytes))
+            return fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _load_vram_profile(path: str, namespace: str | None) -> dict[str, float]:
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    if namespace and raw.get("_scale") and str(raw.get("_scale")) != str(namespace):
+        return {}
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        if k == "_scale":
+            continue
+        try:
+            fv = float(v)
+            if fv > 0:
+                out[str(k)] = fv
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _save_vram_profile(path: str, profile: dict[str, float], namespace: str | None) -> None:
+    if not path:
+        return
+    try:
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        doc: dict[str, Any] = dict(sorted(profile.items()))
+        if namespace:
+            doc["_scale"] = str(namespace)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(doc, fh, ensure_ascii=False, indent=2, sort_keys=True)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def _drop_dead_profile(
+    profile: dict[str, float],
+    failed_pkey: str,
+    *,
+    failed_bs: int = 0,
+    sibling_rungs: list[tuple[int, str]] | None = None,
+) -> None:
+    """Invalidate a failed profile key without corrupting higher flex/eval rungs."""
+    profile.pop(failed_pkey, None)
+    if sibling_rungs and failed_bs > 0:
+        # Higher rungs remain valid (or stricter); only drop equal/smaller rungs that were clearly under-estimated
+        for bs_other, pkey_other in sibling_rungs:
+            if bs_other == failed_bs:
+                profile.pop(pkey_other, None)
+
+
+def _check_done_files(done_paths: list[str], workdir: str) -> list[str]:
+    missing: list[str] = []
+    for rel in done_paths:
+        p = rel if os.path.isabs(rel) else os.path.join(workdir, rel)
+        try:
+            if not os.path.exists(p):
+                missing.append(rel)
+            elif os.path.isfile(p) and os.path.getsize(p) <= 0:
+                missing.append(rel)
+        except OSError:
+            missing.append(rel)
+    return missing
+
+
+def _wait_ready(wait_paths: list[str], workdir: str) -> bool:
+    for rel in wait_paths:
+        p = rel if os.path.isabs(rel) else os.path.join(workdir, rel)
+        if not os.path.exists(p):
+            return False
+    return True
+
+
+def _normalize_jobs(
+    jobs: list[tuple[str, float, str] | Job],
+    attrs: dict[str, dict[str, Any]] | None,
+) -> list[Job]:
+    attrs_map = attrs or {}
+    out: list[Job] = []
+    for item in jobs:
+        if isinstance(item, Job):
+            out.append(item)
+            continue
+        name, vram, cmd = item
+        ad = dict(attrs_map.get(name) or {})
+
+        def _csv(v: Any) -> list[str]:
+            if not v:
+                return []
+            if isinstance(v, (list, tuple)):
+                return [str(x).strip().replace("\\", "/") for x in v if str(x).strip()]
+            return [x.strip().replace("\\", "/") for x in str(v).split(",") if x.strip()]
+
+        def _b(v: Any) -> bool:
+            return str(v or "").strip().lower() in ("1", "true", "yes", "on")
+
+        mpc_val = None
+        if ad.get("mpc") not in (None, ""):
+            try:
+                mpc_val = int(ad["mpc"])
+            except (TypeError, ValueError):
+                mpc_val = None
+        ram_val = 0.0
+        if ad.get("host_ram") not in (None, ""):
+            try:
+                ram_val = float(ad["host_ram"])
+            except (TypeError, ValueError):
+                ram_val = 0.0
+        out.append(
+            Job(
+                name=str(name),
+                cmd=str(cmd),
+                vram_gb=float(vram),
+                wait=_csv(ad.get("wait")),
+                after=_csv(ad.get("after")),
+                cpu=_b(ad.get("cpu")) or float(vram) <= 0.0,
+                exclusive=_b(ad.get("exclusive")),
+                fixed_batch=_b(ad.get("fixed_batch")),
+                host_ram_gb=ram_val,
+                out=str(ad.get("out") or "").replace("\\", "/"),
+                done=_csv(ad.get("done")),
+                group=str(ad.get("group") or ""),
+                mpc=mpc_val,
+                attrs={k: str(v) for k, v in ad.items()},
+            )
+        )
+    return out
+
+
+def run_batch(
+    jobs: list[tuple[str, float, str] | Job],
+    total_vram_gb: float,
+    log_dir: str,
+    timeout_s: float = 14400.0,
+    *,
+    stats: dict[str, Any] | None = None,
+    runner: Callable[..., tuple[str, bool, float, str, int, int]] | None = None,
+    free_probe: Callable[[], dict[int, float]] | None = gpu_used,
+    cpu_probe: bool = True,
+    ram_probe: Callable[[], float | None] | None = None,
+    disk_probe: Callable[[], float] | None = None,
+    disk_warn_gb: float = 4.0,
+    disk_abort_gb: float = 1.5,
+    disk_notify: bool = True,
+    budget_ratio: float = 0.96,
+    reserve_gb: float = 0.0,
+    ram_reserve_gb: float = 0.0,
+    min_job_gb: float = 1.0,
+    peak_margin: float = 1.05,
+    max_per_card: int = 0,
+    oom_retries: int = 2,
+    retry_backoff_s: float = 2.0,
+    admit_retry_s: float = 1.0,
+    sample_s: float = 2.0,
+    heartbeat_s: float = 30.0,
+    step_timeout_s: float = 0.0,
+    eta_overrun_ratio: float = 0.0,
+    profile: dict[str, float] | None = None,
+    profile_path: str = "",
+    perf_profile: dict | None = None,
+    perf_path: str = "",
+    attrs: dict[str, dict[str, Any]] | None = None,
+    group_caps: dict[str, int] | None = None,
+    gpu_ids: list[int] | None = None,
+    gpu_name: str = "",
+    cpu_cap: int = 0,
+    workdir: str | None = None,
+    plugin: TaskPlugin | None = None,
+    run_id: str = "",
+    enable_hot_eval_bs: bool = True,
+    enable_autoprof: bool = False,
+    enable_warm_state: bool = False,
+    flash_evict_policy: str = "retry_solo",
+    start_gap_s: float = 0.0,
+    starvation_timeout_s: float = 600.0,
+    max_eval_bs: int = 0,
+    allow_multilane_upshift: bool = False,
+    enable_rollout: bool = True,
+    write_failed_json: bool = True,
+    on_job_done: Callable[[str, bool, float, int], None] | None = None,
+) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
+    """Run a batch of DAG jobs with dynamic VRAM/RAM/CPU packing, OOM learning, and live eval upshifting."""
+    t_batch0 = time.monotonic()
+    plug = plugin or DefaultTaskPlugin()
+    root = os.path.abspath(workdir or os.getcwd())
+    os.makedirs(log_dir, exist_ok=True)
+    st = stats if stats is not None else {}
+    st.setdefault("skipped", [])
+    st.setdefault("disk_full", False)
+    st.setdefault("deadline_stopped", False)
+    st.setdefault("oom_events", 0)
+    st.setdefault("hot_upshifts", 0)
+
+    job_list = _normalize_jobs(jobs, attrs)
+    by_name: dict[str, Job] = {j.name: j for j in job_list}
+    attrs_map = {j.name: j.to_attr_dict() for j in job_list}
+    edges = build_edges(job_list, attrs_map, plugin=plug)
+
+    scale = plug.profile_namespace()
+    prof = profile if profile is not None else _load_vram_profile(profile_path, scale)
+    pprof = perf_profile if perf_profile is not None else (perf.load(perf_path) if perf_path else perf.new_profile())
+
+    # Discover GPUs
+    if gpu_ids:
+        card_ids = list(gpu_ids)
+        card_totals = {g: float(total_vram_gb) for g in card_ids}
+        g_name = gpu_name or "GPU"
+    else:
+        detected = gpus() if (free_probe is not None and total_vram_gb <= 0) else []
+        if detected:
+            card_ids = [idx for idx, _, _ in detected]
+            card_totals = {idx: tot for idx, _, tot in detected}
+            g_name = gpu_name or detected[0][1]
+        else:
+            card_ids = [0]
+            card_totals = {0: max(1.0, float(total_vram_gb))}
+            g_name = gpu_name or "GPU"
+
+    eff_reserve = (
+        float(reserve_gb)
+        if float(reserve_gb) > 0
+        else dynamic_vram_reserve_gb(min(card_totals.values()))
+    )
+    budget_by_card = {
+        g: max(1.0, min(tot * float(budget_ratio), tot - eff_reserve))
+        for g, tot in card_totals.items()
+    }
+
+    # Restore ephemeral warm state peaks & eval_bs caps if enabled
+    gpu_sig = f"{g_name}:{int(min(card_totals.values()))}G"
+    warm_eval_safe: dict[str, int] = {}
+    warm_oom_caps: dict[str, int] = {}
+    warm_oom_ctx: dict[str, dict[str, Any]] = {}
+    if enable_warm_state and warm_state.enabled():
+        wdoc = warm_state.load_warm_state(gpu_sig=gpu_sig, namespace=scale or "")
+        for k, v in (wdoc.get("vram_peaks") or {}).items():
+            try:
+                fv = float(v)
+                if fv > float(prof.get(k, 0.0)):
+                    prof[k] = fv
+            except (TypeError, ValueError):
+                pass
+        warm_eval_safe = {str(k): int(v) for k, v in (wdoc.get("eval_bs_safe") or {}).items() if int(v or 0) > 0}
+        warm_oom_caps = {str(k): int(v) for k, v in (wdoc.get("oom_caps") or {}).items() if int(v or 0) > 0}
+        warm_oom_ctx = {
+            str(k): dict(v) for k, v in (wdoc.get("oom_context") or {}).items() if isinstance(v, dict)
+        }
+
+    # Pre-compute variants, families, ranks
+    variants_by_job: dict[str, list[Variant]] = {}
+    base_fam: dict[str, str] = {}
+    for j in job_list:
+        vlist = list(plug.variants(j, scale))
+        lock = plug.resume_lock(j, root)
+        if lock is not None:
+            lm, la, _ep, _st = lock
+            locked = [v for v in vlist if v.micro_bs == lm and v.grad_accum == la]
+            if locked:
+                vlist = locked
+        variants_by_job[j.name] = vlist
+        base_fam[j.name] = vlist[0].family if vlist else plug.shape_key(j.cmd, scale)
+
+    est = estimates_s(job_list, pprof, g_name, base_fam)
+    rk = ranks_s(edges, est)
+    max_rk = max(rk.values(), default=1.0) or 1.0
+
+    # Disk / RAM / CPU probes
+    _disk_fn = disk_probe if disk_probe is not None else (lambda: gpu_mod.disk_avail_gb(root))
+    _ram_fn = ram_probe if ram_probe is not None else (host_avail_ram_gb if os.name == "posix" else (lambda: None))
+    _used_fn = free_probe if free_probe is not None else None
+
+    monitor = Monitor(
+        sample_s=sample_s,
+        gpu_used_probe=_used_fn,
+        gpu_util_probe=(gpu_mod.gpu_util if _used_fn is gpu_used else None),
+        smi_apps_probe=(gpu_mod.smi_apps if (_used_fn is gpu_used and os.name == "posix") else None),
+        disk_probe=_disk_fn,
+        ram_probe=_ram_fn,
+        active_snapshot_path=os.path.join(log_dir, ".active_jobs.json") if sample_s > 0 else None,
+    )
+    monitor.start()
+    disk_warned = False
+    last_launch_ts: dict[int, float] = {}
+    starve_since: float | None = None
+
+    pending: list[str] = [j.name for j in job_list]
+    done_list: list[tuple[str, float]] = []
+    done_set: set[str] = set()
+    fail_list: list[tuple[str, str]] = []
+    fail_set: set[str] = set()
+    skipped_set: set[str] = set()
+
+    # Per-job retry & rung tracking
+    oom_attempts: dict[str, int] = {}
+    err_attempts: dict[str, int] = {}
+    evict_attempts: dict[str, int] = {}
+    min_vram_floor: dict[str, float] = {}
+    banned_rungs: dict[str, set[int]] = {}
+    ready_after_ts: dict[str, float] = {}
+
+    # Active futures
+    # fut -> {name, gpu, variant, cost, started, ctrl, hot_state, lanes_at_start}
+    inflight: dict[Future, dict[str, Any]] = {}
+    acct_used: dict[int, float] = {g: 0.0 for g in card_ids}
+    running_cnt: dict[int, int] = {g: 0 for g in card_ids}
+    running_models: dict[int, set[str]] = {g: set() for g in card_ids}
+    running_groups: dict[str, int] = {}
+    running_cpu_jobs = 0
+
+    g_caps = dict(group_caps or {})
+    max_workers = max(4, len(card_ids) * 6 + max(2, cpu_cap or 4))
+    pool = ThreadPoolExecutor(max_workers=max_workers)
+    last_hb_log = time.monotonic()
+
+    def _effective_variant_vram(job: Job, v: Variant, all_v: list[Variant]) -> float:
+        if job.cpu:
+            return 0.0
+        # 1. Direct profile hit
+        if v.profile_key in prof:
+            base = float(prof[v.profile_key])
+        else:
+            # 2. Interpolate from another profiled rung of this job
+            anchor = next((o for o in all_v if o.profile_key in prof and o.micro_bs > 0), None)
+            if anchor is not None and v.micro_bs > 0:
+                base = plug.estimate_rung_vram(
+                    v.micro_bs,
+                    anchor_m=anchor.micro_bs,
+                    anchor_gb=float(prof[anchor.profile_key]),
+                    scale=scale,
+                    min_gb=min_job_gb,
+                )
+            else:
+                # 3. Perf profile family peak or declared manifest VRAM
+                pf_gb = perf.per_task_gb(pprof, g_name, v.family)
+                base = float(pf_gb) if (pf_gb and pf_gb > 0) else float(v.vram_gb)
+                if hasattr(plug, "unprofiled_vram_floor"):
+                    base = max(base, float(plug.unprofiled_vram_floor(v.cmd, scale, v.micro_bs or 1, base)))
+        floored = max(base * float(peak_margin), min_vram_floor.get(job.name, 0.0), float(min_job_gb))
+        return round(floored, 2)
+
+    def _prune_orphans() -> None:
+        changed = True
+        while changed:
+            changed = False
+            for nm in list(pending):
+                bad_ups = edges.get(nm, set()) & (fail_set | skipped_set)
+                if bad_ups:
+                    j = by_name[nm]
+                    # Only skip if wait files don't already exist on disk
+                    if not j.wait or not _wait_ready(j.wait, root):
+                        pending.remove(nm)
+                        skipped_set.add(nm)
+                        st["skipped"].append(nm)
+                        changed = True
+
+    def _submit_job(job: Job, dev: int, var: Variant, cost_gb: float) -> None:
+        nonlocal running_cpu_jobs
+        ctrl: EvalBatchController | None = None
+        hot_st: HotEvalState | None = None
+        is_hot = (
+            enable_hot_eval_bs
+            and (not job.cpu)
+            and (not job.fixed_batch)
+            and hasattr(plug, "is_hot_eval_bs")
+            and bool(plug.is_hot_eval_bs(var.cmd, attrs_map.get(job.name)))
+        )
+        if is_hot and runner is None:
+            init_bs = var.eval_bs or var.micro_bs or 1
+            if var.profile_key in warm_eval_safe:
+                init_bs = max(init_bs, warm_eval_safe[var.profile_key])
+            if var.profile_key in warm_oom_caps and warm_oom_caps[var.profile_key] <= init_bs:
+                init_bs = max(1, warm_oom_caps[var.profile_key] - 1)
+            ctrl = EvalBatchController(job.name, init_bs, ctrl_dir=log_dir, max_bs=max_eval_bs)
+            if var.profile_key in warm_oom_caps:
+                ctrl.oom_cap_bs = warm_oom_caps[var.profile_key]
+            if var.profile_key in warm_oom_ctx:
+                ctrl.restore_oom_context(warm_oom_ctx[var.profile_key])
+            hot_st = HotEvalState()
+
+        autoprof_out = os.path.join(log_dir, f"{job.name}.prof.json") if enable_autoprof else None
+        env = task_env(
+            device=None if job.cpu else dev,
+            cpu=job.cpu,
+            eval_bs_ctrl_path=ctrl.ctrl_path if ctrl else None,
+            autoprof_out=autoprof_out,
+            autoprof_job=job.name,
+            autoprof_root=root,
+        )
+
+        def _on_hb(jname: str, hb: dict) -> None:
+            monitor.update_job(
+                jname,
+                phase=hb.get("phase", ""),
+                done=hb.get("done"),
+                total=hb.get("total"),
+                cur_bs=hb.get("bs") or (ctrl.cur_bs if ctrl else None),
+            )
+
+        if runner is not None:
+            fut = pool.submit(runner, job.name, var.cmd, log_dir, timeout_s)
+        else:
+            fut = pool.submit(
+                run_one,
+                job.name,
+                var.cmd,
+                log_dir,
+                timeout_s,
+                env=env,
+                cwd=root,
+                step_timeout_s=step_timeout_s,
+                eta_overrun_ratio=eta_overrun_ratio,
+                eval_ctrl=ctrl,
+                on_heartbeat=_on_hb,
+            )
+
+        lanes_now = 1
+        if job.cpu:
+            running_cpu_jobs += 1
+        else:
+            acct_used[dev] = acct_used.get(dev, 0.0) + cost_gb
+            running_cnt[dev] = running_cnt.get(dev, 0) + 1
+            lanes_now = running_cnt[dev]
+            mk = plug.model_key(var.cmd) if hasattr(plug, "model_key") else None
+            if mk:
+                running_models[dev].add(mk)
+        if job.group:
+            running_groups[job.group] = running_groups.get(job.group, 0) + 1
+
+        meta = {
+            "name": job.name,
+            "job": job,
+            "gpu": -1 if job.cpu else dev,
+            "variant": var,
+            "cost": cost_gb,
+            "started": time.monotonic(),
+            "ctrl": ctrl,
+            "hot_state": hot_st,
+            "lanes_at_start": lanes_now,
+        }
+        inflight[fut] = meta
+        monitor.register_job(
+            job.name,
+            {
+                "gpu": -1 if job.cpu else dev,
+                "started": meta["started"],
+                "started_wall": time.time(),
+                "vram_est": cost_gb,
+                "live_peak_gb": 0.0,
+                "eval_ctrl": ctrl,
+                "cur_bs": ctrl.cur_bs if ctrl else (var.micro_bs or None),
+            },
+        )
+        if not job.cpu:
+            last_launch_ts[dev] = time.monotonic()
+
+    try:
+        while pending or inflight:
+            # 1. Reap completed futures
+            finished_futs = [f for f in list(inflight) if f.done()]
+            for fut in finished_futs:
+                meta = inflight.pop(fut)
+                job: Job = meta["job"]
+                var: Variant = meta["variant"]
+                dev: int = meta["gpu"]
+                cost_gb: float = meta["cost"]
+                ctrl: EvalBatchController | None = meta["ctrl"]
+                lanes_at_start: int = meta["lanes_at_start"]
+                mon_rec = monitor.unregister_job(job.name) or {}
+
+                if job.cpu:
+                    running_cpu_jobs = max(0, running_cpu_jobs - 1)
+                else:
+                    acct_used[dev] = max(0.0, acct_used.get(dev, 0.0) - cost_gb)
+                    running_cnt[dev] = max(0, running_cnt.get(dev, 0) - 1)
+                    if running_cnt[dev] == 0:
+                        running_models[dev].clear()
+                if job.group:
+                    running_groups[job.group] = max(0, running_groups.get(job.group, 0) - 1)
+
+                try:
+                    _nm, ok, elapsed_s, log_path, _pid, rc = fut.result()
+                except Exception as exc:
+                    ok, elapsed_s, log_path, rc = False, time.monotonic() - meta["started"], "", 1
+                    print(f"[vr-par] runner exception for {job.name}: {exc}", file=sys.stderr, flush=True)
+
+                if ctrl is not None:
+                    if enable_warm_state and warm_state.enabled():
+                        solo_oom_cap = ctrl.oom_cap_bs if not ctrl.oom_was_contention else None
+                        warm_state.record_eval_bs_state(
+                            var.profile_key,
+                            safe_bs=ctrl.proven_safe_bs if ok else None,
+                            oom_cap_bs=solo_oom_cap,
+                            oom_context=ctrl.export_oom_context() if ctrl.oom_count > 0 else None,
+                            gpu_sig=gpu_sig,
+                            namespace=scale or "",
+                        )
+                    ctrl.cleanup()
+
+                # Check deadline exit code
+                if rc == DEADLINE_EXIT_CODE:
+                    st["deadline_stopped"] = True
+                    skipped_set.add(job.name)
+                    st["skipped"].append(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
+                    continue
+
+                # Post-run `done=` verification
+                missing_done = _check_done_files(job.done, root) if (ok and job.done) else []
+                if ok and missing_done:
+                    ok = False
+                    rc = 1
+
+                if ok:
+                    done_list.append((job.name, round(elapsed_s, 3)))
+                    done_set.add(job.name)
+                    live_peak = float(mon_rec.get("live_peak_gb") or 0.0)
+                    siblings = [(v.micro_bs, v.profile_key) for v in variants_by_job.get(job.name, ())]
+                    if not job.cpu and live_peak > 0.2:
+                        learn_peaks(
+                            prof,
+                            profile_key=var.profile_key,
+                            measured_peak_gb=live_peak,
+                            sibling_rungs=siblings,
+                            current_bs=var.micro_bs,
+                        )
+                        _save_vram_profile(profile_path, prof, scale)
+                        if enable_warm_state and warm_state.enabled():
+                            warm_state.record_vram_peak(
+                                var.profile_key, live_peak, gpu_sig=gpu_sig, namespace=scale or ""
+                            )
+                    if not job.cpu:
+                        perf.record_task(
+                            pprof,
+                            gpu=g_name,
+                            family=var.family,
+                            lanes=lanes_at_start,
+                            task_s=elapsed_s,
+                            batch=var.micro_bs or None,
+                            peak_gb=live_peak if live_peak > 0 else None,
+                            total_gb=card_totals.get(dev),
+                            run_id=run_id or None,
+                        )
+                    if on_job_done:
+                        on_job_done(job.name, True, elapsed_s, rc)
+                    continue
+
+                # Failure handling
+                tail = _read_tail(log_path)
+                siblings = [(v.micro_bs, v.profile_key) for v in variants_by_job.get(job.name, ())]
+
+                # A. FlashAttention eviction guard (rc=86) -> configurable abort vs solo retry
+                if rc == FLASH_EVICT_EXIT_CODE:
+                    if str(flash_evict_policy).lower() == "abort":
+                        fail_list.append((job.name, "FlashAttention evicted (rc=86, policy=abort)"))
+                        fail_set.add(job.name)
+                        for rem_nm in list(pending):
+                            pending.remove(rem_nm)
+                            skipped_set.add(rem_nm)
+                            st["skipped"].append(rem_nm)
+                        if on_job_done:
+                            on_job_done(job.name, False, elapsed_s, rc)
+                        continue
+                    if evict_attempts.get(job.name, 0) < 1:
+                        evict_attempts[job.name] = evict_attempts.get(job.name, 0) + 1
+                        job.exclusive = True
+                        ready_after_ts[job.name] = time.monotonic() + retry_backoff_s
+                        pending.insert(0, job.name)
+                        continue
+
+                # B. Host-RAM SIGKILL (rc=137) -> step down rung cleanly & raise host_ram estimate
+                if rc == 137 and oom_attempts.get(job.name, 0) < int(oom_retries):
+                    oom_attempts[job.name] = oom_attempts.get(job.name, 0) + 1
+                    st["oom_events"] += 1
+                    if var.micro_bs > 1:
+                        banned_rungs.setdefault(job.name, set()).add(var.micro_bs)
+                    job.host_ram_gb = max(job.host_ram_gb * 1.5, 16.0)
+                    ready_after_ts[job.name] = time.monotonic() + retry_backoff_s
+                    pending.insert(0, job.name)
+                    continue
+
+                # C. CUDA OOM -> learn bound, ban rung if flex/eval, retry up to oom_retries
+                if is_oom_log(tail):
+                    st["oom_events"] += 1
+                    parsed_gb = parse_oom_gb(tail)
+                    learned = (
+                        math.ceil(parsed_gb)
+                        if parsed_gb and parsed_gb > 0
+                        else round(max(cost_gb * 1.35, float(job.vram_gb) * 1.25), 2)
+                    )
+                    _drop_dead_profile(prof, var.profile_key, failed_bs=var.micro_bs, sibling_rungs=siblings)
+                    prof[var.profile_key] = max(float(prof.get(var.profile_key, 0.0)), float(learned))
+                    _save_vram_profile(profile_path, prof, scale)
+                    if enable_warm_state and warm_state.enabled():
+                        warm_state.record_vram_peak(
+                            var.profile_key, float(learned), gpu_sig=gpu_sig, namespace=scale or ""
+                        )
+                    min_vram_floor[job.name] = max(min_vram_floor.get(job.name, 0.0), float(learned))
+                    if len(variants_by_job.get(job.name, ())) > 1 and var.micro_bs > 1:
+                        banned_rungs.setdefault(job.name, set()).add(var.micro_bs)
+                    if oom_attempts.get(job.name, 0) < int(oom_retries):
+                        oom_attempts[job.name] = oom_attempts.get(job.name, 0) + 1
+                        ready_after_ts[job.name] = time.monotonic() + retry_backoff_s
+                        pending.insert(0, job.name)
+                        continue
+                    fail_list.append((job.name, f"CUDA OOM after {oom_attempts.get(job.name, 0) + 1} attempts"))
+                    fail_set.add(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
+                    continue
+
+                # D. Non-OOM failure (including missing `done=` files): 1 retry (2 total attempts)
+                if err_attempts.get(job.name, 0) < 1:
+                    err_attempts[job.name] = err_attempts.get(job.name, 0) + 1
+                    ready_after_ts[job.name] = time.monotonic() + retry_backoff_s
+                    pending.insert(0, job.name)
+                    continue
+
+                reason = f"missing done files {missing_done}" if missing_done else f"exit rc={rc}"
+                fail_list.append((job.name, reason))
+                fail_set.add(job.name)
+                if on_job_done:
+                    on_job_done(job.name, False, elapsed_s, rc)
+
+            # 2. Prune orphans whose upstream producers failed
+            _prune_orphans()
+
+            # 3. Check session deadline before admitting new work
+            if pending and should_stop_for_deadline():
+                st["deadline_stopped"] = True
+                for nm in list(pending):
+                    pending.remove(nm)
+                    skipped_set.add(nm)
+                    st["skipped"].append(nm)
+
+            # 4. Two-tier disk space guard (warn then abort with rc=3)
+            if pending:
+                avail_disk = float(_disk_fn())
+                if (not disk_warned) and disk_warn_gb > disk_abort_gb and avail_disk < float(disk_warn_gb):
+                    disk_warned = True
+                    print(
+                        f"[vr-par][WARN] Disk free {avail_disk:.2f} GiB < {disk_warn_gb:.2f} GiB warn threshold",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    if disk_notify:
+                        try:
+                            notify.warn(
+                                "disk low",
+                                detail=f"Disk free {avail_disk:.2f} GiB < {disk_warn_gb:.2f} GiB",
+                            )
+                        except Exception:
+                            pass
+                if avail_disk < float(disk_abort_gb):
+                    st["disk_full"] = True
+                    if disk_notify:
+                        try:
+                            notify.send(
+                                f"Disk free {avail_disk:.2f} GiB < {disk_abort_gb:.2f} GiB; aborting {len(pending)} pending jobs.",
+                                title="velarun disk full",
+                            )
+                        except Exception:
+                            pass
+                    for nm in list(pending):
+                        pending.remove(nm)
+                        skipped_set.add(nm)
+                        st["skipped"].append(nm)
+
+            # 5. Manage live hot-eval-bs upshift for active eval jobs
+            if inflight and enable_hot_eval_bs:
+                live_used = _used_fn() if _used_fn is not None else {}
+                pend_gpu_vram = [
+                    float(by_name[n].vram_gb)
+                    for n in pending
+                    if not by_name[n].cpu and edges.get(n, set()).issubset(done_set)
+                ]
+                min_peer_gb = min(pend_gpu_vram) if pend_gpu_vram else None
+                for meta in inflight.values():
+                    ctrl = meta.get("ctrl")
+                    hst = meta.get("hot_state")
+                    dev = meta.get("gpu", -1)
+                    if ctrl is None or hst is None or dev < 0:
+                        continue
+                    cur_u = float(live_used.get(dev, meta["cost"]))
+                    unalloc_other = sum(
+                        max(0.0, float(m2["cost"]) - float(monitor.active_jobs().get(m2["name"], {}).get("live_cur_gb") or 0.0))
+                        for m2 in inflight.values()
+                        if m2 is not meta and m2.get("gpu") == dev
+                    )
+                    new_bs = manage_dyn_eval_bs(
+                        ctrl,
+                        hst,
+                        card_used_gb=cur_u,
+                        card_total_gb=card_totals.get(dev, float(total_vram_gb)),
+                        reserve_gb=eff_reserve,
+                        running_on_card=running_cnt.get(dev, 1),
+                        unalloc_other_gb=unalloc_other,
+                        allow_multilane=allow_multilane_upshift,
+                        pending_peer_min_vram_gb=min_peer_gb,
+                    )
+                    if new_bs is not None:
+                        st["hot_upshifts"] += 1
+                        monitor.update_job(meta["name"], cur_bs=new_bs)
+
+            # 6. Admit ready jobs
+            now_m = time.monotonic()
+            ready_names = [
+                nm for nm in pending
+                if edges.get(nm, set()).issubset(done_set)
+                and now_m >= ready_after_ts.get(nm, 0.0)
+                and _wait_ready(by_name[nm].wait, root)
+            ]
+
+            if ready_names:
+                # 6a. Admit CPU-only jobs
+                cpu_limit = max(1, int(cpu_cap)) if cpu_cap > 0 else max(2, gpu_profile.cpu_count() // 2)
+                for nm in list(ready_names):
+                    j = by_name[nm]
+                    if not j.cpu:
+                        continue
+                    if running_cpu_jobs >= cpu_limit:
+                        continue
+                    if j.group and j.group in g_caps and running_groups.get(j.group, 0) >= g_caps[j.group]:
+                        continue
+                    pending.remove(nm)
+                    ready_names.remove(nm)
+                    var = variants_by_job[nm][0]
+                    _submit_job(j, -1, var, 0.0)
+
+                # 6b. Admit GPU jobs via multi-dimensional vector bin-packing
+                gpu_ready = [nm for nm in ready_names if not by_name[nm].cpu]
+                if gpu_ready:
+                    live_used = _used_fn() if _used_fn is not None else {}
+                    avail_ram = _ram_fn() if _ram_fn is not None else None
+                    ram_res = (
+                        float(ram_reserve_gb)
+                        if float(ram_reserve_gb) > 0
+                        else dynamic_ram_reserve_gb(avail_ram)
+                    )
+                    ram_rem = max(0.0, avail_ram - ram_res) if avail_ram is not None else None
+                    cpu_rem = None
+                    if cpu_probe:
+                        l1, ncpu = gpu_mod.cpu_load()
+                        cpu_rem = max(1.0, float(ncpu) - l1)
+
+                    acct_rem_by_card = {
+                        g: max(0.0, budget_by_card[g] - acct_used.get(g, 0.0))
+                        for g in card_ids
+                    }
+                    free_rem_by_card = {
+                        g: (
+                            max(0.0, card_totals[g] - eff_reserve - float(live_used[g]))
+                            if g in live_used
+                            else acct_rem_by_card[g]
+                        )
+                        for g in card_ids
+                    }
+                    slot_cap_by_card = {
+                        g: (
+                            max(0, int(max_per_card) - running_cnt.get(g, 0))
+                            if max_per_card > 0
+                            else max(1, 16 - running_cnt.get(g, 0))
+                        )
+                        for g in card_ids
+                    }
+                    group_rem = {
+                        grp: max(0, cap - running_groups.get(grp, 0))
+                        for grp, cap in g_caps.items()
+                    }
+
+                    cands: list[dict[str, Any]] = []
+                    for nm in gpu_ready:
+                        j = by_name[nm]
+                        all_v = variants_by_job[nm]
+                        banned = banned_rungs.get(nm, set())
+                        usable = [v for v in all_v if v.micro_bs not in banned] or [all_v[-1]]
+                        opts = []
+                        for v in usable:
+                            cost = _effective_variant_vram(j, v, all_v)
+                            opts.append({
+                                "m": v.micro_bs,
+                                "a": v.grad_accum,
+                                "cmd": v.cmd,
+                                "fam": v.family,
+                                "pkey": v.profile_key,
+                                "eff": v.eff,
+                                "cost": cost,
+                                "need": cost,
+                                "variant": v,
+                            })
+                        cands.append({
+                            "name": nm,
+                            "prio_w": round(1.0 + 0.15 * (rk.get(nm, 0.0) / max_rk), 4),
+                            "exclusive": j.exclusive,
+                            "card_cap": int(j.mpc or 0),
+                            "cores": 1.0,
+                            "host_ram_gb": j.host_ram_gb,
+                            "group": j.group,
+                            "model_key": plug.model_key(j.cmd) if hasattr(plug, "model_key") else None,
+                            "opts": opts,
+                        })
+
+                    admit_plan = plan_admit(
+                        cands,
+                        cards=card_ids,
+                        acct_rem_by_card=acct_rem_by_card,
+                        free_rem_by_card=free_rem_by_card,
+                        slot_cap_by_card=slot_cap_by_card,
+                        running_cnt_by_card=running_cnt,
+                        running_models_by_card=running_models,
+                        card_total_gb=card_totals,
+                        cpu_rem=cpu_rem,
+                        ram_rem=ram_rem,
+                        group_rem=group_rem,
+                        perf_profile=pprof,
+                        gpu_name=g_name,
+                        enable_rollout=enable_rollout,
+                        edges=edges,
+                    )
+
+                    # Solo fallback: if nothing is running on an idle card and a job's estimate slightly
+                    # exceeds card budget, still run the smallest rung solo rather than deadlocking.
+                    if not admit_plan and not inflight and cands:
+                        idle_g = card_ids[0]
+                        top_c = max(cands, key=lambda c: c["prio_w"])
+                        smallest_opt = min(top_c["opts"], key=lambda o: o["cost"])
+                        admit_plan = [(idle_g, top_c, smallest_opt)]
+
+                    admitted_now = 0
+                    for dev, cand, opt in admit_plan:
+                        nm = cand["name"]
+                        if nm not in pending:
+                            continue
+                        if start_gap_s > 0 and running_cnt.get(dev, 0) > 0:
+                            last_t = last_launch_ts.get(dev, 0.0)
+                            if (time.monotonic() - last_t) < float(start_gap_s):
+                                continue
+                        pending.remove(nm)
+                        _submit_job(by_name[nm], dev, opt["variant"], float(opt["cost"]))
+                        admitted_now += 1
+                    if admitted_now > 0:
+                        starve_since = None
+
+            # 6c. Deadlock / starvation escape when nothing is running and nothing is ready
+            if pending and not inflight:
+                if not ready_names:
+                    # All pending jobs are waiting on external `wait=` files or cyclic deps
+                    if starve_since is None:
+                        starve_since = time.monotonic()
+                    elif starvation_timeout_s > 0 and (time.monotonic() - starve_since) >= float(starvation_timeout_s):
+                        for nm in list(pending):
+                            pending.remove(nm)
+                            skipped_set.add(nm)
+                            st["skipped"].append(nm)
+                        print(
+                            f"[vr-par] starvation/orphan deadlock escape after {starvation_timeout_s:.0f}s; "
+                            f"skipped {len(st['skipped'])} blocked job(s)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            else:
+                starve_since = None
+
+            # 7. Periodic heartbeat log
+            if heartbeat_s > 0 and (time.monotonic() - last_hb_log) >= heartbeat_s:
+                print(
+                    monitor.format_fill_line(
+                        done_n=len(done_list),
+                        fail_n=len(fail_list),
+                        pending_n=len(pending),
+                        total_vram_by_card=card_totals,
+                    ),
+                    flush=True,
+                )
+                last_hb_log = time.monotonic()
+
+            if pending or inflight:
+                time.sleep(max(0.01, float(admit_retry_s)))
+    finally:
+        monitor.stop()
+        pool.shutdown(wait=True)
+
+    wall_s = round(time.monotonic() - t_batch0, 2)
+    st["wall_s"] = wall_s
+    _save_vram_profile(profile_path, prof, scale)
+    if perf_path:
+        perf.record_run(
+            pprof,
+            gpu=g_name,
+            run_id=run_id or None,
+            cards=len(card_ids),
+            n_tasks=len(done_list),
+            wall_s=wall_s,
+            families=list(base_fam.values()),
+        )
+        perf.save(pprof, perf_path)
+
+    if write_failed_json:
+        try:
+            fail_doc = {
+                "names": [nm for nm, _ in fail_list],
+                "reasons": {nm: rsn for nm, rsn in fail_list},
+                "skipped": list(st.get("skipped") or []),
+                "disk_full": bool(st.get("disk_full")),
+                "deadline_stopped": bool(st.get("deadline_stopped")),
+            }
+            fp = os.path.join(log_dir, ".failed.json")
+            tmp = f"{fp}.tmp.{os.getpid()}"
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(fail_doc, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, fp)
+        except OSError:
+            pass
+
+    if enable_autoprof:
+        try:
+            from velarun.profiler.autoprof import summarize_run_profiles
+
+            summarize_run_profiles(log_dir)
+        except Exception as exc:
+            print(f"[vr-par] autoprof summarize warning: {exc}", file=sys.stderr, flush=True)
+
+    return done_list, fail_list
+
+
+class Scheduler:
+    """High-level object-oriented wrapper around `run_batch()`."""
+
+    def __init__(
+        self,
+        *,
+        workdir: str | None = None,
+        state_dir: str | None = None,
+        plugin: TaskPlugin | str | None = None,
+        notifier: Any | None = None,
+    ) -> None:
+        self.workdir = os.path.abspath(workdir or os.environ.get("VR_WORKDIR_REPO") or os.getcwd())
+        self.state_dir = os.path.abspath(
+            state_dir or os.environ.get("VR_STATE_DIR") or os.path.join(self.workdir, "logs", "runner")
+        )
+        self.plugin = load_plugin(plugin)
+        self.notifier = notifier
+
+    def run(self, manifest: Manifest | str, options: SchedOptions | None = None) -> RunResult:
+        opts = options or SchedOptions()
+        m = Manifest.parse(manifest, default_vram=self.plugin.default_vram_gb()) if isinstance(manifest, str) else manifest
+        tuples, attrs = m.as_tuples_and_attrs()
+
+        run_id = opts.run_id or os.environ.get("VR_RUN_ID") or time.strftime("run-%Y%m%d-%H%M%S")
+        log_dir = opts.log_dir or os.path.join(self.state_dir, run_id)
+        prof_path = opts.profile_path or os.path.join(self.state_dir, "vram_profile.json")
+        perf_path = opts.perf_path or os.path.join(self.state_dir, "perf_profile.json")
+
+        detected = [] if opts.no_gpu_probe else gpus()
+        if opts.total_vram_gb is not None:
+            tot_vram = float(opts.total_vram_gb)
+            g_name = detected[0][1] if detected else "GPU"
+            g_ids = opts.gpu_override or ([idx for idx, _, _ in detected] if detected else [0])
+        elif detected:
+            tot_vram = min(t for _, _, t in detected)
+            g_name = detected[0][1]
+            g_ids = opts.gpu_override or [idx for idx, _, _ in detected]
+        else:
+            tot_vram = float(os.environ.get("VR_VRAM_GB") or 24.0)
+            g_name = "CPU"
+            g_ids = opts.gpu_override or [0]
+
+        if opts.dry_run:
+            edges = build_edges(m.jobs, attrs, plugin=self.plugin)
+            fams = {j.name: self.plugin.shape_key(j.cmd, self.plugin.profile_namespace()) for j in m.jobs}
+            pprof = perf.load(perf_path)
+            est = estimates_s(m.jobs, pprof, g_name, fams)
+            costs = {j.name: (0.0 if j.cpu else j.vram_gb) for j in m.jobs}
+            span, place = make_span(m.jobs, edges, est, costs, g_ids, tot_vram, attrs=attrs, max_per_card=opts.max_per_card)
+            return RunResult(
+                done=[],
+                fails=[],
+                skipped=[],
+                wall_s=0.0,
+                rc=0,
+                stats={"dry_run": True, "estimated_makespan_s": span, "placement": place},
+            )
+
+        st: dict[str, Any] = {}
+        done, fails = run_batch(
+            tuples,
+            tot_vram,
+            log_dir,
+            opts.timeout_s,
+            stats=st,
+            free_probe=None if opts.no_gpu_probe else gpu_used,
+            cpu_probe=not opts.no_cpu_probe,
+            ram_probe=(lambda: None) if opts.no_ram_probe else None,
+            disk_warn_gb=opts.disk_warn_gb,
+            disk_abort_gb=opts.disk_abort_gb,
+            disk_notify=not opts.no_disk_notify,
+            budget_ratio=opts.budget_ratio,
+            reserve_gb=opts.reserve_gb,
+            ram_reserve_gb=opts.ram_reserve_gb,
+            min_job_gb=opts.min_job_gb,
+            peak_margin=opts.peak_margin,
+            max_per_card=opts.max_per_card,
+            oom_retries=opts.oom_retries,
+            retry_backoff_s=opts.retry_backoff_s,
+            admit_retry_s=opts.admit_retry_s,
+            sample_s=opts.sample_s,
+            heartbeat_s=opts.heartbeat_s,
+            step_timeout_s=opts.step_timeout_s,
+            eta_overrun_ratio=opts.eta_overrun_ratio,
+            profile_path=prof_path,
+            perf_path=perf_path,
+            attrs=attrs,
+            group_caps=opts.group_caps,
+            gpu_ids=g_ids,
+            gpu_name=g_name,
+            cpu_cap=opts.cpu_cap,
+            workdir=self.workdir,
+            plugin=self.plugin,
+            run_id=run_id,
+            enable_hot_eval_bs=opts.enable_hot_eval_bs,
+            enable_autoprof=opts.enable_autoprof,
+            enable_warm_state=opts.enable_warm_state,
+            flash_evict_policy=opts.flash_evict_policy,
+            start_gap_s=opts.start_gap_s,
+            starvation_timeout_s=opts.starvation_timeout_s,
+            max_eval_bs=opts.max_eval_bs,
+            allow_multilane_upshift=opts.allow_multilane_upshift,
+            enable_rollout=opts.enable_rollout,
+            write_failed_json=opts.write_failed_json,
+        )
+        if st.get("deadline_stopped"):
+            rc = DEADLINE_EXIT_CODE
+        elif st.get("disk_full"):
+            rc = 3
+        elif fails:
+            rc = 1
+        else:
+            rc = 0
+        return RunResult(
+            done=done,
+            fails=fails,
+            skipped=list(st.get("skipped") or []),
+            disk_full=bool(st.get("disk_full")),
+            deadline_stopped=bool(st.get("deadline_stopped")),
+            wall_s=float(st.get("wall_s") or 0.0),
+            rc=rc,
+            stats=st,
+        )
+
+
+def _parse_group_caps(raw: list[str]) -> dict[str, int]:
+    caps: dict[str, int] = {}
+    for item in raw:
+        for tok in str(item).split(","):
+            tok = tok.strip()
+            if "=" not in tok:
+                continue
+            k, _, v = tok.partition("=")
+            try:
+                caps[k.strip()] = max(1, int(v.strip()))
+            except ValueError:
+                pass
+    return caps
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(description="Resource-aware multi-GPU DAG batch scheduler (vr-par v2)")
+    ap.add_argument("manifest", help="Path to TSV manifest file")
+    ap.add_argument("--workdir", default=os.environ.get("VR_WORKDIR_REPO") or os.getcwd())
+    ap.add_argument("--state-dir", default=os.environ.get("VR_STATE_DIR") or None)
+    ap.add_argument("--log-dir", default="")
+    ap.add_argument("--plugin", default=os.environ.get("VR_SCHED_PLUGIN") or None, help="TaskPlugin spec 'mod:Attr'")
+    ap.add_argument("--run-id", default=os.environ.get("VR_RUN_ID") or "")
+    ap.add_argument("--timeout", type=float, default=14400.0, help="Per-job timeout in seconds")
+    ap.add_argument("--step-timeout", type=float, default=0.0, help="Idle/heartbeat timeout in seconds (0=off)")
+    ap.add_argument("--eta-overrun-ratio", type=float, default=0.0, help="Abort job if ETA > timeout * ratio (0=off)")
+    ap.add_argument("--budget-ratio", type=float, default=0.96)
+    ap.add_argument("--reserve-gb", type=float, default=0.0)
+    ap.add_argument("--ram-reserve-gb", type=float, default=0.0)
+    ap.add_argument("--max-per-card", type=int, default=0)
+    ap.add_argument("--cpu-cap", type=int, default=0)
+    ap.add_argument("--group-cap", action="append", default=[], help="Group cap 'name=N' (repeatable)")
+    ap.add_argument("--oom-retries", type=int, default=2)
+    ap.add_argument("--disk-warn-gb", type=float, default=4.0)
+    ap.add_argument("--disk-abort-gb", type=float, default=1.5)
+    ap.add_argument("--vram-gb", type=float, default=None, help="Override total VRAM per GPU (GiB)")
+    ap.add_argument("--devices", default="", help="Comma-separated GPU device indices (e.g. '0,1')")
+    ap.add_argument("--flash-evict-policy", choices=("retry_solo", "abort"), default="retry_solo")
+    ap.add_argument("--max-eval-bs", type=int, default=0, help="Explicit cap on dynamic eval batch size (0=uncapped)")
+    ap.add_argument("--start-gap", type=float, default=0.0, help="Stagger seconds between launches on same GPU")
+    ap.add_argument("--allow-multilane-upshift", action="store_true")
+    ap.add_argument("--no-rollout", action="store_true")
+    ap.add_argument("--no-gpu-probe", action="store_true")
+    ap.add_argument("--no-cpu-probe", action="store_true")
+    ap.add_argument("--no-ram-probe", action="store_true")
+    ap.add_argument("--no-hot-eval-bs", action="store_true")
+    ap.add_argument("--no-warm-state", action="store_true")
+    ap.add_argument("--autoprof", action="store_true", help="Attach zero-touch statistical profiler to child jobs")
+    ap.add_argument("--dry-run", action="store_true", help="Print DAG makespan estimate without running jobs")
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    sched = Scheduler(workdir=args.workdir, state_dir=args.state_dir, plugin=args.plugin)
+    gpu_ov = (
+        [int(x.strip()) for x in str(args.devices).split(",") if x.strip()]
+        if str(args.devices or "").strip()
+        else None
+    )
+    opts = SchedOptions(
+        log_dir=args.log_dir,
+        timeout_s=args.timeout,
+        step_timeout_s=args.step_timeout,
+        eta_overrun_ratio=args.eta_overrun_ratio,
+        budget_ratio=args.budget_ratio,
+        reserve_gb=args.reserve_gb,
+        ram_reserve_gb=args.ram_reserve_gb,
+        max_per_card=args.max_per_card,
+        cpu_cap=args.cpu_cap,
+        group_caps=_parse_group_caps(args.group_cap),
+        oom_retries=args.oom_retries,
+        disk_warn_gb=args.disk_warn_gb,
+        disk_abort_gb=args.disk_abort_gb,
+        total_vram_gb=args.vram_gb,
+        gpu_override=gpu_ov,
+        flash_evict_policy=args.flash_evict_policy,
+        max_eval_bs=args.max_eval_bs,
+        start_gap_s=args.start_gap,
+        allow_multilane_upshift=args.allow_multilane_upshift,
+        enable_rollout=not args.no_rollout,
+        no_gpu_probe=args.no_gpu_probe,
+        no_cpu_probe=args.no_cpu_probe,
+        no_ram_probe=args.no_ram_probe,
+        enable_hot_eval_bs=not args.no_hot_eval_bs,
+        enable_autoprof=args.autoprof or (os.environ.get("VR_AUTOPROF", "0") == "1"),
+        enable_warm_state=not args.no_warm_state,
+        run_id=args.run_id,
+        dry_run=args.dry_run,
+    )
+    res = sched.run(args.manifest, opts)
+    if args.dry_run:
+        print(json.dumps(res.stats, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"[vr-par] finished: done={len(res.done)} fail={len(res.fails)} "
+        f"skipped={len(res.skipped)} wall={res.wall_s:.1f}s rc={res.rc}",
+        flush=True,
+    )
+    return res.rc
+
+
+__all__ = [
+    "AdaptiveTaskPlugin",
+    "DEADLINE_EXIT_CODE",
+    "DefaultTaskPlugin",
+    "EvalBatchController",
+    "EvalBatchPlugin",
+    "FLASH_EVICT_EXIT_CODE",
+    "FlexBatchPlugin",
+    "OOM_PAT",
+    "RunResult",
+    "SchedOptions",
+    "Scheduler",
+    "TaskPlugin",
+    "_solve_card_pack",
+    "build_edges",
+    "estimates_s",
+    "gpu_total",
+    "gpu_used",
+    "gpus",
+    "host_avail_ram_gb",
+    "is_oom_log",
+    "make_span",
+    "parse_oom_gb",
+    "plan_admit",
+    "ranks_s",
+    "run_batch",
+    "run_one",
+    "task_env",
+]
+
+if __name__ == "__main__":
+    raise SystemExit(main())

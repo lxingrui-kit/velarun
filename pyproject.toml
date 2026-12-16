@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "velarun"
+version = "0.1.0"
+description = "Single-node (single- & multi-GPU) cloud GPU orchestration, live dynamic batching, zero-touch profiler, fast model prefetcher, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+authors = [
+  {name = "lxingrui"}
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Science/Research",
+  "Intended Audience :: Developers",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Distributed Computing",
+]
+dependencies = []
+
+[project.optional-dependencies]
+s3 = ["boto3>=1.34.0"]
+preflight = ["torch>=2.0.0", "transformers>=4.40.0", "huggingface-hub>=0.23.0"]
+all = ["boto3>=1.34.0"]
+
+[project.scripts]
+vr-par = "velarun.scheduler.engine:main"
+vr-perf = "velarun.scheduler.perf:main"
+vr-ready = "velarun.storage.ready:main"
+vr-sync = "velarun.storage.sync:main"
+vr-uploader = "velarun.storage.uploader:main"
+vr-reap = "velarun.host.reap:main"
+vr-pod = "velarun.host.shutdown:main"
+vr-watchdog = "velarun.host.colab_watchdog:main"
+vr-gpu-profile = "velarun.host.gpu_profile:main"
+vr-warm-state = "velarun.host.warm_state:main"
+vr-prof = "velarun.profiler.autoprof:main"
+vr-preflight = "velarun.preflight.model:main"
+vr-notify = "velarun.notify.feishu:main"
+vr-init = "velarun.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"velarun.host" = ["scripts/*"]
+"velarun.profiler" = ["hook/*.py"]
