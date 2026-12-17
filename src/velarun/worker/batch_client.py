@@ -197,13 +197,7 @@ class EvalBatchClient:
                         self._safe_prev_bs = old_bs
                         self.batch_size = target_bs
                         changed = True
-                        ph_s = f" ({phase_s})" if phase_s else ""
-                        reprobe_s = " reprobe" if allow_reprobe else ""
-                        print(
-                            f"{self.tag} [dyn-eval-bs] step={step_i}{ph_s}: B{old_bs} -> B{target_bs} "
-                            f"(headroom upshift{reprobe_s})",
-                            flush=True,
-                        )
+                        print(f"{self.tag} B{old_bs} → B{target_bs}", flush=True)
                     if seq is not None:
                         self.last_seq = seq
                     else:
@@ -297,12 +291,7 @@ class EvalBatchClient:
             torch_mod.cuda.empty_cache()
         self._acked_initial = True
         self._write_ack(step_i, phase=phase)
-        ph_s = f" ({phase})" if phase else ""
-        print(
-            f"{self.tag} [dyn-eval-bs] step={step_i}{ph_s}: B{failed_bs} CUDA OOM -> "
-            f"rollback B{fallback_bs} (temp ceiling<{self.oom_ceiling})",
-            flush=True,
-        )
+        print(f"{self.tag} B{failed_bs} → B{fallback_bs}  OOM", flush=True)
         return fallback_bs
 
 

@@ -847,7 +847,7 @@ def run_batch(
                             _m["cost"] = next_cost
                             acct_used[_d] = acct_used.get(_d, 0.0) + (next_cost - prev_cost)
                         print(
-                            f"[vr-par] upshift {jname}: B{old_bs}->B{new_b} (pred={pred_gb:.1f}G, gpu{_d})",
+                            f"[vr-par] {jname}  B{old_bs} → B{new_b}  gpu{_d}",
                             flush=True,
                         )
 
