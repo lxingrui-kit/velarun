@@ -253,12 +253,20 @@ def manage_dyn_eval_bs(
         return None
 
     # One-sided peak-rise stabilization with high-headroom jitter tolerance
-    eff_tol_gb = max(float(peak_rise_eps_gb), free_gb * 0.055)
     if state.stable_since_ts <= 0.0:
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
         return None
 
+    # Guard against transient empty_cache() valleys at phase/wave boundaries:
+    # anchor headroom & VRAM projection to the observed window peak, never a momentary dip.
+    eff_used_gb = max(float(card_used_gb), float(state.window_peak_gb))
+    peak_free_gb = max(0.0, budget_gb - eff_used_gb - max(0.0, float(unalloc_other_gb)))
+    free_gb = min(free_gb, peak_free_gb)
+    if free_gb <= 1.0:
+        return None
+
+    eff_tol_gb = max(float(peak_rise_eps_gb), free_gb * 0.055)
     if float(card_used_gb) > state.window_peak_gb + eff_tol_gb:
         state.window_peak_gb = float(card_used_gb)
         state.stable_since_ts = t
@@ -288,10 +296,10 @@ def manage_dyn_eval_bs(
     if not cands:
         return None
 
-    effective_budget = float(card_used_gb) + free_gb
+    effective_budget = eff_used_gb + free_gb
     chosen: tuple[int, float] | None = None
     for cand in cands:
-        pred = _predict_vram_gb(ctrl, float(card_used_gb), cand)
+        pred = _predict_vram_gb(ctrl, eff_used_gb, cand)
         if pred <= effective_budget:
             chosen = (cand, pred)
             break
