@@ -96,11 +96,13 @@ class SchedOptions:
     group_caps: dict[str, int] = field(default_factory=dict)
     profile_path: str = ""
     perf_path: str = ""
+    persist_vram_profile: bool = False
+    persist_perf_profile: bool = False
     run_id: str = ""
     dry_run: bool = False
     enable_hot_eval_bs: bool = True
     enable_autoprof: bool = False
-    enable_warm_state: bool = True
+    enable_warm_state: bool = False
     flash_evict_policy: str = "retry_solo"  # "retry_solo" | "abort"
     start_gap_s: float = 0.0
     starvation_timeout_s: float = 600.0
@@ -831,6 +833,24 @@ def run_batch(
                         for m2 in inflight.values()
                         if m2 is not meta and m2.get("gpu") == dev
                     )
+                    def _on_hot_upshift(
+                        jname: str,
+                        old_bs: int,
+                        new_b: int,
+                        pred_gb: float,
+                        _m: dict[str, Any] = meta,
+                        _d: int = dev,
+                    ) -> None:
+                        prev_cost = float(_m["cost"])
+                        next_cost = max(prev_cost, float(pred_gb))
+                        if next_cost > prev_cost:
+                            _m["cost"] = next_cost
+                            acct_used[_d] = acct_used.get(_d, 0.0) + (next_cost - prev_cost)
+                        print(
+                            f"[vr-par] upshift {jname}: B{old_bs}->B{new_b} (pred={pred_gb:.1f}G, gpu{_d})",
+                            flush=True,
+                        )
+
                     new_bs = manage_dyn_eval_bs(
                         ctrl,
                         hst,
@@ -841,6 +861,7 @@ def run_batch(
                         unalloc_other_gb=unalloc_other,
                         allow_multilane=allow_multilane_upshift,
                         pending_peer_min_vram_gb=min_peer_gb,
+                        on_upshift=_on_hot_upshift,
                     )
                     if new_bs is not None:
                         st["hot_upshifts"] += 1
@@ -1092,8 +1113,16 @@ class Scheduler:
 
         run_id = opts.run_id or os.environ.get("VR_RUN_ID") or time.strftime("run-%Y%m%d-%H%M%S")
         log_dir = opts.log_dir or os.path.join(self.state_dir, run_id)
-        prof_path = opts.profile_path or os.path.join(self.state_dir, "vram_profile.json")
-        perf_path = opts.perf_path or os.path.join(self.state_dir, "perf_profile.json")
+        prof_path = (
+            opts.profile_path or os.path.join(self.state_dir, "vram_profile.json")
+            if (opts.persist_vram_profile or bool(opts.profile_path))
+            else ""
+        )
+        perf_path = (
+            opts.perf_path or os.path.join(self.state_dir, "perf_profile.json")
+            if (opts.persist_perf_profile or bool(opts.perf_path))
+            else ""
+        )
 
         detected = [] if opts.no_gpu_probe else gpus()
         if opts.total_vram_gb is not None:
@@ -1112,7 +1141,7 @@ class Scheduler:
         if opts.dry_run:
             edges = build_edges(m.jobs, attrs, plugin=self.plugin)
             fams = {j.name: self.plugin.shape_key(j.cmd, self.plugin.profile_namespace()) for j in m.jobs}
-            pprof = perf.load(perf_path)
+            pprof = perf.load(perf_path) if perf_path else perf.new_profile()
             est = estimates_s(m.jobs, pprof, g_name, fams)
             costs = {j.name: (0.0 if j.cpu else j.vram_gb) for j in m.jobs}
             span, place = make_span(m.jobs, edges, est, costs, g_ids, tot_vram, attrs=attrs, max_per_card=opts.max_per_card)
@@ -1238,7 +1267,10 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--no-cpu-probe", action="store_true")
     ap.add_argument("--no-ram-probe", action="store_true")
     ap.add_argument("--no-hot-eval-bs", action="store_true")
-    ap.add_argument("--no-warm-state", action="store_true")
+    ap.add_argument("--persist-vram-profile", action="store_true", help="Opt-in cross-run vram_profile.json persistence (default: pure in-memory JIT)")
+    ap.add_argument("--persist-perf-profile", action="store_true", help="Opt-in cross-run perf_profile.json persistence (default: off)")
+    ap.add_argument("--warm-state", action="store_true", help="Opt-in container warm-state carry-over (default: off)")
+    ap.add_argument("--no-warm-state", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--autoprof", action="store_true", help="Attach zero-touch statistical profiler to child jobs")
     ap.add_argument("--dry-run", action="store_true", help="Print DAG makespan estimate without running jobs")
     return ap
@@ -1278,7 +1310,9 @@ def main(argv: list[str] | None = None) -> int:
         no_ram_probe=args.no_ram_probe,
         enable_hot_eval_bs=not args.no_hot_eval_bs,
         enable_autoprof=args.autoprof or (os.environ.get("VR_AUTOPROF", "0") == "1"),
-        enable_warm_state=not args.no_warm_state,
+        enable_warm_state=bool(args.warm_state) and not bool(args.no_warm_state),
+        persist_vram_profile=bool(args.persist_vram_profile),
+        persist_perf_profile=bool(args.persist_perf_profile),
         run_id=args.run_id,
         dry_run=args.dry_run,
     )

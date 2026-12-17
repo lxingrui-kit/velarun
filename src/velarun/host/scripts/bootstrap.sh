@@ -65,9 +65,9 @@ if [ "${VR_WARM_STATE:-1}" != "0" ] && command -v vr-warm-state >/dev/null 2>&1;
 fi
 
 if [ "$WARM_BOOT" = "1" ]; then
-  echo "[bootstrap] Warm container state valid (fp=${REQ_FP:0:12}) -> skipping pip install"
+  _BOOT_DEP="warm(fp=${REQ_FP:0:8})"
 elif [ -f "requirements.txt" ]; then
-  echo "[bootstrap] Installing requirements.txt"
+  _BOOT_DEP="pip(requirements.txt)"
   _PY_BIN="$(command -v python3 2>/dev/null || command -v python)"
   _PIP_EXTRA=()
   if "$_PY_BIN" -m pip install --help 2>/dev/null | grep -q -- '--break-system-packages'; then
@@ -102,41 +102,41 @@ PY
   if command -v vr-warm-state >/dev/null 2>&1; then
     vr-warm-state --mark-boot --fingerprint "$REQ_FP" || true
   fi
+else
+  _BOOT_DEP="none"
 fi
 
 if [ "${VR_RESTORE:-1}" != "1" ]; then
   rm -f "$STATE_DIR/.ready_scan.json" "$STATE_DIR/.restore_done.json" \
         "$STATE_DIR/.restore.pid" "$STATE_DIR/.restore_phase1.json"
-  echo "[bootstrap][fresh] VR_RESTORE=0 -> skipping restore"
+  _BOOT_RESTORE="off"
 elif [ -z "${VR_STORE_DIR:-}" ] && [ -z "${B2_BUCKET:-}" ]; then
   rm -f "$STATE_DIR/.ready_scan.json" "$STATE_DIR/.restore_done.json" \
         "$STATE_DIR/.restore.pid" "$STATE_DIR/.restore_phase1.json"
-  echo "[bootstrap] No persistent store configured -> scanning local artifacts only"
-  vr-ready scan || true
+  vr-ready scan >/dev/null 2>&1 || true
+  _BOOT_RESTORE="local-only"
 else
   if [ -n "${VR_RCLONE_REMOTE:-}" ] && [ -n "${VR_STORE_DIR:-}" ] \
      && command -v rclone >/dev/null 2>&1; then
     rclone copy "$VR_RCLONE_REMOTE" "$VR_STORE_DIR" --transfers 8 --fast-list || true
   fi
-  echo "[bootstrap] Phase 1: restoring metadata (<=256KB)"
-  timeout "${VR_RESTORE_META_TIMEOUT_MIN:-5}m" vr-sync restore \
-    --max-size-kb 256 --marker "$STATE_DIR/.restore_phase1.json" || true
-  echo "[bootstrap] Phase 2: restoring large artifacts in background"
+  _RESTORE_OUT="$(timeout "${VR_RESTORE_META_TIMEOUT_MIN:-5}m" vr-sync restore \
+    --max-size-kb 256 --marker "$STATE_DIR/.restore_phase1.json" 2>&1 | tail -n 1 || echo 'warn')"
   rm -f "$STATE_DIR/.ready_scan.json" "$STATE_DIR/.restore_done.json"
   nohup sh -c "vr-sync restore --marker $STATE_DIR/.restore_done.json; vr-ready scan" \
     >> "$STATE_DIR/restore.log" 2>&1 &
-  echo $! > "$STATE_DIR/.restore.pid"
+  _BG_PID=$!
+  echo "$_BG_PID" > "$STATE_DIR/.restore.pid"
+  _BOOT_RESTORE="${_RESTORE_OUT} (bg pid=${_BG_PID})"
 fi
 
 if [ "$IS_VAST" = 1 ]; then
-  if ! command -v vastai >/dev/null 2>&1; then
-    echo "[bootstrap] vastai CLI not installed; vr-pod will use Vast REST API fallback"
-  fi
+  :
 elif [ "$IS_COLAB" != 1 ] && ! command -v runpodctl >/dev/null 2>&1; then
   curl -fsSL -o /usr/local/bin/runpodctl \
     https://github.com/runpod/runpodctl/releases/latest/download/runpodctl-linux-amd64 \
     && chmod +x /usr/local/bin/runpodctl || true
 fi
 
+echo "[bootstrap] deps=${_BOOT_DEP} | restore=${_BOOT_RESTORE}"
 vr-gpu-profile
-echo "[bootstrap] done"

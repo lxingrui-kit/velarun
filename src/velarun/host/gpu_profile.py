@@ -288,14 +288,13 @@ def main(argv: list[str] | None = None) -> int:
     if "--json" in args:
         print(json.dumps(p, ensure_ascii=False))
         return 0
-    print(f"GPU: {p['gpu_name']} ({p['vram_gb']} GiB, source={p['vram_source']})")
+    vram_s = f"{p['vram_gb']:.1f}G" if isinstance(p.get("vram_gb"), (int, float)) else "n/a"
+    ram_s = f"{p['ram_gb']:.1f}G" if isinstance(p.get("ram_gb"), (int, float)) else "n/a"
+    sc_s = f" ({p['cpu_sc_ms']}ms)" if p.get("cpu_sc_ms") is not None else ""
     print(
-        f"CPU: {p['cpu']} cores | {p.get('cpu_model', 'unknown')} "
-        f"(1C bench={p.get('cpu_sc_ms')}ms) | RAM={p['ram_gb']} GiB"
-    )
-    print(
-        f"Tier: {p['tier']} -> slots={p['slots']}   "
-        f"(per-slot: {p['worker_vram_gb']}G VRAM + {p['cpu_per_worker']} CPU + {p['ram_per_worker_gb']}G RAM)"
+        f"[hw] {p['gpu_name']} ({vram_s}) | "
+        f"{p['cpu']}C {p.get('cpu_model', 'unknown')}{sc_s} | "
+        f"{ram_s} RAM | slots={p['slots']}"
     )
     for w in p["warnings"]:
         print(f"[WARN] {w}", file=sys.stderr)

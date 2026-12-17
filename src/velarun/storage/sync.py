@@ -1960,7 +1960,11 @@ class DualTrackSync:
             if hydrated_entries:
                 self._merge_manifest(cli.primary, bucket, hydrated_entries)
 
-        print(f"restore 完成: 下载 {n_ok} / 跳过 {n_skip}{f' / 失败 {len(failed)}' if failed else ''}", flush=True)
+        print(
+            f"[restore] dl={n_ok} skip={n_skip}"
+            f"{f' fail={len(failed)}' if failed else ''}",
+            flush=True,
+        )
         if marker:
             self._write_marker(
                 marker,

@@ -459,11 +459,7 @@ def main(argv: list[str] | None = None) -> int:
             if not args.skip_drive_check and os.path.isdir(store_dir)
             else None
         )
-        print(
-            f"[watchdog] 启动任务 cwd={repo_dir} max_hours={hard_h:.2f} "
-            f"store={store_dir} cmd={' '.join(cmd)}",
-            flush=True,
-        )
+        print(f"[watchdog] {' '.join(cmd)} (max={hard_h:.1f}h)", flush=True)
         rc = run_with_watchdog(
             cmd=cmd,
             cwd=repo_dir,
@@ -472,7 +468,7 @@ def main(argv: list[str] | None = None) -> int:
             grace_sec=args.grace_sec,
             log_path=log_path,
         )
-        print(f"[watchdog] 任务退出 rc={rc}", flush=True)
+        print(f"[watchdog] exit rc={rc}", flush=True)
         return rc
     finally:
         unassign_runtime(keep_pod=keep_pod)

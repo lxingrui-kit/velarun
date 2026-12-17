@@ -270,7 +270,7 @@ start_uploader() {
   [ "${VR_UPLOADER:-0}" = "1" ] || return 0
   vr-uploader --run-id "$RUN_ID" --group "${VR_RESULTS_GROUP:-$RUN_ID}" --drain-on-stop &
   UPLOADER_PID=$!
-  log "background uploader pid=$UPLOADER_PID"
+  log "uploader pid=$UPLOADER_PID"
 }
 
 stop_uploader() {
@@ -487,7 +487,7 @@ exec > >(tee -a "$LOG") 2>&1
 trap finalize EXIT
 trap 'exit 143' TERM INT
 
-log "start ns=$NS run_id=$RUN_ID local=$LOCAL vast=$IS_VAST colab=$IS_COLAB entry=$ENTRY"
+log "run_id=$RUN_ID entry=$ENTRY"
 
 if [ "$DRY" = 0 ] && [ "$LOCAL" != 1 ] && [ "$SKIP_BOOT" != 1 ]; then
   if [ -f "$ROOT/bootstrap.sh" ]; then

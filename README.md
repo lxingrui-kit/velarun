@@ -12,6 +12,7 @@
 
 - **Multi-GPU & Multi-Lane Resource Scheduler (`velarun.scheduler` / `vr-par`)**:
   - Pareto beam-search (`beam_width=128`) vector bin-packing across per-GPU live NVML VRAM (per-SID attribution via `smi_apps` + `sid_of`), Host RAM (cgroup v1/v2 with reclaimable `inactive_file`), CPU core quota, HBM bandwidth contention curve, `exclusive=1` dedicated cards, `group_caps`, and model co-residency affinity.
+  - **Pure In-Memory JIT VRAM Tuning (Zero Cross-Run Profile Pollution)**: starts clean every run with live NVML telemetry + `hot_ctrl` upshifting and OOM bracket learning purely in memory (no stale `vram_profile.json` or `perf_profile.json` written or loaded by default; explicit opt-in via `--persist-vram-profile` / `--persist-perf-profile`).
   - **Live Dynamic Eval Batch Upshifting (`hot_ctrl` + `EvalBatchController`)**: headroom-scaled stabilization window (`18s–45s`), `8x/4x/2x/1.5x/1.25x` fast-jump + binary bisection inside OOM brackets, OLS empirical VRAM slope prediction, regression-only throughput saturation guard, and sustained-headroom cooldown reprobe (prevents outlier-OOM `bs=1` lock-in).
   - **Resilience & Budget Guards**: `rc=85` graceful session deadline drain (`VR_SESSION_DEADLINE_TS`), `rc=137` Host-RAM SIGKILL clean rung step-down, `rc=86` FlashAttention eviction solo retry, `EtaOverrunGuard`, 2-tier disk warn/abort (`rc=3`), and warm OOM context restore.
 - **Worker Runtime & TCP-CUBIC OOM Backoff (`velarun.worker`)**:
@@ -35,7 +36,7 @@ Zero mandatory package dependencies (pure Python 3.10+ stdlib core):
 ```bash
 pip install git+https://github.com/lxingrui/velarun.git
 # or pin a release tag:
-pip install git+https://github.com/lxingrui/velarun.git@v0.1.0
+pip install git+https://github.com/lxingrui/velarun.git@v0.1.1
 # optional S3/B2 support:
 pip install "velarun[s3] @ git+https://github.com/lxingrui/velarun.git"
 ```
