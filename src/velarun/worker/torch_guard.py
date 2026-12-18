@@ -144,34 +144,37 @@ def probe_cuda_flash_attn(model: Any, device: Any) -> str:
         )
     h_q, h_kv, d_k, d_v = model_sdpa_head_dims(cfg)
     unequal_kv_dim = d_k != d_v
+    wide_head_dim = max(d_k, d_v) > 128
     gqa_kw = {"enable_gqa": True} if (h_q != h_kv) else {}
 
     def _run_probes(allow_eff_unmasked: bool) -> None:
+        eff_hkv = h_q if allow_eff_unmasked else h_kv
+        eff_gqa_kw = {"enable_gqa": True} if (h_q != eff_hkv) else {}
         with torch.no_grad():
             q_pre = torch.zeros((1, h_q, 128, d_k), dtype=dtype, device=device)
-            k_pre = torch.zeros((1, h_kv, 128, d_k), dtype=dtype, device=device)
-            v_pre = torch.zeros((1, h_kv, 128, d_v), dtype=dtype, device=device)
+            k_pre = torch.zeros((1, eff_hkv, 128, d_k), dtype=dtype, device=device)
+            v_pre = torch.zeros((1, eff_hkv, 128, d_v), dtype=dtype, device=device)
             try:
                 with sdpa_kernel(_allowed_sdpa_backends(allow_efficient=allow_eff_unmasked)):
                     torch.nn.functional.scaled_dot_product_attention(
-                        q_pre, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=True, **gqa_kw
+                        q_pre, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=True, **eff_gqa_kw
                     )
             except RuntimeError as exc:
                 raise FlashAttentionEvictedError(
                     f"[FLASH_ATTN_GUARD] Startup probe failed on unmasked causal prefill "
-                    f"(dtype={dtype}, Hq={h_q}, Hkv={h_kv}, Dk={d_k}, Dv={d_v}): {exc}"
+                    f"(dtype={dtype}, Hq={h_q}, Hkv={eff_hkv}, Dk={d_k}, Dv={d_v}): {exc}"
                 ) from exc
 
             q_dec = torch.zeros((1, h_q, 1, d_k), dtype=dtype, device=device)
             try:
                 with sdpa_kernel(_allowed_sdpa_backends(allow_efficient=allow_eff_unmasked)):
                     torch.nn.functional.scaled_dot_product_attention(
-                        q_dec, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=False, **gqa_kw
+                        q_dec, k_pre, v_pre, attn_mask=None, dropout_p=0.0, is_causal=False, **eff_gqa_kw
                     )
             except RuntimeError as exc:
                 raise FlashAttentionEvictedError(
                     f"[FLASH_ATTN_GUARD] Startup probe failed on unmasked single-token decode "
-                    f"(dtype={dtype}, Hq={h_q}, Hkv={h_kv}, Dk={d_k}, Dv={d_v}): {exc}"
+                    f"(dtype={dtype}, Hq={h_q}, Hkv={eff_hkv}, Dk={d_k}, Dv={d_v}): {exc}"
                 ) from exc
 
             q_m = torch.zeros((1, h_q, 64, d_k), dtype=dtype, device=device)
@@ -189,7 +192,7 @@ def probe_cuda_flash_attn(model: Any, device: Any) -> str:
                     f"(dtype={dtype}, Hq={h_q}, Dk={d_k}, Dv={d_v}): {exc}"
                 ) from exc
 
-    if not unequal_kv_dim:
+    if not unequal_kv_dim and not wide_head_dim:
         _run_probes(allow_eff_unmasked=False)
         print(
             f"[flash-guard] CUDA SDPA verified (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, D={d_k}: "
@@ -200,8 +203,9 @@ def probe_cuda_flash_attn(model: Any, device: Any) -> str:
 
     try:
         _run_probes(allow_eff_unmasked=False)
+        tag = "MLA" if unequal_kv_dim else f"wide-head D={d_k}"
         print(
-            f"[flash-guard] CUDA SDPA verified for MLA (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
+            f"[flash-guard] CUDA SDPA verified for {tag} (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
             f"Dk={d_k}, Dv={d_v}: unmasked=FLASH/CUDNN, masked=FUSED, MATH=BANNED)",
             flush=True,
         )
@@ -212,13 +216,16 @@ def probe_cuda_flash_attn(model: Any, device: Any) -> str:
     try:
         _run_probes(allow_eff_unmasked=True)
         _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED = True
+        tag = "unequal-dim MLA" if unequal_kv_dim else f"wide-head D={d_k}>128"
         print(
-            f"[flash-guard] CUDA SDPA verified for unequal-dim MLA (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
+            f"[flash-guard] CUDA SDPA verified for {tag} (dtype={dtype}, Hq={h_q}, Hkv={h_kv}, "
             f"Dk={d_k}, Dv={d_v}: unmasked+masked=FUSED/EFFICIENT, MATH=BANNED)",
             flush=True,
         )
-        return "sdpa_verified_efficient_mla"
+        return "sdpa_verified_efficient_mla" if unequal_kv_dim else "sdpa_verified_efficient_wide_head"
     except FlashAttentionEvictedError as exc:
+        if not unequal_kv_dim:
+            raise
         _ACTIVE_SDPA_ALLOW_MATH_FALLBACK = True
         print(
             f"[flash-guard] WARN: unequal-dim MLA (Dk={d_k} != Dv={d_v}) unsupported by fused SDPA on this GPU "

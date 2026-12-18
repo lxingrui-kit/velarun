@@ -145,6 +145,50 @@ def gpu_util() -> dict[int, float]:
     return res
 
 
+def gpu_metrics() -> dict[int, dict[str, float]]:
+    """Return `{gpu_idx: {used_gb, total_gb, gpu_util_pct, mem_util_pct, power_w}}` in one `nvidia-smi` call."""
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return {}
+    res: dict[int, dict[str, float]] = {}
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 5:
+            continue
+        try:
+            idx = int(parts[0])
+            used_gb = round(float(parts[1]) / 1024.0, 3)
+            total_gb = round(float(parts[2]) / 1024.0, 3)
+            gpu_u = float(parts[3])
+            mem_u = float(parts[4])
+            rec: dict[str, float] = {
+                "used_gb": used_gb,
+                "total_gb": total_gb,
+                "gpu_util_pct": gpu_u,
+                "mem_util_pct": mem_u,
+            }
+            if len(parts) >= 6:
+                try:
+                    rec["power_w"] = float(parts[5])
+                except ValueError:
+                    pass
+            res[idx] = rec
+        except ValueError:
+            continue
+    return res
+
+
 def _gpu_uuid_to_index() -> dict[str, int]:
     try:
         out = subprocess.run(
@@ -464,6 +508,7 @@ class EvalBatchController:
         self.oom_free_gb: float = 0.0
         self.oom_count: int = 0
         self.solo_ooms: int = 0
+        self.phase_solo_ooms: int = 0
         self.pending_target: int | None = None
         self.pending_seq: int = 0
         self.seq: int = 0
@@ -472,6 +517,7 @@ class EvalBatchController:
         self.last_spd_s: float | None = None
         self.last_change_ts: float = time.time()
         self.bs_vram_samples: list[tuple[int, float]] = []
+        self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
 
         base_dir = ctrl_dir or tempfile.gettempdir()
@@ -519,7 +565,9 @@ class EvalBatchController:
         phase = str(hb.get("phase") or "")
         if phase and self.last_phase and phase != self.last_phase:
             self.bs_vram_samples.clear()
+            self.bs_peak_vram.clear()
             self.bs_spd_samples.clear()
+            self.phase_solo_ooms = 0
             if self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase):
                 self.clear_oom_cap()
         if phase:
@@ -555,7 +603,9 @@ class EvalBatchController:
         phase = str(ack.get("phase") or "")
         if phase and self.last_phase and phase != self.last_phase:
             self.bs_vram_samples.clear()
+            self.bs_peak_vram.clear()
             self.bs_spd_samples.clear()
+            self.phase_solo_ooms = 0
             if self.oom_cap_bs is not None:
                 self.clear_oom_cap()
         if phase:
@@ -590,9 +640,24 @@ class EvalBatchController:
 
     def record_vram_sample(self, vram_gb: float) -> None:
         if vram_gb > 0 and self.cur_bs > 0:
-            self.bs_vram_samples.append((int(self.cur_bs), float(vram_gb)))
+            bs = int(self.cur_bs)
+            val = float(vram_gb)
+            prev_pk = self.bs_peak_vram.get(bs, 0.0)
+            if val > prev_pk:
+                self.bs_peak_vram[bs] = val
+            self.bs_vram_samples.append((bs, val))
             if len(self.bs_vram_samples) > 32:
                 self.bs_vram_samples = self.bs_vram_samples[-32:]
+
+    def peak_vram_samples(self) -> list[tuple[int, float]]:
+        """Return deduplicated `(bs, max_vram_gb)` high-water peaks for OLS projection."""
+        peaks: dict[int, float] = dict(self.bs_peak_vram)
+        for bs, val in self.bs_vram_samples:
+            b = int(bs)
+            v = float(val)
+            if v > peaks.get(b, 0.0):
+                peaks[b] = v
+        return sorted(peaks.items())
 
     def on_oom_stepdown(
         self,
@@ -614,6 +679,7 @@ class EvalBatchController:
         self.oom_count += 1
         if not self.oom_was_contention:
             self.solo_ooms += 1
+            self.phase_solo_ooms += 1
         mid = int(round(self.proven_safe_bs * 1.5))
         if mid > self.proven_safe_bs and mid < fb:
             target = mid

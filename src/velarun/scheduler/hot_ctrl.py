@@ -32,6 +32,7 @@ class HotEvalState:
     last_upshift_ts: float = 0.0
     upshifts: int = 0
     saturated: bool = False
+    oom_frozen: bool = False
     last_phase: str = ""
     last_oom_count: int = 0
     cooldown_reprobes: int = 0
@@ -78,8 +79,17 @@ def _throughput_saturated(
 
 
 def _predict_vram_gb(ctrl: EvalBatchController, cur_used_gb: float, target_bs: int) -> float:
-    """Predict VRAM at `target_bs` using OLS slope if >=2 batch samples exist, else conservative linear."""
-    fit = fit_empirical_vram_slope(ctrl.bs_vram_samples)
+    """Predict VRAM at `target_bs` using per-bs high-water peak OLS if >=2 batch sizes exist, else linear."""
+    if hasattr(ctrl, "peak_vram_samples"):
+        samples = ctrl.peak_vram_samples()
+    else:
+        peaks: dict[int, float] = {}
+        for bs, val in getattr(ctrl, "bs_vram_samples", ()):
+            b, v = int(bs), float(val)
+            if v > peaks.get(b, 0.0):
+                peaks[b] = v
+        samples = sorted(peaks.items())
+    fit = fit_empirical_vram_slope(samples)
     if fit is not None:
         intercept, slope = fit
         pred = intercept + slope * 1.10 * float(target_bs)
@@ -198,6 +208,7 @@ def manage_dyn_eval_bs(
     # Reset stale saturation locks on phase transitions or after OOM stepdowns (prevents bs=1 lock-in!)
     if ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase:
         state.saturated = False
+        state.oom_frozen = False
         state.cooldown_reprobes = 0
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
@@ -209,27 +220,35 @@ def manage_dyn_eval_bs(
         state.window_peak_gb = float(card_used_gb)
         state.last_oom_count = ctrl.oom_count
 
+    # Anchor headroom to the observed window peak to block empty_cache() valley mirages.
+    eff_used_for_unlock = max(float(card_used_gb), float(state.window_peak_gb))
+    anchored_free_gb = max(0.0, budget_gb - eff_used_for_unlock)
+
     # Full reprobe unlock: peer exit, phase change, free-VRAM recovery, or sustained-headroom cooldown reprobe
     allow_reprobe = False
     cautious_reprobe = False
     if ctrl.oom_cap_bs is not None:
         if running_on_card <= 1 and ctrl.oom_was_contention:
             ctrl.clear_oom_cap()
+            state.oom_frozen = False
             allow_reprobe = True
         elif running_on_card < ctrl.oom_lanes:
+            state.oom_frozen = False
             allow_reprobe = True
         elif ctrl.last_phase and ctrl.oom_phase and ctrl.last_phase != ctrl.oom_phase:
             ctrl.clear_oom_cap()
+            state.oom_frozen = False
             allow_reprobe = True
-        elif ctrl.solo_ooms < 2 and raw_free_gb >= (ctrl.oom_free_gb + 0.10 * budget_gb):
+        elif ctrl.solo_ooms < 2 and anchored_free_gb >= (ctrl.oom_free_gb + 0.10 * budget_gb):
             allow_reprobe = True
         elif (
             state.cooldown_reprobes < 3
-            and raw_free_gb >= 0.35 * budget_gb
-            and raw_free_gb >= (ctrl.oom_free_gb + 0.15 * budget_gb)
+            and anchored_free_gb >= 0.35 * budget_gb
+            and anchored_free_gb >= (ctrl.oom_free_gb + 0.15 * budget_gb)
             and (t - max(float(ctrl.last_change_ts), float(state.last_upshift_ts))) >= 60.0
         ):
             # Escapes outlier-OOM lock-in at tiny B (e.g. bs=1 with >35% VRAM free for >=60s) via gentle 2x climb!
+            state.oom_frozen = False
             allow_reprobe = True
             cautious_reprobe = True
 
@@ -265,6 +284,18 @@ def manage_dyn_eval_bs(
     free_gb = min(free_gb, peak_free_gb)
     if free_gb <= 1.0:
         return None
+
+    # Same-phase OOM thrashing circuit-breaker: after repeated solo OOMs in the same phase
+    # while VRAM is already near capacity (>=78%), stop bisecting upward to avoid OOM sawtooth.
+    phase_ooms = int(getattr(ctrl, "phase_solo_ooms", ctrl.solo_ooms))
+    if not allow_reprobe and ctrl.oom_cap_bs is not None:
+        if state.oom_frozen:
+            return None
+        if budget_gb > 0.0:
+            used_frac = eff_used_gb / budget_gb
+            if (phase_ooms >= 2 and used_frac >= 0.78) or (phase_ooms >= 1 and used_frac >= 0.88):
+                state.oom_frozen = True
+                return None
 
     eff_tol_gb = max(float(peak_rise_eps_gb), free_gb * 0.055)
     if float(card_used_gb) > state.window_peak_gb + eff_tol_gb:

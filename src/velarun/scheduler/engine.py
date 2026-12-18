@@ -46,7 +46,12 @@ from velarun.scheduler.gpu import (
 )
 from velarun.scheduler.hot_ctrl import HotEvalState, manage_dyn_eval_bs
 from velarun.scheduler.manifest import Job, Manifest, Variant
-from velarun.scheduler.monitor import Monitor, learn_peaks
+from velarun.scheduler.monitor import (
+    Monitor,
+    build_job_telemetry_summary,
+    learn_peaks,
+    write_job_telemetry_summary,
+)
 from velarun.scheduler.planner import (
     _solve_card_pack,
     build_edges,
@@ -419,6 +424,7 @@ def run_batch(
         sample_s=sample_s,
         gpu_used_probe=_used_fn,
         gpu_util_probe=(gpu_mod.gpu_util if _used_fn is gpu_used else None),
+        gpu_metrics_probe=(gpu_mod.gpu_metrics if _used_fn is gpu_used else None),
         smi_apps_probe=(gpu_mod.smi_apps if (_used_fn is gpu_used and os.name == "posix") else None),
         disk_probe=_disk_fn,
         ram_probe=_ram_fn,
@@ -629,7 +635,16 @@ def run_batch(
                     ok, elapsed_s, log_path, rc = False, time.monotonic() - meta["started"], "", 1
                     print(f"[vr-par] runner exception for {job.name}: {exc}", file=sys.stderr, flush=True)
 
+                sched_tel: dict[str, Any] | None = None
                 if ctrl is not None:
+                    hst_done = meta.get("hot_state")
+                    sched_tel = {
+                        "oom_count": int(ctrl.oom_count),
+                        "solo_ooms": int(ctrl.solo_ooms),
+                        "upshifts": int(getattr(hst_done, "upshifts", 0) or 0),
+                        "final_bs": int(ctrl.cur_bs),
+                        "oom_cap_bs": ctrl.oom_cap_bs,
+                    }
                     if enable_warm_state and warm_state.enabled():
                         solo_oom_cap = ctrl.oom_cap_bs if not ctrl.oom_was_contention else None
                         warm_state.record_eval_bs_state(
@@ -641,6 +656,17 @@ def run_batch(
                             namespace=scale or "",
                         )
                     ctrl.cleanup()
+
+                if not job.cpu:
+                    tel_summary = build_job_telemetry_summary(
+                        mon_rec,
+                        job_name=job.name,
+                        total_vram_gb=card_totals.get(dev, float(total_vram_gb)),
+                        elapsed_s=elapsed_s,
+                        scheduler_stats=sched_tel,
+                    )
+                    if tel_summary is not None:
+                        write_job_telemetry_summary(log_dir, job.name, tel_summary)
 
                 # Check deadline exit code
                 if rc == DEADLINE_EXIT_CODE:

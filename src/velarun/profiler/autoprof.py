@@ -120,6 +120,20 @@ def _short_func_label(func_key: str) -> str:
     return f"{os.path.basename(fpath)}:{rest}"
 
 
+_STARTUP_LOAD_MARKERS = (
+    "from_pretrained",
+    "load_hf_model",
+    "load_frozen_base_model",
+    "load_model",
+    "snapshot_download",
+)
+
+
+def _looks_startup_load(target: str) -> bool:
+    low = (target or "").lower()
+    return any(tok in low for tok in _STARTUP_LOAD_MARKERS)
+
+
 def detect_profile_anomalies(
     *,
     elapsed_s: float,
@@ -148,6 +162,7 @@ def detect_profile_anomalies(
                 "target": hot_line,
                 "pct": round(self_pct, 1),
                 "est_s": round(est_s, 1),
+                "via": via,
                 "summary": f"{_short_func_label(hot_line)} accounts for {self_pct:.0f}% (~{est_s / 60.0:.1f}m, via {via})",
             })
 
@@ -173,14 +188,24 @@ def detect_profile_anomalies(
         io_est_s = elapsed_s * io_pct / 100.0
         if io_pct >= 30.0 and io_est_s >= max(45.0, min_elapsed_s):
             culprit = _short_func_label(top_funcs[0]["hot_line"]) if top_funcs else "unknown"
-            anomalies.append({
-                "kind": "IO_OR_WAIT_STALL",
-                "severity": "WARN",
-                "target": culprit,
-                "pct": round(io_pct, 1),
-                "est_s": round(io_est_s, 1),
-                "summary": f"GPU job spent {io_pct:.0f}% in I/O or wait (~{io_est_s / 60.0:.1f}m, hot: {culprit})",
-            })
+            if elapsed_s < 180.0 and _looks_startup_load(culprit):
+                anomalies.append({
+                    "kind": "STARTUP_LOAD_DOMINATED",
+                    "severity": "INFO",
+                    "target": culprit,
+                    "pct": round(io_pct, 1),
+                    "est_s": round(io_est_s, 1),
+                    "summary": f"Short GPU job spent {io_pct:.0f}% in one-time model load ({culprit}, ~{io_est_s:.0f}s)",
+                })
+            else:
+                anomalies.append({
+                    "kind": "IO_OR_WAIT_STALL",
+                    "severity": "WARN",
+                    "target": culprit,
+                    "pct": round(io_pct, 1),
+                    "est_s": round(io_est_s, 1),
+                    "summary": f"GPU job spent {io_pct:.0f}% in I/O or wait (~{io_est_s / 60.0:.1f}m, hot: {culprit})",
+                })
 
     return anomalies
 
@@ -659,18 +684,39 @@ def build_perf_tickets(
                     pass
 
         existing_codes = {t["code"] for t in tickets if t.get("job") == job} if dedup_anomalies else set()
+        buckets = j.get("buckets_pct") or {}
+        torch_pct = float(buckets.get("torch_ops", 0.0))
         for an in j.get("anomalies") or []:
+            sev = str(an.get("severity") or "").upper()
+            if sev == "INFO":
+                continue
             kind = str(an.get("kind") or "ANOMALY")
             if dedup_anomalies and kind in existing_codes:
                 continue
-            sev = str(an.get("severity") or "").upper()
-            prio = "P1" if (kind in ("DOMINANT_HOTSPOT", "PYTHON_CPU_BOTTLENECK") or sev == "HIGH") else "P2"
+            via_an = str(an.get("via") or "")
+            if kind == "DOMINANT_HOTSPOT" and via_an == "torch_ops" and torch_pct >= 95.0 and sev != "HIGH":
+                prio: Literal["P0", "P1", "P2"] = "P2"
+            elif kind in ("DOMINANT_HOTSPOT", "PYTHON_CPU_BOTTLENECK", "OOM_THRASHING") or sev == "HIGH":
+                prio = "P1"
+            else:
+                prio = "P2"
             target = str(an.get("target") or "unknown")
-            default_action = (
-                "Increase batch size / enable ContinuousBatchDecoder + PagedRadixBackend + AsyncPrefillPipeline to saturate GPU compute/bandwidth."
-                if kind in ("GPU_UNDERUTILIZED", "VRAM_HEADROOM_UNDERUSED")
-                else "Inspect hotspot function/phase; remove redundant host syncs, copies, or Python loops without changing math."
-            )
+            if kind in ("GPU_UNDERUTILIZED", "VRAM_HEADROOM_UNDERUSED"):
+                default_action = (
+                    "Increase batch size / enable ContinuousBatchDecoder + PagedRadixBackend + AsyncPrefillPipeline to saturate GPU compute/bandwidth."
+                )
+            elif kind == "OOM_THRASHING":
+                default_action = (
+                    "Switch variable-length evaluation from fixed item batch size B to token-budget batching (Celeris TokenBudgetBatcher) or tighten hot_ctrl ceiling."
+                )
+            elif kind == "CELERIS_GRAPH_DOWNGRADED":
+                default_action = (
+                    "Inspect Celeris downgrade reason (hook/mask/shape mismatch) and resolve dynamic control flow or capture boundary."
+                )
+            else:
+                default_action = (
+                    "Inspect hotspot function/phase; remove redundant host syncs, copies, or Python loops without changing math."
+                )
             tickets.append({
                 "id": f"{job}:{kind}",
                 "priority": prio,
@@ -782,46 +828,88 @@ def summarize_run_profiles(
         is_gpu = bool(data.get("is_gpu", True))
         gpu_tel = _load_job_gpu_telemetry(log_dir, job, n_jobs_in_dir=len(prof_files)) if is_gpu else None
 
-        if gpu_tel is not None and elapsed_s >= 120.0:
+        if gpu_tel is not None:
             gpu_u = gpu_tel.get("gpu_util_pct") or {}
             mem_u = gpu_tel.get("mem_util_pct") or {}
             vram_u = gpu_tel.get("vram_used_gb") or {}
             vram_tot = float(gpu_tel.get("vram_total_gb") or 0.0)
-            gpu_mean = float(gpu_u.get("mean", 100.0))
-            mem_mean = float(mem_u.get("mean", 100.0))
-            vram_max = float(vram_u.get("max", vram_tot))
+            gpu_mean = float(gpu_u.get("mean", 100.0)) if gpu_u else 100.0
+            mem_mean = float(mem_u.get("mean", 100.0)) if mem_u else 100.0
+            vram_max = float(vram_u.get("max", vram_tot)) if vram_u else vram_tot
             vram_frac = (vram_max / vram_tot) if vram_tot > 0 else 1.0
             top0_ref = (data.get("top_funcs") or [{}])[0].get("hot_line") or job
-            if gpu_mean < 45.0 and mem_mean < 25.0 and vram_frac < 0.70:
+
+            # Downgrade pure-GPU DOMINANT_HOTSPOT noise when hardware utilization/VRAM is already saturated.
+            if (gpu_u and gpu_mean >= 70.0) or (vram_tot > 0 and vram_frac >= 0.75):
+                for an in anomalies:
+                    if an.get("kind") == "DOMINANT_HOTSPOT" and (
+                        an.get("via") == "torch_ops" or "via torch_ops" in str(an.get("summary") or "")
+                    ):
+                        an["severity"] = "INFO"
+
+            if elapsed_s >= 120.0 and (gpu_u or vram_u):
+                if gpu_u and gpu_mean < 45.0 and mem_mean < 25.0 and vram_frac < 0.70:
+                    anomalies.append({
+                        "kind": "GPU_UNDERUTILIZED",
+                        "severity": "HIGH",
+                        "target": str(top0_ref),
+                        "pct": round(100.0 - gpu_mean, 1),
+                        "est_s": round(elapsed_s * max(0.0, 1.0 - gpu_mean / 100.0), 1),
+                        "gpu_util_mean_pct": round(gpu_mean, 1),
+                        "mem_bw_mean_pct": round(mem_mean, 1),
+                        "vram_max_gb": round(vram_max, 2),
+                        "vram_total_gb": round(vram_tot, 1),
+                        "summary": (
+                            f"GPU severely underutilized: gpu_util={gpu_mean:.1f}%, mem_bw={mem_mean:.1f}%, "
+                            f"vram_max={vram_max:.1f}/{vram_tot:.1f}GB ({vram_frac * 100:.0f}%) over {elapsed_s / 60.0:.1f}m"
+                        ),
+                    })
+                elif vram_tot > 0 and vram_frac < 0.55 and gpu_mean < 60.0 and elapsed_s >= 180.0:
+                    anomalies.append({
+                        "kind": "VRAM_HEADROOM_UNDERUSED",
+                        "severity": "WARN",
+                        "target": str(top0_ref),
+                        "pct": round((1.0 - vram_frac) * 100.0, 1),
+                        "est_s": round(elapsed_s * max(0.0, 0.60 - gpu_mean / 100.0), 1),
+                        "gpu_util_mean_pct": round(gpu_mean, 1),
+                        "vram_max_gb": round(vram_max, 2),
+                        "vram_total_gb": round(vram_tot, 1),
+                        "summary": (
+                            f"Large idle VRAM headroom: vram_max={vram_max:.1f}/{vram_tot:.1f}GB ({vram_frac * 100:.0f}%), "
+                            f"gpu_util={gpu_mean:.1f}% (candidate for larger batch size / continuous batching)"
+                        ),
+                    })
+
+            sched_tel = gpu_tel.get("scheduler")
+            if isinstance(sched_tel, dict):
+                oom_cnt = int(sched_tel.get("oom_count") or 0)
+                if oom_cnt >= 3:
+                    anomalies.append({
+                        "kind": "OOM_THRASHING",
+                        "severity": "HIGH",
+                        "target": job,
+                        "pct": None,
+                        "est_s": round(elapsed_s, 1),
+                        "oom_count": oom_cnt,
+                        "upshifts": int(sched_tel.get("upshifts") or 0),
+                        "summary": f"Repeated in-flight CUDA OOM thrashing: {oom_cnt} OOMs during {elapsed_s / 60.0:.1f}m",
+                    })
+
+        cel_metrics = (data.get("metrics") or {}).get("celeris")
+        if isinstance(cel_metrics, dict):
+            req_m = str(cel_metrics.get("requested_mode") or "")
+            act_m = str(cel_metrics.get("active_mode") or "")
+            eager_s = int(cel_metrics.get("eager_steps") or 0)
+            if req_m in ("full", "piecewise") and act_m == "eager" and eager_s >= 10:
+                dgs = cel_metrics.get("downgrades") or []
+                why = str(dgs[0]) if dgs else f"{req_m}->eager"
                 anomalies.append({
-                    "kind": "GPU_UNDERUTILIZED",
-                    "severity": "HIGH",
-                    "target": str(top0_ref),
-                    "pct": round(100.0 - gpu_mean, 1),
-                    "est_s": round(elapsed_s * max(0.0, 1.0 - gpu_mean / 100.0), 1),
-                    "gpu_util_mean_pct": round(gpu_mean, 1),
-                    "mem_bw_mean_pct": round(mem_mean, 1),
-                    "vram_max_gb": round(vram_max, 2),
-                    "vram_total_gb": round(vram_tot, 1),
-                    "summary": (
-                        f"GPU severely underutilized: gpu_util={gpu_mean:.1f}%, mem_bw={mem_mean:.1f}%, "
-                        f"vram_max={vram_max:.1f}/{vram_tot:.1f}GB ({vram_frac * 100:.0f}%) over {elapsed_s / 60.0:.1f}m"
-                    ),
-                })
-            elif vram_frac < 0.55 and gpu_mean < 60.0 and elapsed_s >= 180.0:
-                anomalies.append({
-                    "kind": "VRAM_HEADROOM_UNDERUSED",
+                    "kind": "CELERIS_GRAPH_DOWNGRADED",
                     "severity": "WARN",
-                    "target": str(top0_ref),
-                    "pct": round((1.0 - vram_frac) * 100.0, 1),
-                    "est_s": round(elapsed_s * max(0.0, 0.60 - gpu_mean / 100.0), 1),
-                    "gpu_util_mean_pct": round(gpu_mean, 1),
-                    "vram_max_gb": round(vram_max, 2),
-                    "vram_total_gb": round(vram_tot, 1),
-                    "summary": (
-                        f"Large idle VRAM headroom: vram_max={vram_max:.1f}/{vram_tot:.1f}GB ({vram_frac * 100:.0f}%), "
-                        f"gpu_util={gpu_mean:.1f}% (candidate for larger batch size / continuous batching)"
-                    ),
+                    "target": "celeris:StepExecutor",
+                    "pct": None,
+                    "est_s": round(elapsed_s, 1),
+                    "summary": f"Celeris downgraded {req_m} -> eager ({why}; {eager_s} eager steps)",
                 })
 
         phase_total_s = sum(float(p["est_phase_s"]) for p in phases)

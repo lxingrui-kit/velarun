@@ -44,6 +44,77 @@ def learn_peaks(
     return updated
 
 
+def _pct_summary(vals: list[float]) -> dict[str, float]:
+    """Compute `{mean, p50, p95, max}` summary for a non-empty list of floats."""
+    if not vals:
+        return {}
+    s = sorted(float(x) for x in vals)
+    n = len(s)
+    mean_v = sum(s) / float(n)
+    p50_v = s[min(n - 1, int(0.50 * (n - 1)))]
+    p95_v = s[min(n - 1, int(0.95 * (n - 1)))]
+    return {
+        "mean": round(mean_v, 2),
+        "p50": round(p50_v, 2),
+        "p95": round(p95_v, 2),
+        "max": round(s[-1], 2),
+    }
+
+
+def build_job_telemetry_summary(
+    rec: dict[str, Any] | None,
+    *,
+    job_name: str,
+    total_vram_gb: float,
+    elapsed_s: float,
+    scheduler_stats: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Build AutoProf-compatible `{job}_gpu_telemetry_summary.json` payload from a Monitor record."""
+    if not isinstance(rec, dict):
+        return None
+    tel = rec.get("_tel")
+    if not isinstance(tel, dict):
+        return None
+    vram_s = list(tel.get("vram_gb") or ())
+    gpu_u = list(tel.get("gpu_util") or ())
+    mem_u = list(tel.get("mem_util") or ())
+    pwr_w = list(tel.get("power_w") or ())
+    n_samples = max(len(vram_s), len(gpu_u))
+    if n_samples <= 0 and not scheduler_stats:
+        return None
+    payload: dict[str, Any] = {
+        "samples": int(n_samples),
+        "gpu_util_pct": _pct_summary(gpu_u),
+        "mem_util_pct": _pct_summary(mem_u),
+        "vram_used_gb": _pct_summary(vram_s),
+        "vram_total_gb": round(float(total_vram_gb), 2),
+        "job_name": str(job_name),
+        "elapsed_s": round(float(elapsed_s), 2),
+    }
+    if pwr_w:
+        payload["power_w"] = _pct_summary(pwr_w)
+    if scheduler_stats:
+        payload["scheduler"] = dict(scheduler_stats)
+    return payload
+
+
+def write_job_telemetry_summary(log_dir: str, job_name: str, summary: dict[str, Any] | None) -> str | None:
+    """Atomically write `{log_dir}/{job_name}_gpu_telemetry_summary.json` for AutoProf consumption."""
+    if not log_dir or not job_name or not summary:
+        return None
+    try:
+        os.makedirs(log_dir, exist_ok=True)
+        out_path = os.path.join(log_dir, f"{job_name}_gpu_telemetry_summary.json")
+        tmp = f"{out_path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(summary, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp, out_path)
+        return out_path
+    except OSError:
+        return None
+
+
 class Monitor:
     """Background daemon polling GPU VRAM/util, CPU load, Host RAM, and Disk space."""
 
@@ -53,6 +124,7 @@ class Monitor:
         sample_s: float = 2.0,
         gpu_used_probe: Callable[[], dict[int, float]] | None = None,
         gpu_util_probe: Callable[[], dict[int, float]] | None = None,
+        gpu_metrics_probe: Callable[[], dict[int, dict[str, float]]] | None = None,
         smi_apps_probe: Callable[[], dict[int, tuple[int, float]]] | None = None,
         disk_probe: Callable[[], float] | None = None,
         ram_probe: Callable[[], float | None] | None = None,
@@ -61,6 +133,7 @@ class Monitor:
         self.sample_s = max(0.0, float(sample_s))
         self._gpu_used_probe = gpu_used_probe
         self._gpu_util_probe = gpu_util_probe
+        self._gpu_metrics_probe = gpu_metrics_probe
         self._smi_apps_probe = smi_apps_probe
         self._disk_probe = disk_probe
         self._ram_probe = ram_probe
@@ -73,6 +146,8 @@ class Monitor:
         self.used_gb: dict[int, float] = {}
         self.peak_used_gb: dict[int, float] = {}
         self.util_pct: dict[int, float] = {}
+        self.mem_util_pct: dict[int, float] = {}
+        self.power_w: dict[int, float] = {}
         self.disk_free_gb: float = 999.0
         self.avail_ram_gb: float | None = None
         self.load1: float = 0.0
@@ -100,8 +175,17 @@ class Monitor:
             return {k: dict(v) for k, v in self._active.items()}
 
     def sample_once(self) -> None:
-        used = self._gpu_used_probe() if self._gpu_used_probe else {}
-        util = self._gpu_util_probe() if self._gpu_util_probe else {}
+        metrics = self._gpu_metrics_probe() if self._gpu_metrics_probe else {}
+        if metrics:
+            used = {g: float(m["used_gb"]) for g, m in metrics.items() if "used_gb" in m}
+            util = {g: float(m["gpu_util_pct"]) for g, m in metrics.items() if "gpu_util_pct" in m}
+            mem_u = {g: float(m["mem_util_pct"]) for g, m in metrics.items() if "mem_util_pct" in m}
+            pwr = {g: float(m["power_w"]) for g, m in metrics.items() if "power_w" in m}
+        else:
+            used = self._gpu_used_probe() if self._gpu_used_probe else {}
+            util = self._gpu_util_probe() if self._gpu_util_probe else {}
+            mem_u = {}
+            pwr = {}
         apps = self._smi_apps_probe() if self._smi_apps_probe else {}
         disk = self._disk_probe() if self._disk_probe else 999.0
         ram = self._ram_probe() if self._ram_probe else None
@@ -112,11 +196,13 @@ class Monitor:
             for g, u in used.items():
                 self.peak_used_gb[g] = max(self.peak_used_gb.get(g, 0.0), float(u))
             self.util_pct = dict(util)
+            self.mem_util_pct = dict(mem_u)
+            self.power_w = dict(pwr)
             self.disk_free_gb = float(disk)
             self.avail_ram_gb = ram
             self.load1 = l1
             self.n_cpu = ncpu
-            self._sync_live_vram_watermarks_locked(used, apps)
+            self._sync_live_vram_watermarks_locked(used, apps, util=util, mem_util=mem_u, power_w=pwr)
             snap_jobs = {
                 name: {
                     "gpu": rec.get("gpu"),
@@ -141,13 +227,28 @@ class Monitor:
         self,
         used: dict[int, float],
         apps: dict[int, tuple[int, float]] | None = None,
+        *,
+        util: dict[int, float] | None = None,
+        mem_util: dict[int, float] | None = None,
+        power_w: dict[int, float] | None = None,
     ) -> None:
-        """Promote live card/SID VRAM into active jobs' high-water marks and eval-bs controllers."""
+        """Promote live card/SID VRAM & hardware telemetry into active jobs."""
         by_gpu: dict[int, list[dict[str, Any]]] = {}
         for rec in self._active.values():
             g = rec.get("gpu")
             if isinstance(g, int) and g >= 0:
                 by_gpu.setdefault(g, []).append(rec)
+
+        def _append_tel(rec: dict[str, Any], g_idx: int, vram_val: float) -> None:
+            tel = rec.setdefault("_tel", {"vram_gb": [], "gpu_util": [], "mem_util": [], "power_w": []})
+            if vram_val > 0 and len(tel["vram_gb"]) < 20000:
+                tel["vram_gb"].append(round(float(vram_val), 3))
+            if util and g_idx in util and len(tel["gpu_util"]) < 20000:
+                tel["gpu_util"].append(float(util[g_idx]))
+            if mem_util and g_idx in mem_util and len(tel["mem_util"]) < 20000:
+                tel["mem_util"].append(float(mem_util[g_idx]))
+            if power_w and g_idx in power_w and len(tel["power_w"]) < 20000:
+                tel["power_w"].append(float(power_w[g_idx]))
 
         # Build per-SID attributed VRAM when compute-apps data is available
         sid_vram: dict[tuple[int, int], float] = {}
@@ -160,7 +261,7 @@ class Monitor:
 
         for g, recs in by_gpu.items():
             card_u = float(used.get(g, 0.0))
-            if card_u <= 0 and not sid_vram:
+            if card_u <= 0 and not sid_vram and not (util and g in util):
                 continue
             if len(recs) == 1:
                 r = recs[0]
@@ -168,8 +269,10 @@ class Monitor:
                 val = sid_vram.get((g, sid), card_u) if sid > 0 else card_u
                 if val <= 0:
                     val = card_u
-                r["live_cur_gb"] = val
-                r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                if val > 0:
+                    r["live_cur_gb"] = val
+                    r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                _append_tel(r, g, val)
                 ctrl = r.get("eval_ctrl")
                 if ctrl is not None and val > 0:
                     ctrl.record_vram_sample(val)
@@ -180,8 +283,10 @@ class Monitor:
                     val = sid_vram.get((g, sid), 0.0) if sid > 0 else 0.0
                     if val <= 0:
                         val = share
-                    r["live_cur_gb"] = val
-                    r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                    if val > 0:
+                        r["live_cur_gb"] = val
+                        r["live_peak_gb"] = max(float(r.get("live_peak_gb") or 0.0), val)
+                    _append_tel(r, g, val)
                     ctrl = r.get("eval_ctrl")
                     if ctrl is not None and val > 0 and sid > 0 and (g, sid) in sid_vram:
                         ctrl.record_vram_sample(val)
