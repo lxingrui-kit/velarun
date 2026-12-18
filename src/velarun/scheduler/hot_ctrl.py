@@ -16,6 +16,7 @@ headroom is ample, with:
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 import time
 from typing import Any
 
@@ -194,6 +195,7 @@ def manage_dyn_eval_bs(
     max_window_s: float = 45.0,
     min_gain_ratio: float | None = None,
     regression_ratio: float = 0.95,
+    reset_bs_on_phase_change: bool | None = None,
     on_upshift: Any | None = None,
 ) -> int | None:
     """Evaluate whether an active job should upshift its eval batch size right now.
@@ -212,6 +214,17 @@ def manage_dyn_eval_bs(
         state.cooldown_reprobes = 0
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
+        want_phase_reset = (
+            bool(reset_bs_on_phase_change)
+            if reset_bs_on_phase_change is not None
+            else (os.environ.get("VR_RESET_BS_ON_PHASE", "").strip().lower() in ("1", "true", "yes"))
+        )
+        if want_phase_reset and ctrl.cur_bs > ctrl.initial_bs:
+            safe_bs = max(ctrl.initial_bs, ctrl.cur_bs // 2)
+            if safe_bs < ctrl.cur_bs:
+                ctrl.request_bs(safe_bs, reason=f"phase_reset_{ctrl.last_phase}", allow_reprobe=True)
+                state.last_phase = ctrl.last_phase
+                return safe_bs
     if ctrl.last_phase:
         state.last_phase = ctrl.last_phase
     if ctrl.oom_count > state.last_oom_count:

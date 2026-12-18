@@ -11,6 +11,7 @@ import argparse
 import copy
 from dataclasses import dataclass, field
 import importlib
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -44,6 +45,7 @@ class ModelPreflightResult:
     native_fallback_ok: bool | None = None
     native_fallback_class: str = ""
     native_fallback_error: str = ""
+    missing_fast_kernels: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -63,6 +65,7 @@ class ModelPreflightResult:
             "native_fallback_ok": self.native_fallback_ok,
             "native_fallback_class": self.native_fallback_class,
             "native_fallback_error": self.native_fallback_error,
+            "missing_fast_kernels": list(self.missing_fast_kernels),
         }
 
     def format_line(self) -> str:
@@ -71,10 +74,11 @@ class ModelPreflightResult:
         auto_s = f" auto_map={','.join(self.auto_map_keys)}" if self.has_auto_map else " auto_map=none"
         cls_s = f" class={self.loaded_class}" if self.loaded_class else ""
         hook_s = "" if self.hook_ok is None else f" hook={'ok' if self.hook_ok else 'fail'}"
+        warn_s = f" WARN_MISSING_KERNELS={','.join(self.missing_fast_kernels)}" if self.missing_fast_kernels else ""
         base = (
             f"[{status}] {self.model}{src} "
             f"(type={self.model_type or '?'}, trc={int(self.trust_remote_code)}, "
-            f"native={int(self.native_supported)},{auto_s}{cls_s}{hook_s})"
+            f"native={int(self.native_supported)},{auto_s}{cls_s}{hook_s}){warn_s}"
         )
         if self.ok:
             return base
@@ -132,6 +136,38 @@ def load_raw_config_json(
                 if local_files_only:
                     break
     raise RuntimeError("Failed to fetch config.json: " + " ; ".join(errs[:4]))
+
+
+def detect_missing_fast_kernels(raw_cfg: dict[str, Any]) -> list[str]:
+    """Detect missing CUDA/Triton kernel packages required by hybrid linear-attention / SSM architectures."""
+    if not isinstance(raw_cfg, dict):
+        return []
+    mt = str(raw_cfg.get("model_type") or "").lower()
+    text_cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else {}
+    lt_raw = raw_cfg.get("layer_types") or text_cfg.get("layer_types") or []
+    lt = [str(x).lower() for x in lt_raw] if isinstance(lt_raw, list) else []
+
+    needs_fla = any(t in ("linear_attention", "gated_delta", "deltanet") for t in lt) or mt in (
+        "qwen3_5",
+        "qwen3_5_text",
+        "qwen3_next",
+        "gla",
+        "gated_deltanet",
+    )
+    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
+
+    missing: list[str] = []
+    if needs_fla:
+        if importlib.util.find_spec("fla") is None:
+            missing.append("flash-linear-attention")
+        if importlib.util.find_spec("causal_conv1d") is None:
+            missing.append("causal-conv1d")
+    elif needs_mamba:
+        if importlib.util.find_spec("mamba_ssm") is None:
+            missing.append("mamba-ssm")
+        if importlib.util.find_spec("causal_conv1d") is None:
+            missing.append("causal-conv1d")
+    return missing
 
 
 def _is_native_supported(model_type: str, architectures: list[str]) -> bool:
@@ -271,6 +307,7 @@ def check_model_config(
     res.resolved_source = resolved
     res.model_type = str(raw.get("model_type") or "")
     res.architectures = [str(a) for a in (raw.get("architectures") or [])]
+    res.missing_fast_kernels = detect_missing_fast_kernels(raw)
     auto_map = raw.get("auto_map")
     if isinstance(auto_map, dict) and auto_map:
         res.has_auto_map = True

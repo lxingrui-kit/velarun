@@ -318,6 +318,14 @@ def build_download_env(
     else:
         env.pop("HF_HUB_DISABLE_XET", None)
 
+    xet_active = (not disable_xet) and _module_available("hf_xet")
+    if xet_active:
+        env.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
+        # Avoid huggingface_hub>=1.x FutureWarning from deprecated HF_HUB_ENABLE_HF_TRANSFER when Xet is active.
+        env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
+        proto = "xet"
+        return env, proto
+
     if use_hf_transfer is not None:
         want_transfer = bool(use_hf_transfer)
     else:
@@ -331,18 +339,12 @@ def build_download_env(
     has_transfer = _module_available("hf_transfer")
     if want_transfer and has_transfer:
         env["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-    else:
-        env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
-
-    xet_active = (not disable_xet) and _module_available("hf_xet")
-    transfer_active = env.get("HF_HUB_ENABLE_HF_TRANSFER") == "1"
-    if xet_active and transfer_active:
-        proto = "xet+hf_transfer"
-    elif xet_active:
-        proto = "xet"
-    elif transfer_active:
         proto = "hf_transfer"
     else:
+        if use_hf_transfer is False:
+            env["HF_HUB_ENABLE_HF_TRANSFER"] = "0"
+        else:
+            env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
         proto = "http"
     return env, proto
 

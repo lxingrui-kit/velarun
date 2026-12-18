@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import threading
 import time
@@ -210,8 +211,128 @@ def detect_profile_anomalies(
     return anomalies
 
 
+_SLOW_KERNEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"flash[-_]linear[-_]attention|\bfla\b.*not installed", re.IGNORECASE), "flash-linear-attention"),
+    (re.compile(r"causal[-_]conv1d.*not installed|install\s+`?causal[-_]conv1d`?", re.IGNORECASE), "causal-conv1d"),
+    (re.compile(r"mamba[-_]ssm.*not installed|install\s+`?mamba[-_]ssm`?", re.IGNORECASE), "mamba-ssm"),
+    (re.compile(r"flash[-_]attn.*not installed|install\s+`?flash[-_]attn`?", re.IGNORECASE), "flash-attn"),
+)
+_REF_FALLBACK_RE = re.compile(
+    r"falling back to its reference pytorch implementation|reference pytorch implementation because",
+    re.IGNORECASE,
+)
+_LOG_OOM_ROLLBACK_RE = re.compile(
+    r"CUDA OOM\s*->\s*rollback|B\d+\s*(?:→|->)\s*B\d+\s+OOM|torch\.OutOfMemoryError|CUDA out of memory",
+    re.IGNORECASE,
+)
+
+
+def _pct_summary_local(vals: list[float]) -> dict[str, float]:
+    if not vals:
+        return {}
+    s = sorted(float(x) for x in vals)
+    n = len(s)
+    return {
+        "mean": round(sum(s) / float(n), 2),
+        "p50": round(s[min(n - 1, int(0.50 * (n - 1)))], 2),
+        "p95": round(s[min(n - 1, int(0.95 * (n - 1)))], 2),
+        "max": round(s[-1], 2),
+    }
+
+
+def _query_visible_gpu_telemetry() -> dict[str, float] | None:
+    """Query live hardware telemetry for this process's visible GPU via one lightweight `nvidia-smi` call."""
+    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    target_idx: int | None = 0
+    if cvd is not None:
+        raw = cvd.strip()
+        if raw in ("", "-1", "none", "NoDevFiles"):
+            return None
+        first = raw.split(",")[0].strip()
+        if first.isdigit():
+            target_idx = int(first)
+        else:
+            target_idx = None
+    try:
+        out = subprocess.run(
+            [
+                "nvidia-smi",
+                "--query-gpu=index,memory.used,memory.total,utilization.gpu,utilization.memory,power.draw",
+                "--format=csv,noheader,nounits",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        ).stdout.strip()
+    except Exception:
+        return None
+    chosen: dict[str, float] | None = None
+    for ln in out.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 5:
+            continue
+        try:
+            idx = int(parts[0])
+            rec: dict[str, float] = {
+                "used_gb": round(float(parts[1]) / 1024.0, 3),
+                "total_gb": round(float(parts[2]) / 1024.0, 3),
+                "gpu_util_pct": float(parts[3]),
+                "mem_util_pct": float(parts[4]),
+            }
+            if len(parts) >= 6:
+                try:
+                    rec["power_w"] = float(parts[5])
+                except ValueError:
+                    pass
+            if target_idx is None or idx == target_idx:
+                return rec
+            if chosen is None:
+                chosen = rec
+        except ValueError:
+            continue
+    return chosen
+
+
+def scan_job_log_signals(log_path: str) -> dict[str, Any]:
+    """Scan a job's raw stdout/stderr log for slow reference kernel fallbacks and in-flight OOM rollbacks."""
+    out: dict[str, Any] = {
+        "missing_fast_kernels": [],
+        "ref_fallback_lines": 0,
+        "log_oom_events": 0,
+    }
+    if not log_path or not os.path.isfile(log_path):
+        return out
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    ref_lines = 0
+    oom_events = 0
+    try:
+        with open(log_path, encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if _REF_FALLBACK_RE.search(line):
+                    ref_lines += 1
+                    for pat, pkg in _SLOW_KERNEL_PATTERNS:
+                        if pat.search(line) and pkg not in seen_missing:
+                            seen_missing.add(pkg)
+                            missing.append(pkg)
+                elif "not installed" in line.lower():
+                    for pat, pkg in _SLOW_KERNEL_PATTERNS:
+                        if pat.search(line) and pkg not in seen_missing:
+                            seen_missing.add(pkg)
+                            missing.append(pkg)
+                if _LOG_OOM_ROLLBACK_RE.search(line):
+                    oom_events += 1
+    except OSError:
+        return out
+    out["missing_fast_kernels"] = missing
+    out["ref_fallback_lines"] = ref_lines
+    out["log_oom_events"] = oom_events
+    return out
+
+
 class AutoProfSampler:
-    """Background low-frequency main-thread call-stack sampler."""
+    """Background low-frequency main-thread call-stack sampler with built-in GPU telemetry."""
 
     def __init__(
         self,
@@ -222,6 +343,7 @@ class AutoProfSampler:
         is_gpu: bool = True,
         interval_s: float = 0.25,
         flush_s: float = 30.0,
+        gpu_tel_interval_s: float = 5.0,
         min_anomaly_elapsed_s: float = 30.0,
         min_anomaly_samples: int = 20,
     ) -> None:
@@ -232,12 +354,14 @@ class AutoProfSampler:
         self.is_gpu = bool(is_gpu)
         self.interval_s = max(0.02, float(interval_s))
         self.flush_s = max(1.0, float(flush_s))
+        self.gpu_tel_interval_s = max(1.0, float(gpu_tel_interval_s))
         self.min_anomaly_elapsed_s = float(min_anomaly_elapsed_s)
         self.min_anomaly_samples = int(min_anomaly_samples)
 
         self._main_ident = threading.main_thread().ident
         self._t0 = time.time()
         self._last_flush = self._t0
+        self._last_gpu_tel = 0.0
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -251,6 +375,11 @@ class AutoProfSampler:
         self._counters: Counter[str] = Counter()
         self._metrics: dict[str, Any] = {}
         self._path_cache: dict[str, str | None] = {}
+        self._gpu_vram_gb: list[float] = []
+        self._gpu_util_pct: list[float] = []
+        self._gpu_mem_util_pct: list[float] = []
+        self._gpu_power_w: list[float] = []
+        self._gpu_total_gb: float = 0.0
 
     def inc_counter(self, name: str, delta: int = 1) -> None:
         with self._lock:
@@ -327,6 +456,40 @@ class AutoProfSampler:
                 self._incl_func[fkey] += 1
         return True
 
+    def sample_gpu_telemetry_once(self) -> bool:
+        """Capture one non-blocking GPU hardware sample (independent of outer scheduler)."""
+        if not self.is_gpu:
+            return False
+        rec = _query_visible_gpu_telemetry()
+        if not rec:
+            return False
+        with self._lock:
+            if len(self._gpu_vram_gb) < 20000:
+                self._gpu_vram_gb.append(float(rec["used_gb"]))
+                self._gpu_util_pct.append(float(rec["gpu_util_pct"]))
+                self._gpu_mem_util_pct.append(float(rec["mem_util_pct"]))
+                if "power_w" in rec:
+                    self._gpu_power_w.append(float(rec["power_w"]))
+            if rec.get("total_gb", 0.0) > 0:
+                self._gpu_total_gb = float(rec["total_gb"])
+        return True
+
+    def _build_gpu_telemetry_locked(self, elapsed_s: float) -> dict[str, Any] | None:
+        if not self._gpu_vram_gb and not self._gpu_util_pct:
+            return None
+        payload: dict[str, Any] = {
+            "samples": max(len(self._gpu_vram_gb), len(self._gpu_util_pct)),
+            "gpu_util_pct": _pct_summary_local(self._gpu_util_pct),
+            "mem_util_pct": _pct_summary_local(self._gpu_mem_util_pct),
+            "vram_used_gb": _pct_summary_local(self._gpu_vram_gb),
+            "vram_total_gb": round(float(self._gpu_total_gb), 2),
+            "job_name": self.job_name,
+            "elapsed_s": round(float(elapsed_s), 2),
+        }
+        if self._gpu_power_w:
+            payload["power_w"] = _pct_summary_local(self._gpu_power_w)
+        return payload
+
     def build_snapshot(self, *, finished: bool = False) -> dict[str, Any]:
         now = time.time()
         elapsed_s = max(0.0, now - self._t0)
@@ -339,6 +502,7 @@ class AutoProfSampler:
             fbuckets_copy = {k: v.most_common(1) for k, v in self._func_buckets.items()}
             counters_copy = {k: int(v) for k, v in self._counters.items()}
             metrics_copy = dict(self._metrics)
+            gpu_tel_copy = self._build_gpu_telemetry_locked(elapsed_s)
 
         denom = float(max(1, total))
         buckets_pct = {
@@ -402,6 +566,7 @@ class AutoProfSampler:
             "top_funcs": top_funcs,
             "counters": counters_copy,
             "metrics": metrics_copy,
+            "gpu_telemetry": gpu_tel_copy,
             "anomalies": anomalies,
             "compact_line": compact,
         }
@@ -419,7 +584,11 @@ class AutoProfSampler:
         while not self._stop.wait(self.interval_s):
             try:
                 self.sample_once()
-                if (time.time() - self._last_flush) >= self.flush_s:
+                now = time.time()
+                if self.is_gpu and (now - self._last_gpu_tel) >= self.gpu_tel_interval_s:
+                    self._last_gpu_tel = now
+                    self.sample_gpu_telemetry_once()
+                if (now - self._last_flush) >= self.flush_s:
                     self.flush(finished=False)
             except Exception:
                 pass
@@ -436,6 +605,11 @@ class AutoProfSampler:
         if t is not None and t.is_alive():
             try:
                 t.join(timeout=1.0)
+            except Exception:
+                pass
+        if self.is_gpu and not self._gpu_vram_gb:
+            try:
+                self.sample_gpu_telemetry_once()
             except Exception:
                 pass
         snap = self.flush(finished=True)
@@ -694,14 +868,22 @@ def build_perf_tickets(
             if dedup_anomalies and kind in existing_codes:
                 continue
             via_an = str(an.get("via") or "")
-            if kind == "DOMINANT_HOTSPOT" and via_an == "torch_ops" and torch_pct >= 95.0 and sev != "HIGH":
-                prio: Literal["P0", "P1", "P2"] = "P2"
+            if kind == "SLOW_KERNEL_FALLBACK":
+                prio: Literal["P0", "P1", "P2"] = "P0"
+            elif kind == "DOMINANT_HOTSPOT" and via_an == "torch_ops" and torch_pct >= 95.0 and sev != "HIGH":
+                prio = "P2"
             elif kind in ("DOMINANT_HOTSPOT", "PYTHON_CPU_BOTTLENECK", "OOM_THRASHING") or sev == "HIGH":
                 prio = "P1"
             else:
                 prio = "P2"
             target = str(an.get("target") or "unknown")
-            if kind in ("GPU_UNDERUTILIZED", "VRAM_HEADROOM_UNDERUSED"):
+            if kind == "SLOW_KERNEL_FALLBACK":
+                pkgs = an.get("missing_packages") or []
+                pkg_s = " ".join(str(p) for p in pkgs) if pkgs else "flash-linear-attention causal-conv1d"
+                default_action = (
+                    f"Install optimized CUDA/Triton kernels (`pip install {pkg_s}`) to eliminate 5x-10x PyTorch reference fallback slowdown and VRAM blowup."
+                )
+            elif kind in ("GPU_UNDERUTILIZED", "VRAM_HEADROOM_UNDERUSED"):
                 default_action = (
                     "Increase batch size / enable ContinuousBatchDecoder + PagedRadixBackend + AsyncPrefillPipeline to saturate GPU compute/bandwidth."
                 )
@@ -826,8 +1008,36 @@ def summarize_run_profiles(
         anomalies = list(data.get("anomalies") or [])
         elapsed_s = float(data.get("elapsed_s", 0.0))
         is_gpu = bool(data.get("is_gpu", True))
-        gpu_tel = _load_job_gpu_telemetry(log_dir, job, n_jobs_in_dir=len(prof_files)) if is_gpu else None
+        gpu_tel = (
+            (_load_job_gpu_telemetry(log_dir, job, n_jobs_in_dir=len(prof_files)) or data.get("gpu_telemetry"))
+            if is_gpu
+            else None
+        )
+        log_sigs = scan_job_log_signals(log_path)
+        buckets_pct = data.get("buckets_pct") or {}
+        torch_pct = float(buckets_pct.get("torch_ops", 0.0))
 
+        # 1. Slow reference kernel fallback scanner (log + Celeris introspection metrics)
+        cel_metrics = (data.get("metrics") or {}).get("celeris")
+        missing_pkgs = list(log_sigs.get("missing_fast_kernels") or ())
+        if isinstance(cel_metrics, dict):
+            for pkg in cel_metrics.get("missing_fast_kernels") or ():
+                if str(pkg) not in missing_pkgs:
+                    missing_pkgs.append(str(pkg))
+        if missing_pkgs or int(log_sigs.get("ref_fallback_lines") or 0) > 0:
+            pkg_label = ", ".join(missing_pkgs) if missing_pkgs else "optimized CUDA kernels"
+            anomalies.append({
+                "kind": "SLOW_KERNEL_FALLBACK",
+                "severity": "HIGH",
+                "target": pkg_label,
+                "pct": None,
+                "est_s": round(elapsed_s, 1),
+                "missing_packages": missing_pkgs,
+                "ref_fallback_lines": int(log_sigs.get("ref_fallback_lines") or 0),
+                "summary": f"Model fell back to slow reference PyTorch kernels (missing: {pkg_label})",
+            })
+
+        sched_oom_cnt = 0
         if gpu_tel is not None:
             gpu_u = gpu_tel.get("gpu_util_pct") or {}
             mem_u = gpu_tel.get("mem_util_pct") or {}
@@ -882,20 +1092,20 @@ def summarize_run_profiles(
 
             sched_tel = gpu_tel.get("scheduler")
             if isinstance(sched_tel, dict):
-                oom_cnt = int(sched_tel.get("oom_count") or 0)
-                if oom_cnt >= 3:
-                    anomalies.append({
-                        "kind": "OOM_THRASHING",
-                        "severity": "HIGH",
-                        "target": job,
-                        "pct": None,
-                        "est_s": round(elapsed_s, 1),
-                        "oom_count": oom_cnt,
-                        "upshifts": int(sched_tel.get("upshifts") or 0),
-                        "summary": f"Repeated in-flight CUDA OOM thrashing: {oom_cnt} OOMs during {elapsed_s / 60.0:.1f}m",
-                    })
+                sched_oom_cnt = int(sched_tel.get("oom_count") or 0)
 
-        cel_metrics = (data.get("metrics") or {}).get("celeris")
+        tot_oom_cnt = max(sched_oom_cnt, int(log_sigs.get("log_oom_events") or 0))
+        if is_gpu and tot_oom_cnt >= 3:
+            anomalies.append({
+                "kind": "OOM_THRASHING",
+                "severity": "HIGH",
+                "target": job,
+                "pct": None,
+                "est_s": round(elapsed_s, 1),
+                "oom_count": tot_oom_cnt,
+                "summary": f"Repeated in-flight CUDA OOM thrashing: {tot_oom_cnt} OOMs during {elapsed_s / 60.0:.1f}m",
+            })
+
         if isinstance(cel_metrics, dict):
             req_m = str(cel_metrics.get("requested_mode") or "")
             act_m = str(cel_metrics.get("active_mode") or "")
@@ -916,7 +1126,8 @@ def summarize_run_profiles(
         if phase_total_s >= 120.0 and len(phases) >= 2:
             slowest = max(phases, key=lambda x: float(x["est_phase_s"]))
             share = 100.0 * float(slowest["est_phase_s"]) / phase_total_s
-            if share >= 70.0 and float(slowest["est_phase_s"]) >= 120.0:
+            phase_thresh = 85.0 if (is_gpu and torch_pct >= 95.0) else 70.0
+            if share >= phase_thresh and float(slowest["est_phase_s"]) >= 120.0:
                 anomalies.append({
                     "kind": "SLOW_PHASE_DOMINANCE",
                     "severity": "WARN",
