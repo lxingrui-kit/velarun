@@ -11,8 +11,13 @@ _COLOR = {
     "dim": "2",
     "bold": "1",
     "red": "31",
+    "bold_red": "1;31",
     "green": "32",
     "yellow": "33",
+    "blue": "34",
+    "bold_blue": "1;34",
+    "magenta": "35",
+    "bold_magenta": "1;35",
     "cyan": "36",
 }
 

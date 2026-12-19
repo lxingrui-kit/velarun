@@ -46,13 +46,30 @@ _BYTES_TRY_RE = re.compile(r"trying to map\s+(\d+)\s+bytes", re.IGNORECASE)
 _BYTES_FREE_RE = re.compile(r"free:\s*(\d+)", re.IGNORECASE)
 
 _LEVEL_COLOR = {
-    "info": "cyan",
+    "info": "",  # Default terminal text (black on white Colab) — keep routine logs uncluttered!
+    "progress": "bold_blue",
     "ok": "green",
     "warn": "yellow",
     "p1": "yellow",
-    "err": "red",
-    "p0": "red",
+    "downgrade": "bold_magenta",
+    "err": "bold_red",
+    "p0": "bold_red",
 }
+
+_STEP_HB_LINE_RE = re.compile(
+    r"^(?P<pre>.*?)(?P<tag>\[step-hb\])\s+(?P<rest>.*)$"
+)
+_DOWNGRADE_LINE_RE = re.compile(
+    r"(auto-downgrade|falling back to MATH SDPA|downgraded?\s+\S+\s*->\s*eager|CELERIS_GRAPH_DOWNGRADED)",
+    re.IGNORECASE,
+)
+_OOM_BACKOFF_LINE_RE = re.compile(
+    r"(\bB\d+\s*(?:→|->)\s*B\d+\s+OOM\b|\[CB soft-preempt\]|\[P1\]|\[WARN\])"
+)
+_ERROR_LINE_RE = re.compile(
+    r"(\[P0\]|\[ERR\]|\[ERROR\]|Traceback \(most recent call last\):|^\s*[A-Za-z0-9_]*Error:)"
+)
+_HB_HIGHLIGHT_RE = re.compile(r"\b(done=\d+/\d+|eta=[0-9.]+[smh])\b")
 
 
 def normalize_ansi(text: str) -> str:
@@ -63,11 +80,53 @@ def normalize_ansi(text: str) -> str:
 
 
 def format_semantic(tag: str, msg: str, *, level: str = "info") -> str:
-    """Format a single semantic status line with explicit leading/trailing `\x1b[0m`."""
-    color = _LEVEL_COLOR.get(level, "cyan")
+    """Format a single semantic status line with explicit leading/trailing `\x1b[0m`.
+
+    Routine `info` logs stay plain default color (black on white Colab); only key events
+    (progress heartbeats, acceleration downgrades, warnings/P1, errors/P0, milestones) are tinted.
+    """
+    color = _LEVEL_COLOR.get(level, "")
     reset = "\x1b[0m" if runlog.ON else ""
+    clean_msg = normalize_ansi(msg)
+    if not color or not runlog.ON:
+        return f"{reset}[{tag}] {clean_msg}{reset}"
     head = runlog.paint(f"[{tag}]", color)
-    return f"{reset}{head} {normalize_ansi(msg)}{reset}"
+    if level in ("err", "p0"):
+        return f"{reset}{head} {runlog.paint(clean_msg, 'red')}{reset}"
+    if level == "downgrade":
+        return f"{reset}{head} {runlog.paint(clean_msg, 'magenta')}{reset}"
+    return f"{reset}{head} {clean_msg}{reset}"
+
+
+def format_step_heartbeat(line: str) -> str:
+    """Highlight `[step-hb]` progress heartbeat in crisp blue while keeping rest clean black."""
+    clean = normalize_ansi(line.rstrip("\r\n"))
+    if not runlog.ON:
+        return clean
+    m = _STEP_HB_LINE_RE.match(clean)
+    if not m:
+        return f"\x1b[0m{clean}\x1b[0m"
+    tag_p = runlog.paint(m.group("tag"), "bold_blue")
+    rest = _HB_HIGHLIGHT_RE.sub(lambda mm: runlog.paint(mm.group(1), "bold_blue"), m.group("rest"))
+    return f"\x1b[0m{m.group('pre')}{tag_p} {rest}\x1b[0m"
+
+
+def style_stream_line(clean: str) -> str:
+    """Apply minimal semantic highlighting to high-signal lines; routine logs remain default black."""
+    if not runlog.ON:
+        return clean
+    if "\x1b[" in clean:
+        return f"\x1b[0m{clean}\x1b[0m"
+    if "[step-hb]" in clean:
+        return format_step_heartbeat(clean)
+    if _ERROR_LINE_RE.search(clean):
+        return f"\x1b[0m{runlog.paint(clean, 'bold_red')}\x1b[0m"
+    if _DOWNGRADE_LINE_RE.search(clean):
+        return f"\x1b[0m{runlog.paint(clean, 'bold_magenta')}\x1b[0m"
+    if _OOM_BACKOFF_LINE_RE.search(clean):
+        return f"\x1b[0m{runlog.paint(clean, 'yellow')}\x1b[0m"
+    # Routine logs: explicit `\x1b[0m` reset only -> crisp default black, zero color bleed!
+    return f"\x1b[0m{clean}"
 
 
 def emit(tag: str, msg: str, *, level: str = "info", stream: TextIO | None = None) -> None:
@@ -215,7 +274,7 @@ class LogSpamDeduplicator:
                 )
                 self._suppressed_oom = 0
         suffix = "\n" if line.endswith("\n") else ""
-        out_lines.append(clean + suffix)
+        out_lines.append(style_stream_line(clean) + suffix)
         return out_lines
 
 

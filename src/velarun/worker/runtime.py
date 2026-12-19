@@ -34,10 +34,9 @@ def emit_eval_heartbeat(
     bs_part = f" bs={int(bs)}" if (bs is not None and int(bs) > 0) else ""
     line = f"[step-hb] phase={phase} done={done}/{total} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}"
     try:
-        from velarun.logging import runlog
+        from velarun.logging.term import format_step_heartbeat
 
-        if runlog.ON:
-            line = f"\x1b[0m\x1b[36m{line}\x1b[0m"
+        line = format_step_heartbeat(line)
     except Exception:
         pass
     print(line, flush=True)
