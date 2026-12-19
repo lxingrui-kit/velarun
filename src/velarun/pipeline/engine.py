@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from velarun.notify import feishu
+from velarun.pipeline.prefetch import AsyncStagePrefetcher, PrefetchResult, StagePrefetchSpec
 from velarun.pipeline.stage import Stage
 
 
@@ -39,6 +40,7 @@ class PipelineContext:
     notifier: feishu.Notifier | None = None
     data: dict[str, Any] = field(default_factory=dict)
     results: dict[str, StageResult] = field(default_factory=dict)
+    prefetched: dict[str, PrefetchResult] = field(default_factory=dict)
     t0: float = field(default_factory=time.time)
 
     def path(self, *parts: str) -> str:
@@ -172,108 +174,135 @@ class Pipeline:
                 pass
 
         stamps = self._load_stamps()
+        selected_order = [s for s in self._order if s.name in selected]
 
-        for st in self._order:
-            if st.name not in selected:
-                ctx.results[st.name] = StageResult(name=st.name, status="skipped")
-                continue
+        def _resolve_prefetch_spec(stage: Stage) -> StagePrefetchSpec | None:
+            pf = getattr(stage, "prefetch", None)
+            if pf is None:
+                return None
+            if callable(pf):
+                return pf(ctx)
+            return pf
 
-            failed_deps = [
-                d for d in st.deps
-                if d in ctx.results and ctx.results[d].status == "failed"
-            ]
-            if failed_deps:
-                msg = f"Upstream failed stage(s): {', '.join(failed_deps)}"
-                res = StageResult(name=st.name, status="failed", error=msg)
-                ctx.results[st.name] = res
-                if st.required:
-                    raise PipelineError(f"[{self.name}] Stage {st.name!r} aborted: {msg}")
-                continue
+        with AsyncStagePrefetcher() as prefetcher:
+            planned_specs = [sp for st in selected_order if (sp := _resolve_prefetch_spec(st)) is not None]
+            if planned_specs:
+                prefetcher.plan_stages(planned_specs)
 
-            if dry_run:
-                print(f"[pipeline:{self.name}] [dry-run] stage={st.name}", flush=True)
-                ctx.results[st.name] = StageResult(name=st.name, status="dry_run")
-                continue
+            for st in self._order:
+                if st.name not in selected:
+                    ctx.results[st.name] = StageResult(name=st.name, status="skipped")
+                    continue
 
-            cur_key = st.cache_key(ctx) if st.cache_key is not None else None
-            if not force and cur_key is not None:
-                prev = stamps.get(st.name) or {}
-                if prev.get("key") == cur_key:
-                    verified = True if st.verify is None else bool(st.verify(ctx))
-                    if verified:
-                        print(f"[pipeline:{self.name}] [cache-hit] {st.name} (key={cur_key})", flush=True)
-                        ctx.results[st.name] = StageResult(name=st.name, status="cached")
-                        continue
+                failed_deps = [
+                    d for d in st.deps
+                    if d in ctx.results and ctx.results[d].status == "failed"
+                ]
+                if failed_deps:
+                    msg = f"Upstream failed stage(s): {', '.join(failed_deps)}"
+                    res = StageResult(name=st.name, status="failed", error=msg)
+                    ctx.results[st.name] = res
+                    if st.required:
+                        raise PipelineError(f"[{self.name}] Stage {st.name!r} aborted: {msg}")
+                    continue
 
-            t0 = time.time()
-            max_tries = max(1, int(st.retry) + 1)
-            last_err = ""
-            val = None
-            ok = False
-            attempts = 0
-            for attempt in range(1, max_tries + 1):
-                attempts = attempt
+                if dry_run:
+                    print(f"[pipeline:{self.name}] [dry-run] stage={st.name}", flush=True)
+                    ctx.results[st.name] = StageResult(name=st.name, status="dry_run")
+                    continue
+
+                cur_key = st.cache_key(ctx) if st.cache_key is not None else None
+                if not force and cur_key is not None:
+                    prev = stamps.get(st.name) or {}
+                    if prev.get("key") == cur_key:
+                        verified = True if st.verify is None else bool(st.verify(ctx))
+                        if verified:
+                            print(f"[pipeline:{self.name}] [cache-hit] {st.name} (key={cur_key})", flush=True)
+                            ctx.results[st.name] = StageResult(name=st.name, status="cached")
+                            continue
+
+                # Acquire RAII handles for current stage's prefetched assets; release on stage finish
+                cur_pf_spec = _resolve_prefetch_spec(st)
+                cur_pf_res: PrefetchResult | None = None
+                if cur_pf_spec is not None:
+                    cur_pf_res = prefetcher.get(cur_pf_spec.stage_id, spec=cur_pf_spec)
+                    ctx.prefetched[st.name] = cur_pf_res
+
+                t0 = time.time()
+                max_tries = max(1, int(st.retry) + 1)
+                last_err = ""
+                val = None
+                ok = False
+                attempts = 0
                 try:
-                    val = st.fn(ctx)
-                    if st.verify is not None and not st.verify(ctx):
-                        raise PipelineError(f"verify() returned False for stage {st.name!r}")
-                    ok = True
-                    break
-                except Exception as exc:
-                    last_err = f"{type(exc).__name__}: {exc}"
-                    print(
-                        f"[pipeline:{self.name}] stage={st.name} attempt {attempt}/{max_tries} failed: {last_err}",
-                        flush=True,
-                    )
+                    for attempt in range(1, max_tries + 1):
+                        attempts = attempt
+                        try:
+                            val = st.fn(ctx)
+                            if st.verify is not None and not st.verify(ctx):
+                                raise PipelineError(f"verify() returned False for stage {st.name!r}")
+                            ok = True
+                            break
+                        except Exception as exc:
+                            last_err = f"{type(exc).__name__}: {exc}"
+                            print(
+                                f"[pipeline:{self.name}] stage={st.name} attempt {attempt}/{max_tries} failed: {last_err}",
+                                flush=True,
+                            )
+                finally:
+                    # RAII release: immediately evicts assets with 0 remaining future references and
+                    # unblocks space-constrained upcoming model/dataset prefetches!
+                    if cur_pf_res is not None:
+                        cur_pf_res.release()
 
-            elapsed = time.time() - t0
-            if ok:
-                res = StageResult(
-                    name=st.name,
-                    status="ok",
-                    elapsed_s=elapsed,
-                    attempts=attempts,
-                    value=val,
-                )
-                ctx.results[st.name] = res
-                if cur_key is not None:
-                    stamps[st.name] = {"key": cur_key, "ts": _now()}
-                    self._save_stamps(stamps)
-                if st.stamp_file:
-                    sf = st.stamp_file if os.path.isabs(st.stamp_file) else ctx.path(st.stamp_file)
-                    os.makedirs(os.path.dirname(sf) or ".", exist_ok=True)
-                    with open(sf, "w", encoding="utf-8") as f:
-                        json.dump({"stage": st.name, "key": cur_key, "ts": _now()}, f)
-                if self.notifier is not None:
-                    try:
-                        self.notifier.stage(
-                            st.notify_label or st.name,
-                            elapsed,
-                            total_s=ctx.elapsed_total_s(),
-                            run_id=rid,
-                        )
-                    except Exception:
-                        pass
-            else:
-                res = StageResult(
-                    name=st.name,
-                    status="failed",
-                    elapsed_s=elapsed,
-                    attempts=attempts,
-                    error=last_err,
-                )
-                ctx.results[st.name] = res
-                if self.notifier is not None:
-                    try:
-                        self.notifier.fail(
-                            st.notify_label or st.name,
-                            detail=last_err,
-                            total_s=ctx.elapsed_total_s(),
-                            run_id=rid,
-                        )
-                    except Exception:
-                        pass
-                if st.required:
-                    raise PipelineError(f"[{self.name}] Stage {st.name!r} failed: {last_err}")
+                elapsed = time.time() - t0
+                if ok:
+                    res = StageResult(
+                        name=st.name,
+                        status="ok",
+                        elapsed_s=elapsed,
+                        attempts=attempts,
+                        value=val,
+                    )
+                    ctx.results[st.name] = res
+                    if cur_key is not None:
+                        stamps[st.name] = {"key": cur_key, "ts": _now()}
+                        self._save_stamps(stamps)
+                    if st.stamp_file:
+                        sf = st.stamp_file if os.path.isabs(st.stamp_file) else ctx.path(st.stamp_file)
+                        os.makedirs(os.path.dirname(sf) or ".", exist_ok=True)
+                        with open(sf, "w", encoding="utf-8") as f:
+                            json.dump({"stage": st.name, "key": cur_key, "ts": _now()}, f)
+                    if self.notifier is not None:
+                        try:
+                            self.notifier.stage(
+                                st.notify_label or st.name,
+                                elapsed,
+                                total_s=ctx.elapsed_total_s(),
+                                run_id=rid,
+                            )
+                        except Exception:
+                            pass
+                else:
+                    res = StageResult(
+                        name=st.name,
+                        status="failed",
+                        elapsed_s=elapsed,
+                        attempts=attempts,
+                        error=last_err,
+                    )
+                    ctx.results[st.name] = res
+                    if self.notifier is not None:
+                        try:
+                            self.notifier.fail(
+                                st.notify_label or st.name,
+                                detail=last_err,
+                                total_s=ctx.elapsed_total_s(),
+                                run_id=rid,
+                            )
+                        except Exception:
+                            pass
+                    if st.required:
+                        raise PipelineError(f"[{self.name}] Stage {st.name!r} failed: {last_err}")
 
         return ctx.results

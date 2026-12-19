@@ -2,6 +2,8 @@
 # Generic velarun v2 launch wrapper (RunPod / Vast.ai / Google Colab Pro+):
 #   reap orphans -> tmux -> bootstrap -> run task entrypoint -> dual-track/partial sync -> notify -> stop_pod
 set -euo pipefail
+# Clear any leaked upstream ANSI color (e.g. git pull diffstat `\x1b[m` on Colab)
+printf '\033[0m' || true
 
 # Vast.ai non-login shells may omit container env vars stored in /etc/environment.
 # Only hydrate variables that are NOT already set by the caller.

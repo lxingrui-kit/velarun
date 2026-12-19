@@ -1,4 +1,4 @@
-"""Pipeline DAG orchestration, resumable logs, partial eval checkpoints, and declarative metric gates."""
+"""Pipeline DAG orchestration, RAII async asset prefetch, resumable evals, and declarative gates."""
 
 from velarun.pipeline.checkpoint import (
     PARTIAL_EXT,
@@ -9,18 +9,34 @@ from velarun.pipeline.checkpoint import (
     partial_path_for,
 )
 from velarun.pipeline.engine import Pipeline, PipelineContext, PipelineError, StageResult
+from velarun.pipeline.eval_runner import PartialHeartbeatThread, run_resumable_eval
 from velarun.pipeline.gates import Gate, Versus, clause_holds, evaluate_gates, parse_clause
+from velarun.pipeline.prefetch import (
+    AssetHandle,
+    AssetSpec,
+    AsyncAssetPool,
+    AsyncStagePrefetcher,
+    PrefetchResult,
+    StagePrefetchSpec,
+)
 from velarun.pipeline.resumable import ResumableLog
 from velarun.pipeline.stage import Stage
 
 __all__ = [
+    "AssetHandle",
+    "AssetSpec",
+    "AsyncAssetPool",
+    "AsyncStagePrefetcher",
     "Gate",
     "PARTIAL_EXT",
+    "PartialHeartbeatThread",
     "Pipeline",
     "PipelineContext",
     "PipelineError",
+    "PrefetchResult",
     "ResumableLog",
     "Stage",
+    "StagePrefetchSpec",
     "StageResult",
     "Versus",
     "append_partial_records",
@@ -31,4 +47,5 @@ __all__ = [
     "load_partial_records",
     "parse_clause",
     "partial_path_for",
+    "run_resumable_eval",
 ]

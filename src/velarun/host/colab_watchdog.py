@@ -303,16 +303,22 @@ def run_with_watchdog(
         except OSError:
             log_fh = None
 
+    from velarun.logging.term import OomLogDeduplicator, reset_console_color
+
+    reset_console_color()
+    oom_dedup = OomLogDeduplicator(window_s=10.0)
+
     def _drain_stdout() -> None:
         if proc.stdout is None:
             return
         try:
             for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
                 if log_fh is not None:
                     log_fh.write(line)
                     log_fh.flush()
+                for out_ln in oom_dedup.filter_line(line):
+                    sys.stdout.write(out_ln)
+                sys.stdout.flush()
         except (OSError, ValueError):
             pass
 

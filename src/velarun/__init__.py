@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.3"
+__version__ = "0.1.4"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -40,7 +40,18 @@ from velarun.host import (
     vast_instance_id,
     vast_stop_cmds,
 )
-from velarun.logging import livelog, runlog
+from velarun.lint import LintFinding, lint_paths, lint_source
+from velarun.logging import (
+    CleanConsoleHandle,
+    LogSpamDeduplicator,
+    OomLogDeduplicator,
+    install_clean_console,
+    livelog,
+    normalize_ansi,
+    reset_console_color,
+    runlog,
+    term,
+)
 from velarun.models import (
     AsyncModelPrefetcher,
     DownloadConfig,
@@ -54,12 +65,19 @@ from velarun.models import (
 from velarun.notify import FeishuNotifier, Notifier
 from velarun.pipeline import (
     PARTIAL_EXT,
+    AssetHandle,
+    AssetSpec,
+    AsyncAssetPool,
+    AsyncStagePrefetcher,
     Gate,
+    PartialHeartbeatThread,
     Pipeline,
     PipelineContext,
     PipelineError,
+    PrefetchResult,
     ResumableLog,
     Stage,
+    StagePrefetchSpec,
     StageResult,
     Versus,
     append_partial_records,
@@ -69,6 +87,7 @@ from velarun.pipeline import (
     load_partial_records,
     parse_clause,
     partial_path_for,
+    run_resumable_eval,
 )
 from velarun.preflight import (
     ModelPreflightResult,
@@ -162,9 +181,14 @@ __all__ = [
     "__version__",
     "AdaptiveTaskPlugin",
     "ArtifactSpec",
+    "AssetHandle",
+    "AssetSpec",
+    "AsyncAssetPool",
+    "AsyncStagePrefetcher",
     "AutoProfSampler",
     "BackgroundUploader",
     "CkptPusher",
+    "CleanConsoleHandle",
     "DEADLINE_EXIT_CODE",
     "DEFAULT_SCALE_VRAM",
     "DatasetRegistry",
@@ -183,14 +207,19 @@ __all__ = [
     "IS_LOCAL",
     "IS_VAST",
     "Job",
+    "LintFinding",
+    "LogSpamDeduplicator",
     "Manifest",
     "ManifestError",
     "ModelPreflightResult",
     "Notifier",
+    "OomLogDeduplicator",
     "PARTIAL_EXT",
+    "PartialHeartbeatThread",
     "Pipeline",
     "PipelineContext",
     "PipelineError",
+    "PrefetchResult",
     "ReadOnlyB2Client",
     "ReadyRegistry",
     "ResumableLog",
@@ -199,6 +228,7 @@ __all__ = [
     "Scheduler",
     "ShapeKey",
     "Stage",
+    "StagePrefetchSpec",
     "StageResult",
     "SyncConfig",
     "TaskDataInterface",
@@ -223,10 +253,13 @@ __all__ = [
     "fit_empirical_vram_slope",
     "gpu_info",
     "host_avail_ram_gb",
+    "install_clean_console",
     "is_bootstrap_warm",
     "is_colab",
     "is_local",
     "is_vast",
+    "lint_paths",
+    "lint_source",
     "livelog",
     "load_partial_records",
     "load_plugin",
@@ -236,6 +269,7 @@ __all__ = [
     "manage_dyn_eval_bs",
     "mark_bootstrap_warm",
     "model_scale",
+    "normalize_ansi",
     "parse_clause",
     "partial_path_for",
     "perf",
@@ -249,13 +283,16 @@ __all__ = [
     "record_metric",
     "refuse_local",
     "render_perf_ticket_md",
+    "reset_console_color",
     "run_batch",
+    "run_resumable_eval",
     "runlog",
     "scan",
     "stop_cmds",
     "stop_pod",
     "summarize_chain_perf_tickets",
     "summarize_run_profiles",
+    "term",
     "update_warm_state",
     "validate_perf_ticket_report",
     "vast_action",

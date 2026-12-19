@@ -709,6 +709,9 @@ def install_from_env() -> AutoProfSampler | None:
     return sampler
 
 
+_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def parse_step_hb_phases(log_path: str) -> list[dict[str, Any]]:
     """Extract per-phase durations and speeds from `[step-hb]` lines in a job log."""
     if not os.path.isfile(log_path):
@@ -720,7 +723,8 @@ def parse_step_hb_phases(log_path: str) -> list[dict[str, Any]]:
             for line in fh:
                 if "[step-hb]" not in line:
                     continue
-                m = _STEP_HB_PARSE_RE.search(line)
+                clean = _ANSI_STRIP_RE.sub("", line) if "\x1b[" in line else line
+                m = _STEP_HB_PARSE_RE.search(clean)
                 if not m:
                     continue
                 phase = m.group(1)
@@ -846,7 +850,12 @@ def build_perf_tickets(
         is_gpu = bool(j.get("is_gpu", True))
         elapsed_s = float(j.get("elapsed_s", 0.0))
         samples = int(j.get("samples", 0))
-        if not is_gpu or elapsed_s < 30.0 or samples < 20:
+        has_compliance_anomaly = any(
+            str(an.get("kind") or "")
+            in ("RESUME_OR_HEARTBEAT_DISABLED", "FORCED_EAGER_MODE", "SERIAL_PREFETCH_WAIT", "ENGINE_BYPASSED")
+            for an in (j.get("anomalies") or ())
+        )
+        if (not has_compliance_anomaly) and (not is_gpu or elapsed_s < 30.0 or samples < 20):
             continue
 
         if extra_rules:
@@ -868,11 +877,22 @@ def build_perf_tickets(
             if dedup_anomalies and kind in existing_codes:
                 continue
             via_an = str(an.get("via") or "")
-            if kind == "SLOW_KERNEL_FALLBACK":
+            if kind in ("SLOW_KERNEL_FALLBACK", "ENGINE_BYPASSED"):
                 prio: Literal["P0", "P1", "P2"] = "P0"
             elif kind == "DOMINANT_HOTSPOT" and via_an == "torch_ops" and torch_pct >= 95.0 and sev != "HIGH":
                 prio = "P2"
-            elif kind in ("DOMINANT_HOTSPOT", "PYTHON_CPU_BOTTLENECK", "OOM_THRASHING") or sev == "HIGH":
+            elif (
+                kind
+                in (
+                    "DOMINANT_HOTSPOT",
+                    "PYTHON_CPU_BOTTLENECK",
+                    "OOM_THRASHING",
+                    "RESUME_OR_HEARTBEAT_DISABLED",
+                    "FORCED_EAGER_MODE",
+                    "SERIAL_PREFETCH_WAIT",
+                )
+                or sev == "HIGH"
+            ):
                 prio = "P1"
             else:
                 prio = "P2"
@@ -882,6 +902,22 @@ def build_perf_tickets(
                 pkg_s = " ".join(str(p) for p in pkgs) if pkgs else "flash-linear-attention causal-conv1d"
                 default_action = (
                     f"Install optimized CUDA/Triton kernels (`pip install {pkg_s}`) to eliminate 5x-10x PyTorch reference fallback slowdown and VRAM blowup."
+                )
+            elif kind == "ENGINE_BYPASSED":
+                default_action = (
+                    "Route batch generation through `Celeris` / `ContinuousBatchDecoder` instead of raw `model.generate(...)` or static batch loops."
+                )
+            elif kind == "RESUME_OR_HEARTBEAT_DISABLED":
+                default_action = (
+                    "Keep `item_resume=True` and `partial_heartbeat=True` enabled by default unless the user explicitly approved disabling them."
+                )
+            elif kind == "FORCED_EAGER_MODE":
+                default_action = (
+                    "Remove hardcoded `perf_mode='eager'` and let Celeris auto-negotiate `full`/`piecewise` (or document `# celeris-allow: <reason>`)."
+                )
+            elif kind == "SERIAL_PREFETCH_WAIT":
+                default_action = (
+                    "Register upcoming models & datasets in `AsyncAssetPool` (`pool.plan(...)`) so I/O and preprocessing fold behind previous GPU compute."
                 )
             elif kind in ("GPU_UNDERUTILIZED", "VRAM_HEADROOM_UNDERUSED"):
                 default_action = (
@@ -1121,6 +1157,69 @@ def summarize_run_profiles(
                     "est_s": round(elapsed_s, 1),
                     "summary": f"Celeris downgraded {req_m} -> eager ({why}; {eager_s} eager steps)",
                 })
+            elif req_m == "eager" and eager_s >= 10:
+                anomalies.append({
+                    "kind": "FORCED_EAGER_MODE",
+                    "severity": "WARN",
+                    "target": "celeris:DecodeConfig",
+                    "pct": None,
+                    "est_s": round(elapsed_s, 1),
+                    "summary": f"Caller forced `perf_mode='eager'` ({eager_s} steps); verify if downgrade was intentional",
+                })
+
+        # Runtime anti-bypass & resilience compliance checks (resume / heartbeat / prefetch)
+        metrics_dict = data.get("metrics") or {}
+        res_m = metrics_dict.get("resume")
+        if isinstance(res_m, dict):
+            ir_on = bool(res_m.get("item_resume", True))
+            hb_on = bool(res_m.get("partial_heartbeat", True))
+            if (not ir_on) or (not hb_on):
+                off_bits = []
+                if not ir_on:
+                    off_bits.append("item_resume=False")
+                if not hb_on:
+                    off_bits.append("partial_heartbeat=False")
+                why_r = str(res_m.get("disable_reason") or "unspecified")
+                anomalies.append({
+                    "kind": "RESUME_OR_HEARTBEAT_DISABLED",
+                    "severity": "WARN",
+                    "target": "velarun:run_resumable_eval",
+                    "pct": None,
+                    "est_s": round(elapsed_s, 1),
+                    "summary": f"Resume/heartbeat disabled ({', '.join(off_bits)}; reason={why_r})",
+                })
+
+        pf_m = metrics_dict.get("prefetch")
+        if isinstance(pf_m, dict):
+            w_s = float(pf_m.get("total_wait_s") or 0.0)
+            f_s = float(pf_m.get("total_folded_s") or 0.0)
+            if w_s >= 30.0 and f_s < w_s * 0.25:
+                anomalies.append({
+                    "kind": "SERIAL_PREFETCH_WAIT",
+                    "severity": "WARN",
+                    "target": "velarun:AsyncAssetPool",
+                    "pct": round(100.0 * w_s / max(1.0, elapsed_s), 1),
+                    "est_s": round(w_s, 1),
+                    "summary": f"Serial prefetch wait={w_s:.1f}s vs folded={f_s:.1f}s (model/dataset prep not overlapped)",
+                })
+
+        compliance = {
+            "celeris": (
+                f"ACTIVE({cel_metrics.get('active_mode', '?')}, sdpa={'math_fallback' if cel_metrics.get('math_sdpa_fallback') else 'fused'})"
+                if isinstance(cel_metrics, dict)
+                else "UNREPORTED"
+            ),
+            "resume": (
+                f"ITEM_PARTIAL(hb={'ON' if res_m.get('partial_heartbeat', True) else 'OFF'})"
+                if isinstance(res_m, dict) and res_m.get("item_resume", True)
+                else ("DISABLED" if isinstance(res_m, dict) else "UNREPORTED")
+            ),
+            "prefetch": (
+                f"OVERLAPPED(folded={pf_m.get('total_folded_s', 0)}s, wait={pf_m.get('total_wait_s', 0)}s)"
+                if isinstance(pf_m, dict) and pf_m.get("overlapped")
+                else ("SERIAL" if isinstance(pf_m, dict) else "UNREPORTED")
+            ),
+        }
 
         phase_total_s = sum(float(p["est_phase_s"]) for p in phases)
         if phase_total_s >= 120.0 and len(phases) >= 2:
@@ -1151,6 +1250,7 @@ def summarize_run_profiles(
             "metrics": data.get("metrics") or {},
             "phases": phases,
             "gpu_telemetry": gpu_tel,
+            "compliance": compliance,
             "anomalies": anomalies,
             "compact_line": str(data.get("compact_line") or ""),
         })
@@ -1176,6 +1276,16 @@ def summarize_run_profiles(
         f"- Jobs profiled: `{len(jobs_summary)}` | Anomalies: `{len(all_anomalies)}` | Verdict: `{ticket_payload['verdict']}` (`{ticket_payload['n_tickets']}` tickets)",
         "",
     ]
+    if jobs_summary:
+        lines.append("## Runtime Compliance Stamp")
+        lines.append("")
+        for j in jobs_summary:
+            c = j.get("compliance") or {}
+            lines.append(
+                f"- `{j['job']}`: celeris=`{c.get('celeris', 'UNREPORTED')}` | "
+                f"resume=`{c.get('resume', 'UNREPORTED')}` | prefetch=`{c.get('prefetch', 'UNREPORTED')}`"
+            )
+        lines.append("")
     if all_anomalies:
         lines.append("## Flagged Anomalies")
         lines.append("")

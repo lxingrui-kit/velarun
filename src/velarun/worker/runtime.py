@@ -32,10 +32,15 @@ def emit_eval_heartbeat(
         spd = dt / float(worked)
         eta_m = max(0.0, float(total - done) * spd / 60.0)
     bs_part = f" bs={int(bs)}" if (bs is not None and int(bs) > 0) else ""
-    print(
-        f"[step-hb] phase={phase} done={done}/{total} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}",
-        flush=True,
-    )
+    line = f"[step-hb] phase={phase} done={done}/{total} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}"
+    try:
+        from velarun.logging import runlog
+
+        if runlog.ON:
+            line = f"\x1b[0m\x1b[36m{line}\x1b[0m"
+    except Exception:
+        pass
+    print(line, flush=True)
 
 
 def check_session_deadline(

@@ -32,3 +32,4 @@ class Stage:
     stamp_file: str | None = None
     required: bool = True
     notify_label: str | None = None
+    prefetch: Any | None = None

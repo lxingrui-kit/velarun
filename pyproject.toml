@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "velarun"
-version = "0.1.3"
+version = "0.1.4"
 description = "Single-node (single- & multi-GPU) cloud GPU orchestration, live dynamic batching, zero-touch profiler, fast model prefetcher, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -43,6 +43,7 @@ vr-gpu-profile = "velarun.host.gpu_profile:main"
 vr-warm-state = "velarun.host.warm_state:main"
 vr-prof = "velarun.profiler.autoprof:main"
 vr-preflight = "velarun.preflight.model:main"
+vr-lint = "velarun.lint:main"
 vr-notify = "velarun.notify.feishu:main"
 vr-init = "velarun.cli:main"
 

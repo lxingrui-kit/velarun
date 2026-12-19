@@ -37,7 +37,7 @@ ON = _auto()
 
 
 def paint(text: str, color: str) -> str:
-    return f"\x1b[{_COLOR[color]}m{text}\x1b[0m" if ON else text
+    return f"\x1b[0m\x1b[{_COLOR[color]}m{text}\x1b[0m" if ON else text
 
 
 def tag(name: str) -> str:

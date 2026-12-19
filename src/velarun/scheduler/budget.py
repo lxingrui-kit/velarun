@@ -95,11 +95,15 @@ def effective_job_timeout_s(
     return min(float(timeout_s), capped)
 
 
+_ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
 def parse_step_hb(line: str) -> dict | None:
     """Parse a structured `[step-hb]` heartbeat line emitted by long-running workers."""
     if "[step-hb]" not in line:
         return None
-    m = _STEP_HB_RE.search(line)
+    clean = _ANSI_STRIP_RE.sub("", line) if "\x1b[" in line else line
+    m = _STEP_HB_RE.search(clean)
     if not m:
         return None
     out: dict = {"phase": m.group("phase") or ""}

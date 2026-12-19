@@ -66,3 +66,11 @@ try:
     _activate_autoprof()
 except Exception:
     pass
+
+try:
+    if os.environ.get("VR_CLEAN_CONSOLE", "1").strip() != "0" and os.environ.get("VR_AUTOPROF") == "1":
+        from velarun.logging.term import install_clean_console
+
+        install_clean_console()
+except Exception:
+    pass
