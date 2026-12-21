@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 import json
 import os
 import threading
+import time
 from typing import Any, Callable
 
 from velarun.logging import runlog
@@ -329,6 +330,7 @@ class Monitor:
         pending_n: int,
         total_vram_by_card: dict[int, float],
     ) -> str:
+        now_m = time.monotonic()
         with self._lock:
             gpu_bits = []
             for g in sorted(total_vram_by_card):
@@ -340,11 +342,25 @@ class Monitor:
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
-                prog = (
-                    f"({rec['done']}/{rec['total']})"
-                    if rec.get("done") is not None and rec.get("total")
-                    else ""
-                )
+                phase_s = str(rec.get("phase") or "").strip()
+                if len(phase_s) > 28:
+                    phase_s = phase_s[:13] + ".." + phase_s[-13:]
+                has_prog = rec.get("done") is not None and rec.get("total")
+                p_start = rec.get("phase_started")
+                dt_s = ""
+                if isinstance(p_start, (int, float)) and p_start > 0:
+                    el = max(0.0, now_m - float(p_start))
+                    if el >= 1.0:
+                        dt_s = runlog.hms(el)
+                if phase_s:
+                    inner = f"{phase_s}:{rec['done']}/{rec['total']}" if has_prog else phase_s
+                    if dt_s:
+                        inner = f"{inner} {dt_s}"
+                    prog = f"[{inner}]"
+                elif has_prog:
+                    prog = f"({rec['done']}/{rec['total']})"
+                else:
+                    prog = ""
                 active_bits.append(f"{nm}{bs_s}{prog}")
             tag_s = runlog.paint("[vr-par]", "bold_blue")
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""

@@ -603,13 +603,18 @@ def run_batch(
         )
 
         def _on_hb(jname: str, hb: dict) -> None:
-            monitor.update_job(
-                jname,
-                phase=hb.get("phase", ""),
-                done=hb.get("done"),
-                total=hb.get("total"),
-                cur_bs=hb.get("bs") or (ctrl.cur_bs if ctrl else None),
-            )
+            new_phase = str(hb.get("phase") or "")
+            cur_rec = monitor.active_jobs().get(jname) or {}
+            fields: dict[str, Any] = {
+                "done": hb.get("done"),
+                "total": hb.get("total"),
+                "cur_bs": hb.get("bs") or (ctrl.cur_bs if ctrl else None),
+            }
+            if new_phase:
+                fields["phase"] = new_phase
+                if new_phase != str(cur_rec.get("phase") or ""):
+                    fields["phase_started"] = time.monotonic()
+            monitor.update_job(jname, **fields)
 
         if runner is not None:
             fut = pool.submit(runner, job.name, var.cmd, log_dir, timeout_s)
@@ -977,10 +982,20 @@ def run_batch(
                     )
                     if new_bs is not None:
                         st["hot_upshifts"] += 1
-                    # Always display the worker-confirmed batch size (from ack / heartbeat),
-                    # never an unconfirmed optimistic request above the worker's max_batch_size.
+                    # Always display the worker-confirmed batch size & active phase (from ack / heartbeat),
+                    # resetting stale (done/total) immediately when the worker transitions to a new phase.
+                    upd_fields: dict[str, Any] = {}
                     if ctrl.cur_bs > 0:
-                        monitor.update_job(meta["name"], cur_bs=ctrl.cur_bs)
+                        upd_fields["cur_bs"] = ctrl.cur_bs
+                    if ctrl.last_phase:
+                        cur_rec = monitor.active_jobs().get(meta["name"]) or {}
+                        if ctrl.last_phase != str(cur_rec.get("phase") or ""):
+                            upd_fields["phase"] = ctrl.last_phase
+                            upd_fields["phase_started"] = time.monotonic()
+                            upd_fields["done"] = None
+                            upd_fields["total"] = None
+                    if upd_fields:
+                        monitor.update_job(meta["name"], **upd_fields)
 
             # 6. Admit ready jobs
             now_m = time.monotonic()
