@@ -603,15 +603,28 @@ class AutoProfSampler:
         )
         if py_pct < thresh_pct:
             return None
+        gpu_tel = snap.get("gpu_telemetry") or {}
+        gpu_util_mean = (gpu_tel.get("gpu_util_pct") or {}).get("mean")
+        if gpu_util_mean is not None and float(gpu_util_mean) >= 85.0 and py_pct < max(35.0, thresh_pct * 2.0):
+            return None
         now = time.time()
         if self._py_overhead_alert_ts > 0.0 and (now - self._py_overhead_alert_ts) < self._py_overhead_alert_cooldown_s:
             return None
         self._py_overhead_alert_ts = now
         top_funcs = snap.get("top_funcs") or []
-        culprit = _short_func_label(str(top_funcs[0].get("hot_line") or top_funcs[0].get("func") or "?")) if top_funcs else "unknown"
+        py_cand = next(
+            (
+                f
+                for f in top_funcs
+                if str(f.get("func") or "") not in ("<external>:torch_ops", "<external>:io_wait")
+            ),
+            top_funcs[0] if top_funcs else None,
+        )
+        culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?")) if py_cand else "unknown"
+        gpu_note = f", gpu_util={float(gpu_util_mean):.0f}%" if gpu_util_mean is not None else ""
         msg = (
             f"[ALERT][PYTHON_OVERHEAD] job={self.job_name} py+np+ser={py_pct:.1f}% >= {thresh_pct:.0f}% "
-            f"(elapsed={elapsed_s:.0f}s, samples={samples}, top={culprit})! "
+            f"(elapsed={elapsed_s:.0f}s, samples={samples}{gpu_note}, top={culprit})! "
             f"GPU job may be stalled by CPU Python loop, Dynamo recompile, or per-step host sync."
         )
         self.alerts_emitted.append(msg)
