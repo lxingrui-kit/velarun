@@ -27,6 +27,14 @@ OOM_PAT = re.compile(
     r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDA error: out of memory",
     re.IGNORECASE,
 )
+from velarun.worker.nogo import (
+    NOGO_EXIT_CODE,
+    NOGO_GROUP_ENV,
+    NOGO_JOB_ENV,
+    NOGO_SCOPE_ENV,
+    NOGO_SIGNAL_ENV,
+)
+
 FLASH_EVICT_EXIT_CODE = 86
 
 _OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+memory in use", re.IGNORECASE)
@@ -763,6 +771,10 @@ def task_env(
     sched_pid: int | None = None,
     sched_token: str | None = None,
     sched_handshake_path: str | None = None,
+    nogo_signal_path: str | None = None,
+    nogo_job: str | None = None,
+    nogo_scope: str | None = None,
+    nogo_group: str | None = None,
     autoprof_out: str | None = None,
     autoprof_job: str | None = None,
     autoprof_root: str | None = None,
@@ -790,6 +802,14 @@ def task_env(
         env["VR_SCHED_TOKEN"] = str(sched_token)
     if sched_handshake_path:
         env["VR_SCHED_HANDSHAKE"] = str(sched_handshake_path)
+    if nogo_signal_path:
+        env[NOGO_SIGNAL_ENV] = str(nogo_signal_path)
+    if nogo_job:
+        env[NOGO_JOB_ENV] = str(nogo_job)
+    if nogo_scope:
+        env[NOGO_SCOPE_ENV] = str(nogo_scope)
+    if nogo_group:
+        env[NOGO_GROUP_ENV] = str(nogo_group)
     if autoprof_out:
         hook_dir = _autoprof_hook_dir()
         prev_pp = env.get("PYTHONPATH", "")
@@ -924,6 +944,16 @@ def run_one(
                                 print(_rl.paint(f"[vr-par] {name}: {clean_alert}", "orange_red"), flush=True)
                             except Exception:
                                 print(f"[vr-par] {name}: {clean_alert}", flush=True)
+                    elif "[NO-GO]" in line:
+                        clean_nogo = line.strip()
+                        if clean_nogo and clean_nogo not in seen_alerts:
+                            seen_alerts.add(clean_nogo)
+                            try:
+                                from velarun.logging import runlog as _rl
+
+                                print(_rl.paint(f"[vr-par] {name}: {clean_nogo}", "yellow"), flush=True)
+                            except Exception:
+                                print(f"[vr-par] {name}: {clean_nogo}", flush=True)
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

@@ -14,14 +14,15 @@ Supported 4th-column `;`-separated attributes:
     host_ram=<float>               Estimated host RAM footprint in GiB (for RAM vector bin-packing).
     out=<path>                     Declared output path/dir for automatic DAG edge inference.
     done=<comma-separated paths>   Post-run verification files (must exist & be non-empty).
-    group=<name>                   Resource group tag (for per-group caps / reporting).
+    group=<name>                   Resource group tag (for per-group caps / reporting / NO-GO scope).
     mpc=<int>                      Per-card concurrency cap override for this job (0=unlimited).
+    nogo_scope=run|group|job       Default scope if this job emits a dynamic NO-GO signal (rc=87).
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
-from typing import Iterable
+from typing import Any, Callable, Iterable
 
 
 _BOOL_TRUE = {"1", "true", "yes", "on"}
@@ -37,6 +38,7 @@ _KNOWN_ATTRS = frozenset({
     "done",
     "group",
     "mpc",
+    "nogo_scope",
 })
 
 
@@ -116,6 +118,8 @@ class Job:
     done: list[str] = field(default_factory=list)
     group: str = ""
     mpc: int | None = None
+    nogo_scope: str = ""
+    nogo_gate: Callable[[dict[str, Any]], Any] | None = field(default=None, repr=False, compare=False)
     attrs: dict[str, str] = field(default_factory=dict)
 
     def to_tuple(self) -> tuple[str, float, str]:
@@ -143,6 +147,8 @@ class Job:
             d["group"] = self.group
         if self.mpc is not None and "mpc" not in d:
             d["mpc"] = str(self.mpc)
+        if self.nogo_scope and "nogo_scope" not in d:
+            d["nogo_scope"] = str(self.nogo_scope)
         return d
 
     def format_attrs(self) -> str:
@@ -167,6 +173,8 @@ class Job:
             parts.append("group=" + self.group)
         if self.mpc is not None:
             parts.append("mpc=" + str(self.mpc))
+        if self.nogo_scope:
+            parts.append("nogo_scope=" + str(self.nogo_scope))
         return ";".join(parts)
 
     def to_tsv_line(self) -> str:
@@ -252,6 +260,7 @@ class Manifest:
                 out_path = ""
                 group = ""
                 mpc: int | None = None
+                nogo_scope = ""
 
                 if len(parts) >= 4:
                     for kv in parts[3].split(";"):
@@ -314,6 +323,14 @@ class Manifest:
                         elif k == "group":
                             group = val_str
                             gate[k] = val_str
+                        elif k == "nogo_scope":
+                            ns = val_str.lower()
+                            if ns not in ("run", "group", "job"):
+                                raise ManifestError(
+                                    f"{path}:{ln} nogo_scope= must be one of run/group/job: {v[:40]!r}"
+                                )
+                            nogo_scope = ns
+                            gate[k] = ns
                     parts = parts[:3]
 
                 if len(parts) == 2:
@@ -358,6 +375,7 @@ class Manifest:
                         done=done_list,
                         group=group,
                         mpc=mpc,
+                        nogo_scope=nogo_scope,
                         attrs=gate,
                     )
                 )

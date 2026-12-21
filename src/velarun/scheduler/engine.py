@@ -23,6 +23,7 @@ import os
 import re
 import secrets
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -34,6 +35,7 @@ from velarun.scheduler import perf
 from velarun.scheduler.budget import DEADLINE_EXIT_CODE, should_stop_for_deadline
 from velarun.scheduler.gpu import (
     FLASH_EVICT_EXIT_CODE,
+    NOGO_EXIT_CODE,
     OOM_PAT,
     EvalBatchController,
     dynamic_ram_reserve_gb,
@@ -71,6 +73,8 @@ from velarun.scheduler.plugin import (
     TaskPlugin,
     load_plugin,
 )
+from velarun.worker.io import atomic_write_json
+from velarun.worker.nogo import read_nogo_signal, signal_nogo
 
 
 @dataclass
@@ -118,6 +122,7 @@ class SchedOptions:
     allow_multilane_upshift: bool = False
     enable_rollout: bool = True
     write_failed_json: bool = True
+    nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
 
 
 @dataclass
@@ -129,6 +134,9 @@ class RunResult:
     skipped: list[str]
     disk_full: bool = False
     deadline_stopped: bool = False
+    nogo_triggered: bool = False
+    nogo: dict[str, Any] | None = None
+    nogo_jobs: list[str] = field(default_factory=list)
     wall_s: float = 0.0
     rc: int = 0
     stats: dict[str, Any] = field(default_factory=dict)
@@ -275,6 +283,7 @@ def _normalize_jobs(
                 done=_csv(ad.get("done")),
                 group=str(ad.get("group") or ""),
                 mpc=mpc_val,
+                nogo_scope=str(ad.get("nogo_scope") or "").strip().lower(),
                 attrs={k: str(v) for k, v in ad.items()},
             )
         )
@@ -332,8 +341,9 @@ def run_batch(
     enable_rollout: bool = True,
     write_failed_json: bool = True,
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
+    nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None,
 ) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
-    """Run a batch of DAG jobs with dynamic VRAM/RAM/CPU packing, OOM learning, and live eval upshifting."""
+    """Run a batch of DAG jobs with dynamic VRAM/RAM/CPU packing, OOM learning, live eval upshifting, and NO-GO gates."""
     t_batch0 = time.monotonic()
     plug = plugin or DefaultTaskPlugin()
     root = os.path.abspath(workdir or os.getcwd())
@@ -342,8 +352,21 @@ def run_batch(
     st.setdefault("skipped", [])
     st.setdefault("disk_full", False)
     st.setdefault("deadline_stopped", False)
+    st.setdefault("nogo_triggered", False)
+    st.setdefault("nogo", None)
+    st.setdefault("nogo_jobs", [])
+    st.setdefault("nogo_groups", [])
     st.setdefault("oom_events", 0)
     st.setdefault("hot_upshifts", 0)
+
+    nogo_signal_path = os.path.join(log_dir, ".vr_nogo.json")
+    nogo_verdict_path = os.path.join(log_dir, "nogo_verdict.json")
+    for stale_nogo in (nogo_signal_path, nogo_verdict_path):
+        if os.path.isfile(stale_nogo):
+            try:
+                os.remove(stale_nogo)
+            except OSError:
+                pass
 
     job_list = _normalize_jobs(jobs, attrs)
     # Remove stale per-job log / telemetry artifacts from prior runs sharing `log_dir`
@@ -526,6 +549,148 @@ def run_batch(
         floored = max(base * float(peak_margin), min_vram_floor.get(job.name, 0.0), float(min_job_gb))
         return round(floored, 2)
 
+    nogo_groups_killed: set[str] = set()
+    nogo_applied_run = False
+
+    def _normalize_nogo_verdict(raw: Any, *, job: Job) -> dict[str, Any] | None:
+        if raw is None or raw is False:
+            return None
+        default_scope = job.nogo_scope or "run"
+        if isinstance(raw, dict):
+            if raw.get("triggered") is False:
+                return None
+            return {
+                "triggered": True,
+                "scope": str(raw.get("scope") or default_scope).strip().lower(),
+                "group": str(raw.get("group") if raw.get("group") is not None else job.group).strip(),
+                "job": str(raw.get("job") or job.name),
+                "gate": str(raw.get("gate") or "post_job_gate"),
+                "reason": str(raw.get("reason") or "dynamic NO-GO triggered"),
+                "metrics": dict(raw.get("metrics") or {}),
+                "exit_code": NOGO_EXIT_CODE,
+                "ts": time.time(),
+            }
+        if isinstance(raw, tuple) and len(raw) >= 2:
+            if not bool(raw[0]):
+                return None
+            return {
+                "triggered": True,
+                "scope": default_scope,
+                "group": job.group,
+                "job": job.name,
+                "gate": "post_job_gate",
+                "reason": str(raw[1] or "dynamic NO-GO triggered"),
+                "metrics": {},
+                "exit_code": NOGO_EXIT_CODE,
+                "ts": time.time(),
+            }
+        if isinstance(raw, str) and raw.strip():
+            return {
+                "triggered": True,
+                "scope": default_scope,
+                "group": job.group,
+                "job": job.name,
+                "gate": "post_job_gate",
+                "reason": raw.strip(),
+                "metrics": {},
+                "exit_code": NOGO_EXIT_CODE,
+                "ts": time.time(),
+            }
+        return None
+
+    def _apply_nogo(payload: dict[str, Any], *, source_job: str | None = None) -> None:
+        nonlocal nogo_applied_run
+        scope = str(payload.get("scope") or "run").strip().lower()
+        if scope not in ("run", "group", "job"):
+            scope = "run"
+        grp = str(payload.get("group") or "").strip()
+        jname = str(payload.get("job") or source_job or "").strip()
+        if not grp and jname and jname in by_name:
+            grp = by_name[jname].group
+        if scope == "group" and not grp:
+            scope = "run"
+        gate_nm = str(payload.get("gate") or "nogo")
+        reason = str(payload.get("reason") or "dynamic NO-GO triggered")
+
+        clean_payload = {
+            "triggered": True,
+            "scope": scope,
+            "group": grp,
+            "job": jname,
+            "gate": gate_nm,
+            "reason": reason,
+            "metrics": dict(payload.get("metrics") or {}),
+            "exit_code": NOGO_EXIT_CODE,
+            "ts": float(payload.get("ts") or time.time()),
+        }
+        if jname and jname not in st["nogo_jobs"]:
+            st["nogo_jobs"].append(jname)
+        if st.get("nogo") is None or scope == "run":
+            st["nogo"] = clean_payload
+        try:
+            atomic_write_json(nogo_verdict_path, clean_payload, indent=2)
+        except OSError:
+            pass
+
+        grp_tag = f" group={grp}" if grp else ""
+        print(
+            runlog.paint(
+                f"[vr-par] [NO-GO] scope={scope}{grp_tag} job={jname or '?'} gate={gate_nm} -> {reason}",
+                "yellow",
+            ),
+            flush=True,
+        )
+
+        if scope == "run":
+            st["nogo_triggered"] = True
+            nogo_applied_run = True
+            for nm in list(pending):
+                pending.remove(nm)
+                skipped_set.add(nm)
+                st["skipped"].append(nm)
+            for m_inf in inflight.values():
+                if not m_inf.get("nogo_cancelled"):
+                    m_inf["nogo_cancelled"] = True
+                    ev = m_inf.get("cancel_event")
+                    if ev is not None:
+                        ev.set()
+        elif scope == "group":
+            if grp not in nogo_groups_killed:
+                nogo_groups_killed.add(grp)
+                st["nogo_groups"].append(grp)
+            for nm in list(pending):
+                if by_name[nm].group == grp:
+                    pending.remove(nm)
+                    skipped_set.add(nm)
+                    st["skipped"].append(nm)
+            for m_inf in inflight.values():
+                if m_inf["job"].group == grp and not m_inf.get("nogo_cancelled"):
+                    m_inf["nogo_cancelled"] = True
+                    ev = m_inf.get("cancel_event")
+                    if ev is not None:
+                        ev.set()
+        elif scope == "job":
+            if jname:
+                skipped_set.add(jname)
+
+    def _poll_live_nogo() -> None:
+        sig = read_nogo_signal(nogo_signal_path)
+        if sig is None:
+            return
+        sig_scope = str(sig.get("scope") or "run").strip().lower()
+        if sig_scope == "run" and not nogo_applied_run:
+            _apply_nogo(sig)
+            return
+        gs = sig.get("group_signals")
+        if isinstance(gs, dict):
+            for g_nm, g_doc in gs.items():
+                if g_nm and g_nm not in nogo_groups_killed and isinstance(g_doc, dict):
+                    _apply_nogo(g_doc)
+        elif sig_scope == "group":
+            g_nm = str(sig.get("group") or "").strip()
+            if g_nm and g_nm not in nogo_groups_killed:
+                _apply_nogo(sig)
+
     def _prune_orphans() -> None:
         changed = True
         while changed:
@@ -590,6 +755,7 @@ def run_batch(
                 hs_path = None
 
         autoprof_out = os.path.join(log_dir, f"{job.name}.prof.json") if enable_autoprof else None
+        cancel_ev = threading.Event()
         env = task_env(
             device=None if job.cpu else dev,
             cpu=job.cpu,
@@ -597,6 +763,10 @@ def run_batch(
             sched_pid=sched_pid_val,
             sched_token=sched_tok_val,
             sched_handshake_path=hs_path,
+            nogo_signal_path=nogo_signal_path,
+            nogo_job=job.name,
+            nogo_scope=job.nogo_scope or None,
+            nogo_group=job.group or None,
             autoprof_out=autoprof_out,
             autoprof_job=job.name,
             autoprof_root=root,
@@ -631,6 +801,7 @@ def run_batch(
                 eta_overrun_ratio=eta_overrun_ratio,
                 eval_ctrl=ctrl,
                 on_heartbeat=_on_hb,
+                cancel_event=cancel_ev,
             )
 
         lanes_now = 1
@@ -657,6 +828,8 @@ def run_batch(
             "hot_state": hot_st,
             "lanes_at_start": lanes_now,
             "hs_path": hs_path,
+            "cancel_event": cancel_ev,
+            "nogo_cancelled": False,
         }
         inflight[fut] = meta
         monitor.register_job(
@@ -744,6 +917,43 @@ def run_batch(
                     if tel_summary is not None:
                         write_job_telemetry_summary(log_dir, job.name, tel_summary)
 
+                # Check NO-GO preemption (sibling cancelled after another arm triggered NO-GO)
+                if meta.get("nogo_cancelled"):
+                    if job.name not in skipped_set:
+                        skipped_set.add(job.name)
+                        st["skipped"].append(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, NOGO_EXIT_CODE)
+                    continue
+
+                # Check worker-emitted dynamic NO-GO exit code (rc=87) — never retry, never treat as crash
+                if rc == NOGO_EXIT_CODE:
+                    sig_doc = read_nogo_signal(nogo_signal_path)
+                    if sig_doc is None or (
+                        sig_doc.get("job") != job.name and str(sig_doc.get("scope") or "") != "run"
+                    ):
+                        tail_ng = _read_tail(log_path, max_bytes=4096)
+                        ng_line = ""
+                        for ln in reversed(tail_ng.splitlines()):
+                            if "[NO-GO]" in ln:
+                                ng_line = ln.strip()
+                                break
+                        sig_doc = {
+                            "triggered": True,
+                            "scope": job.nogo_scope or "run",
+                            "group": job.group,
+                            "job": job.name,
+                            "gate": "worker_nogo",
+                            "reason": ng_line or f"worker {job.name} exited with NOGO_EXIT_CODE={NOGO_EXIT_CODE}",
+                            "metrics": {},
+                            "exit_code": NOGO_EXIT_CODE,
+                            "ts": time.time(),
+                        }
+                    _apply_nogo(sig_doc, source_job=job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
+                    continue
+
                 # Check deadline exit code
                 if rc == DEADLINE_EXIT_CODE:
                     st["deadline_stopped"] = True
@@ -791,6 +1001,37 @@ def run_batch(
                         )
                     if on_job_done:
                         on_job_done(job.name, True, elapsed_s, rc)
+                    # Evaluate optional post-job NO-GO gates (`Job.nogo_gate` and `SchedOptions.nogo_check`)
+                    verdict_doc: dict[str, Any] | None = None
+                    if callable(job.nogo_gate):
+                        ctx = {
+                            "job": job.name,
+                            "group": job.group,
+                            "elapsed_s": elapsed_s,
+                            "log_path": log_path,
+                            "out": job.out,
+                            "done": list(job.done),
+                            "workdir": root,
+                            "stats": st,
+                        }
+                        verdict_doc = _normalize_nogo_verdict(job.nogo_gate(ctx), job=job)
+                    if verdict_doc is None and callable(nogo_check):
+                        verdict_doc = _normalize_nogo_verdict(
+                            nogo_check(job.name, True, rc, log_path, st),
+                            job=job,
+                        )
+                    if verdict_doc is not None:
+                        signal_nogo(
+                            verdict_doc["reason"],
+                            gate=verdict_doc["gate"],
+                            scope=verdict_doc["scope"],
+                            group=verdict_doc["group"],
+                            job=verdict_doc["job"],
+                            metrics=verdict_doc.get("metrics"),
+                            signal_path=nogo_signal_path,
+                            exit_process=False,
+                        )
+                        _apply_nogo(verdict_doc, source_job=job.name)
                     continue
 
                 # Failure handling
@@ -870,7 +1111,10 @@ def run_batch(
                 if on_job_done:
                     on_job_done(job.name, False, elapsed_s, rc)
 
-            # 2. Prune orphans whose upstream producers failed
+            # 1b. Poll live mid-run NO-GO IPC signal written by any inflight worker
+            _poll_live_nogo()
+
+            # 2. Prune orphans whose upstream producers failed or were NO-GO'd
             _prune_orphans()
 
             # 3. Check session deadline before admitting new work
@@ -1198,6 +1442,9 @@ def run_batch(
                 "skipped": list(st.get("skipped") or []),
                 "disk_full": bool(st.get("disk_full")),
                 "deadline_stopped": bool(st.get("deadline_stopped")),
+                "nogo_triggered": bool(st.get("nogo_triggered")),
+                "nogo": st.get("nogo"),
+                "nogo_jobs": list(st.get("nogo_jobs") or []),
             }
             fp = os.path.join(log_dir, ".failed.json")
             tmp = f"{fp}.tmp.{os.getpid()}"
@@ -1286,7 +1533,7 @@ class Scheduler:
 
         st: dict[str, Any] = {}
         done, fails = run_batch(
-            tuples,
+            m.jobs,
             tot_vram,
             log_dir,
             opts.timeout_s,
@@ -1330,9 +1577,12 @@ class Scheduler:
             allow_multilane_upshift=opts.allow_multilane_upshift,
             enable_rollout=opts.enable_rollout,
             write_failed_json=opts.write_failed_json,
+            nogo_check=opts.nogo_check,
         )
         if st.get("deadline_stopped"):
             rc = DEADLINE_EXIT_CODE
+        elif st.get("nogo_triggered"):
+            rc = NOGO_EXIT_CODE
         elif st.get("disk_full"):
             rc = 3
         elif fails:
@@ -1345,6 +1595,9 @@ class Scheduler:
             skipped=list(st.get("skipped") or []),
             disk_full=bool(st.get("disk_full")),
             deadline_stopped=bool(st.get("deadline_stopped")),
+            nogo_triggered=bool(st.get("nogo_triggered")),
+            nogo=st.get("nogo"),
+            nogo_jobs=list(st.get("nogo_jobs") or []),
             wall_s=float(st.get("wall_s") or 0.0),
             rc=rc,
             stats=st,

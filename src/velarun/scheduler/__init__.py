@@ -14,6 +14,7 @@ from velarun.scheduler.budget import (
 )
 from velarun.scheduler.engine import (
     FLASH_EVICT_EXIT_CODE,
+    NOGO_EXIT_CODE,
     RunResult,
     SchedOptions,
     Scheduler,
@@ -66,6 +67,7 @@ __all__ = [
     "Job",
     "Manifest",
     "ManifestError",
+    "NOGO_EXIT_CODE",
     "RunResult",
     "SchedOptions",
     "Scheduler",
