@@ -249,10 +249,18 @@ def manage_dyn_eval_bs(
         state.window_peak_gb = float(card_used_gb)
         state.last_oom_count = ctrl.oom_count
 
-    # Real-time monotonic VRAM leak detector at constant batch size (runs even if upshift is frozen/saturated).
+    # Real-time monotonic VRAM leak detector at constant batch size (steady-state only: `step_count >= 1`
+    # and non-zero baseline so initial model weight loading 0.0 -> 25 GiB never triggers a false alarm).
     cur_used_f = float(card_used_gb)
-    if state.leak_bs <= 0 or ctrl.cur_bs != state.leak_bs or oom_just_happened or phase_changed:
-        state.leak_bs = int(ctrl.cur_bs)
+    if (
+        ctrl.step_count < 1
+        or state.leak_bs <= 0
+        or state.leak_base_gb < 1.0
+        or ctrl.cur_bs != state.leak_bs
+        or oom_just_happened
+        or phase_changed
+    ):
+        state.leak_bs = int(ctrl.cur_bs) if ctrl.step_count >= 1 else 0
         state.leak_streak = 0
         state.leak_base_gb = cur_used_f
         state.leak_last_gb = cur_used_f

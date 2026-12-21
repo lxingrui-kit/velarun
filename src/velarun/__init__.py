@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.11"
+__version__ = "0.1.12"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
