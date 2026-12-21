@@ -37,6 +37,12 @@ class HotEvalState:
     last_phase: str = ""
     last_oom_count: int = 0
     cooldown_reprobes: int = 0
+    leak_bs: int = 0
+    leak_streak: int = 0
+    leak_base_gb: float = 0.0
+    leak_last_gb: float = 0.0
+    leak_alerted_bs: int = 0
+    last_leak_alert: str = ""
 
 
 def stabilization_window_s(
@@ -197,6 +203,9 @@ def manage_dyn_eval_bs(
     regression_ratio: float = 0.95,
     reset_bs_on_phase_change: bool | None = None,
     on_upshift: Any | None = None,
+    vram_leak_min_delta_gb: float | None = None,
+    vram_leak_min_steps: int = 3,
+    on_alert: Any | None = None,
 ) -> int | None:
     """Evaluate whether an active job should upshift its eval batch size right now.
 
@@ -208,12 +217,18 @@ def manage_dyn_eval_bs(
     ctrl.poll_ack(lanes_on_card=running_on_card, free_gb=raw_free_gb)
 
     # Reset stale saturation locks on phase transitions or after OOM stepdowns (prevents bs=1 lock-in!)
-    if ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase:
+    phase_changed = bool(ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase)
+    if phase_changed:
         state.saturated = False
         state.oom_frozen = False
         state.cooldown_reprobes = 0
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
+        state.leak_bs = ctrl.cur_bs
+        state.leak_streak = 0
+        state.leak_base_gb = float(card_used_gb)
+        state.leak_last_gb = float(card_used_gb)
+        state.leak_alerted_bs = 0
         want_phase_reset = (
             bool(reset_bs_on_phase_change)
             if reset_bs_on_phase_change is not None
@@ -227,11 +242,61 @@ def manage_dyn_eval_bs(
                 return safe_bs
     if ctrl.last_phase:
         state.last_phase = ctrl.last_phase
-    if ctrl.oom_count > state.last_oom_count:
+    oom_just_happened = ctrl.oom_count > state.last_oom_count
+    if oom_just_happened:
         state.saturated = False
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
         state.last_oom_count = ctrl.oom_count
+
+    # Real-time monotonic VRAM leak detector at constant batch size (runs even if upshift is frozen/saturated).
+    cur_used_f = float(card_used_gb)
+    if state.leak_bs <= 0 or ctrl.cur_bs != state.leak_bs or oom_just_happened or phase_changed:
+        state.leak_bs = int(ctrl.cur_bs)
+        state.leak_streak = 0
+        state.leak_base_gb = cur_used_f
+        state.leak_last_gb = cur_used_f
+    elif cur_used_f > state.leak_last_gb + 0.5:
+        state.leak_streak += 1
+        state.leak_last_gb = cur_used_f
+        if vram_leak_min_delta_gb is not None:
+            leak_thresh = float(vram_leak_min_delta_gb)
+        else:
+            try:
+                leak_thresh = float(os.environ.get("VR_ALERT_VRAM_LEAK_GB", "8.0"))
+            except ValueError:
+                leak_thresh = 8.0
+        delta_gb = cur_used_f - state.leak_base_gb
+        if (
+            leak_thresh > 0.0
+            and state.leak_streak >= max(2, int(vram_leak_min_steps))
+            and delta_gb >= leak_thresh
+            and state.leak_alerted_bs != int(ctrl.cur_bs)
+        ):
+            state.leak_alerted_bs = int(ctrl.cur_bs)
+            msg = (
+                f"[ALERT][VRAM_MONOTONIC_LEAK] job={ctrl.job_name} bs={ctrl.cur_bs} "
+                f"vram={state.leak_base_gb:.1f}->{cur_used_f:.1f}GiB (+{delta_gb:.1f}GiB over "
+                f"{state.leak_streak} consecutive rises at constant bs)! Likely tensor/cache leak "
+                f"or CUDACachingAllocator fragmentation (e.g. Dynamo recompile on variable-length forward)."
+            )
+            state.last_leak_alert = msg
+            if on_alert is not None:
+                try:
+                    on_alert(ctrl.job_name, "VRAM_MONOTONIC_LEAK", msg)
+                except Exception:
+                    pass
+            else:
+                try:
+                    from velarun.logging import runlog as _rl
+
+                    print(_rl.paint(msg, "orange_red"), flush=True)
+                except Exception:
+                    print(msg, flush=True)
+    elif cur_used_f < state.leak_last_gb - 1.0:
+        state.leak_streak = 0
+        state.leak_base_gb = cur_used_f
+        state.leak_last_gb = cur_used_f
 
     # Anchor headroom to the observed window peak to block empty_cache() valley mirages.
     eff_used_for_unlock = max(float(card_used_gb), float(state.window_peak_gb))

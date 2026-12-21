@@ -63,7 +63,7 @@ _DOWNGRADE_LINE_RE = re.compile(
     r"(auto-downgrade|falling back to MATH SDPA|downgraded?\s+\S+\s*->\s*eager|CELERIS_GRAPH_DOWNGRADED)",
     re.IGNORECASE,
 )
-_WARN_LINE_RE = re.compile(r"(\[WARN\]|\[warn\]|\[P1\])")
+_WARN_LINE_RE = re.compile(r"(\[WARN\]|\[warn\]|\[P1\]|\[ALERT\])")
 _OOM_BACKOFF_LINE_RE = re.compile(
     r"(\bB\d+\s*(?:→|->)\s*B\d+\s+OOM\b|\[CB soft-preempt\])"
 )

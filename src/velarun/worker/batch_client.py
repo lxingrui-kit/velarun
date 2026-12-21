@@ -293,6 +293,10 @@ class EvalBatchClient:
         self._last_oom_step = -1
         self._acked_initial = False
         self._acked_step1 = False
+        self._peak_bs_seen: int = self.initial_batch_size
+        self._oom_bs_trail: list[int] = []
+        self._spiral_alerted_bs: int | None = None
+        self.alerts_emitted: list[str] = []
 
     def _write_ack(self, step: int, *, phase: str = "") -> None:
         if not self.ack_path:
@@ -346,6 +350,9 @@ class EvalBatchClient:
             self.oom_ceiling = None
             self._consecutive_ooms = 0
             self._safe_prev_bs = None
+            self._oom_bs_trail.clear()
+            self._spiral_alerted_bs = None
+            self._peak_bs_seen = self.batch_size
             phase_unlocked = True
 
         if self.ctrl_path:
@@ -370,6 +377,7 @@ class EvalBatchClient:
                         old_bs = self.batch_size
                         self._safe_prev_bs = old_bs
                         self.batch_size = target_bs
+                        self._peak_bs_seen = max(self._peak_bs_seen, self.batch_size)
                         changed = True
                         print(f"{self.tag} B{old_bs} → B{target_bs}", flush=True)
                     if seq is not None:
@@ -460,12 +468,39 @@ class EvalBatchClient:
         self.last_oom_phase = str(phase or "")
         self.oom_ceiling = failed_bs if self.oom_ceiling is None else min(self.oom_ceiling, failed_bs)
         self.batch_size = fallback_bs
+        self._peak_bs_seen = max(self._peak_bs_seen, failed_bs)
+        if not self._oom_bs_trail:
+            self._oom_bs_trail.append(failed_bs)
+        elif self._oom_bs_trail[-1] != failed_bs:
+            self._oom_bs_trail.append(failed_bs)
+        self._oom_bs_trail.append(fallback_bs)
         gc.collect()
         if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
             torch_mod.cuda.empty_cache()
         self._acked_initial = True
         self._write_ack(step_i, phase=phase)
         print(f"{self.tag} B{failed_bs} → B{fallback_bs}  OOM", flush=True)
+        in_spiral = (self._consecutive_ooms >= 3) or (
+            self.oom_count >= 2 and fallback_bs <= max(self.min_batch_size, self._peak_bs_seen // 4)
+        )
+        should_emit_spiral = in_spiral and (
+            self._spiral_alerted_bs is None
+            or (
+                fallback_bs != self._spiral_alerted_bs
+                and fallback_bs <= max(self.min_batch_size, self._spiral_alerted_bs // 2)
+            )
+        )
+        if should_emit_spiral:
+            self._spiral_alerted_bs = fallback_bs
+            trail_s = "->".join(f"b{b}" for b in self._oom_bs_trail[-6:])
+            msg = (
+                f"[ALERT][BS_DEATH_SPIRAL] {self.tag} phase={phase or self.last_phase or 'eval'} "
+                f"trail={trail_s} (peak=b{self._peak_bs_seen} -> cur=b{fallback_bs}, "
+                f"oom_count={self.oom_count}, consec_ooms={self._consecutive_ooms})! "
+                f"Repeated OOM step-downs indicate VRAM leak, missing prompt_len token-budget metadata, or oversized initial bs."
+            )
+            self.alerts_emitted.append(msg)
+            print(msg, flush=True)
         return fallback_bs
 
 

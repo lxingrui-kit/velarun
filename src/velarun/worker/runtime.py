@@ -1,6 +1,7 @@
 """Zero-dependency worker heartbeat, session deadline check, and artifact publishing helpers."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import time
 from typing import Callable
@@ -8,6 +9,13 @@ from typing import Callable
 from velarun.scheduler import budget as _budget
 
 DEADLINE_EXIT_CODE = _budget.DEADLINE_EXIT_CODE
+
+_ETA_ALERTED_PHASES: set[str] = set()
+
+
+def reset_eta_alerts() -> None:
+    """Clear per-phase ETA overrun alert dedup state (primarily for tests)."""
+    _ETA_ALERTED_PHASES.clear()
 
 
 def emit_eval_heartbeat(
@@ -43,6 +51,20 @@ def emit_eval_heartbeat(
     except Exception:
         pass
     print(line, flush=True)
+    if worked >= 2 and phase not in _ETA_ALERTED_PHASES:
+        try:
+            eta_thresh = float(os.environ.get("VR_ALERT_ETA_MIN", "60.0"))
+        except ValueError:
+            eta_thresh = 60.0
+        if eta_thresh > 0.0 and eta_m > eta_thresh:
+            _ETA_ALERTED_PHASES.add(phase)
+            rem = max(0, int(total) - int(done))
+            alert_line = (
+                f"[ALERT][ETA_OVERRUN] phase={phase} done={done}/{total} (rem={rem}) "
+                f"spd={spd:.2f}s/item eta={eta_m:.1f}m > {eta_thresh:.0f}m! "
+                f"Check dataset split size / --max-items or decode throughput."
+            )
+            print(alert_line, flush=True)
 
 
 def check_session_deadline(

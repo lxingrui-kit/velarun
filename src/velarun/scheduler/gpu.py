@@ -905,6 +905,7 @@ def run_one(
 
     def _reader() -> None:
         nonlocal last_hb_ts, last_output_ts
+        seen_alerts: set[str] = set()
         try:
             with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
                 assert proc.stdout is not None
@@ -913,6 +914,16 @@ def run_one(
                     lf.flush()
                     now_m = time.monotonic()
                     last_output_ts = now_m
+                    if "[ALERT]" in line:
+                        clean_alert = line.strip()
+                        if clean_alert and clean_alert not in seen_alerts:
+                            seen_alerts.add(clean_alert)
+                            try:
+                                from velarun.logging import runlog as _rl
+
+                                print(_rl.paint(f"[vr-par] {name}: {clean_alert}", "orange_red"), flush=True)
+                            except Exception:
+                                print(f"[vr-par] {name}: {clean_alert}", flush=True)
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

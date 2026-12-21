@@ -380,6 +380,9 @@ class AutoProfSampler:
         self._gpu_mem_util_pct: list[float] = []
         self._gpu_power_w: list[float] = []
         self._gpu_total_gb: float = 0.0
+        self._py_overhead_alert_ts: float = 0.0
+        self._py_overhead_alert_cooldown_s: float = 180.0
+        self.alerts_emitted: list[str] = []
 
     def inc_counter(self, name: str, delta: int = 1) -> None:
         with self._lock:
@@ -571,11 +574,56 @@ class AutoProfSampler:
             "compact_line": compact,
         }
 
+    def _maybe_emit_python_overhead_alert(self, snap: dict[str, Any]) -> str | None:
+        if not self.is_gpu:
+            return None
+        try:
+            thresh_pct = float(os.environ.get("VR_ALERT_PY_PCT", "15.0"))
+        except ValueError:
+            thresh_pct = 15.0
+        if thresh_pct <= 0.0:
+            return None
+        try:
+            min_elapsed = float(os.environ.get("VR_ALERT_PY_MIN_ELAPSED_S", "60.0"))
+        except ValueError:
+            min_elapsed = 60.0
+        try:
+            min_samples = int(os.environ.get("VR_ALERT_PY_MIN_SAMPLES", "40"))
+        except ValueError:
+            min_samples = 40
+        elapsed_s = float(snap.get("elapsed_s", 0.0))
+        samples = int(snap.get("samples", 0))
+        if elapsed_s < min_elapsed or samples < min_samples:
+            return None
+        bp = snap.get("buckets_pct") or {}
+        py_pct = (
+            float(bp.get("pure_python", 0.0))
+            + float(bp.get("numpy_cpu", 0.0))
+            + float(bp.get("cpu_ser", 0.0))
+        )
+        if py_pct < thresh_pct:
+            return None
+        now = time.time()
+        if self._py_overhead_alert_ts > 0.0 and (now - self._py_overhead_alert_ts) < self._py_overhead_alert_cooldown_s:
+            return None
+        self._py_overhead_alert_ts = now
+        top_funcs = snap.get("top_funcs") or []
+        culprit = _short_func_label(str(top_funcs[0].get("hot_line") or top_funcs[0].get("func") or "?")) if top_funcs else "unknown"
+        msg = (
+            f"[ALERT][PYTHON_OVERHEAD] job={self.job_name} py+np+ser={py_pct:.1f}% >= {thresh_pct:.0f}% "
+            f"(elapsed={elapsed_s:.0f}s, samples={samples}, top={culprit})! "
+            f"GPU job may be stalled by CPU Python loop, Dynamo recompile, or per-step host sync."
+        )
+        self.alerts_emitted.append(msg)
+        print(msg, flush=True)
+        return msg
+
     def flush(self, *, finished: bool = False) -> dict[str, Any] | None:
         try:
             snap = self.build_snapshot(finished=finished)
             _atomic_write_json(self.out_path, snap)
             self._last_flush = time.time()
+            self._maybe_emit_python_overhead_alert(snap)
             return snap
         except Exception:
             return None
