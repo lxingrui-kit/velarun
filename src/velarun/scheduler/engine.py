@@ -868,7 +868,10 @@ def run_batch(
                 if (not disk_warned) and disk_warn_gb > disk_abort_gb and avail_disk < float(disk_warn_gb):
                     disk_warned = True
                     print(
-                        f"[vr-par][WARN] Disk free {avail_disk:.2f} GiB < {disk_warn_gb:.2f} GiB warn threshold",
+                        runlog.paint(
+                            f"[vr-par][WARN] Disk free {avail_disk:.2f} GiB < {disk_warn_gb:.2f} GiB warn threshold",
+                            "orange_red",
+                        ),
                         file=sys.stderr,
                         flush=True,
                     )
@@ -898,18 +901,29 @@ def run_batch(
             # 5. Manage live hot-eval-bs upshift for active eval jobs
             if inflight and enable_hot_eval_bs:
                 live_used = _used_fn() if _used_fn is not None else {}
-                pend_gpu_vram = [
+                pend_shareable_vram = [
                     float(by_name[n].vram_gb)
                     for n in pending
-                    if not by_name[n].cpu and edges.get(n, set()).issubset(done_set)
+                    if not by_name[n].cpu
+                    and not by_name[n].exclusive
+                    and edges.get(n, set()).issubset(done_set)
                 ]
-                min_peer_gb = min(pend_gpu_vram) if pend_gpu_vram else None
+                min_shareable_peer_gb = min(pend_shareable_vram) if pend_shareable_vram else None
                 for meta in inflight.values():
                     ctrl = meta.get("ctrl")
                     hst = meta.get("hot_state")
                     dev = meta.get("gpu", -1)
                     if ctrl is None or hst is None or dev < 0:
                         continue
+                    # Only reserve VRAM for a pending peer if a peer can actually co-schedule onto this card.
+                    # When max_per_card <= running_cnt (e.g. max_per_card=1) or the active job is exclusive,
+                    # reserving pending VRAM wastes up to 25-35% of the GPU and artificially caps hot_ctrl!
+                    job_obj = meta.get("job")
+                    card_can_cosched = (
+                        int(max_per_card) > running_cnt.get(dev, 1)
+                        and not bool(getattr(job_obj, "exclusive", False))
+                    )
+                    peer_min_gb = min_shareable_peer_gb if card_can_cosched else None
                     cur_u = float(live_used.get(dev, meta["cost"]))
                     unalloc_other = sum(
                         max(0.0, float(m2["cost"]) - float(monitor.active_jobs().get(m2["name"], {}).get("live_cur_gb") or 0.0))
@@ -944,7 +958,7 @@ def run_batch(
                         running_on_card=running_cnt.get(dev, 1),
                         unalloc_other_gb=unalloc_other,
                         allow_multilane=allow_multilane_upshift,
-                        pending_peer_min_vram_gb=min_peer_gb,
+                        pending_peer_min_vram_gb=peer_min_gb,
                         on_upshift=_on_hot_upshift,
                     )
                     if new_bs is not None:
@@ -1408,9 +1422,9 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res.stats, ensure_ascii=False, indent=2))
         return 0
     tag_s = runlog.paint("[vr-par]", "bold_blue")
-    fail_s = runlog.paint(f"fail={len(res.fails)}", "bold_red") if res.fails else f"fail={len(res.fails)}"
+    fail_seg = f" {runlog.paint(f'fail={len(res.fails)}', 'bold_red')}" if res.fails else ""
     print(
-        f"{tag_s} finished: done={len(res.done)} {fail_s} "
+        f"{tag_s} finished: done={len(res.done)}{fail_seg} "
         f"skipped={len(res.skipped)} wall={res.wall_s:.1f}s rc={res.rc}",
         flush=True,
     )

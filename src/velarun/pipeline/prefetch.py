@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 import gc
 import os
 import shutil
+import sys
 import threading
 import time
 from typing import Any, Callable, Generic, Iterator, Literal, Sequence, TypeVar
@@ -262,11 +263,12 @@ class AsyncAssetPool:
         if spec.loader is not None:
             return spec.loader()
         if spec.kind == "model" and spec.model_id:
+            dl_kw = {"quiet": True, **dict(spec.model_download_kwargs)}
             if self._model_resolver is not None:
-                return str(self._model_resolver(spec.model_id, **spec.model_download_kwargs))
+                return str(self._model_resolver(spec.model_id, **dl_kw))
             from velarun.models.download import resolve_model_path
 
-            return str(resolve_model_path(spec.model_id, **spec.model_download_kwargs))
+            return str(resolve_model_path(spec.model_id, **dl_kw))
         raise ValueError(f"AssetSpec({spec.key!r}) has neither `loader` nor `model_id`")
 
     def _worker_load(self, key: str) -> Any:
@@ -290,15 +292,28 @@ class AsyncAssetPool:
                     self._evict_locked(rec)
                     self._schedule_prefetches_locked()
                 self._cv.notify_all()
+            try:
+                from velarun.logging import runlog as _rl
+
+                print(_rl.ok(f"[prefetch] {spec.kind} {key} ready ({dt:.1f}s)"), flush=True)
+            except Exception:
+                pass
             return val
         except Exception as exc:
             dt = max(0.0, time.monotonic() - t0)
+            err_msg = f"{type(exc).__name__}: {exc}"
             with self._cv:
-                rec.error = f"{type(exc).__name__}: {exc}"
+                rec.error = err_msg
                 rec.prep_s = dt
                 rec.state = "error"
                 rec.future = None
                 self._cv.notify_all()
+            try:
+                from velarun.logging import runlog as _rl
+
+                print(_rl.fail(f"[prefetch] {spec.kind} {key}: {err_msg}"), file=sys.stderr, flush=True)
+            except Exception:
+                pass
             raise
 
     def _schedule_prefetches_locked(self) -> int:

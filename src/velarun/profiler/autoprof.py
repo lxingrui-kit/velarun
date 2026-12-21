@@ -621,7 +621,18 @@ class AutoProfSampler:
                     flush=True,
                 )
                 for an in snap.get("anomalies") or []:
-                    print(f"[autoprof][{an['severity']}] {an['kind']}: {an['summary']}", flush=True)
+                    msg = f"[autoprof][{an['severity']}] {an['kind']}: {an['summary']}"
+                    sev = str(an.get("severity") or "").upper()
+                    try:
+                        from velarun.logging import runlog as _rl
+
+                        if sev in ("WARN", "P1"):
+                            msg = _rl.paint(msg, "orange_red")
+                        elif sev in ("ERR", "ERROR", "P0"):
+                            msg = _rl.paint(msg, "bold_red")
+                    except Exception:
+                        pass
+                    print(msg, flush=True)
             except Exception:
                 pass
         return snap

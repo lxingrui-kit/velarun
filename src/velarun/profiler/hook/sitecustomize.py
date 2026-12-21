@@ -68,7 +68,12 @@ except Exception:
     pass
 
 try:
-    if os.environ.get("VR_CLEAN_CONSOLE", "1").strip() != "0" and os.environ.get("VR_AUTOPROF") == "1":
+    _owner_pid = os.environ.get("VR_AUTOPROF_OWNER_PID", "").strip()
+    if (
+        os.environ.get("VR_CLEAN_CONSOLE", "1").strip() != "0"
+        and os.environ.get("VR_AUTOPROF") == "1"
+        and (not _owner_pid or _owner_pid == str(os.getpid()))
+    ):
         from velarun.logging.term import install_clean_console
 
         install_clean_console()

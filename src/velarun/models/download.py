@@ -24,12 +24,13 @@ import time
 from typing import Any, Callable, Mapping, Sequence
 import urllib.request
 
-from velarun.logging import livelog
+from velarun.logging import livelog, runlog
 
 os.environ.setdefault("HF_HUB_ETAG_TIMEOUT", "15")
 os.environ.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "60")
 
 REPO_ID_RE = re.compile(r"^[\w.\-]+/[\w.\-]+$")
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 DEFAULT_FALLBACK_MIRRORS: dict[str, tuple[str, ...]] = {
     "meta-llama/Llama-3.1-8B-Instruct": (
@@ -313,6 +314,11 @@ def build_download_env(
 ) -> tuple[dict[str, str], str]:
     """Build subprocess env preferring Xet + `hf_transfer`, with explicit Xet fallback control."""
     env = dict(os.environ, HF_ENDPOINT=endpoint)
+    env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    env["TQDM_DISABLE"] = "1"
+    # Prevent sitecustomize / clean-console ANSI resets from polluting captured snapshot path stdout.
+    env["VR_CLEAN_CONSOLE"] = "0"
+    env["VR_COLOR"] = "0"
     if disable_xet:
         env["HF_HUB_DISABLE_XET"] = "1"
     else:
@@ -399,7 +405,10 @@ def download_source(
         "print(snapshot_download(repo_id=sys.argv[1]), flush=True)"
     )
     env, proto = build_download_env(endpoint, disable_xet=xet_off, use_hf_transfer=use_hf_transfer)
-    if not quiet:
+    show_progress = (not quiet) and (
+        _env_any("VR_DOWNLOAD_PROGRESS", default="0").lower() in ("1", "true", "yes")
+    )
+    if show_progress:
         print(f"[model] downloading {repo} ({proto}, {endpoint}) ...", file=sys.stderr, flush=True)
     popen_kw: dict[str, Any] = {
         "env": env,
@@ -451,7 +460,7 @@ def download_source(
                         f"{endpoint} download too slow over {now_t - win_t:.0f}s "
                         f"({rate_mbs:.2f} MB/s < {trickle_mbps:.2f} MB/s, downloaded {last_hub / 2**30:.1f}G)"
                     )
-            if not quiet and hb > 0 and (now_t - last_hb) >= hb:
+            if show_progress and hb > 0 and (now_t - last_hb) >= hb:
                 dt = max(1e-3, now_t - t_start)
                 dhub = max(0, now_hub - init_hub)
                 dxet = max(0, now_xet - init_xet) if xet_dir else 0
@@ -483,7 +492,7 @@ def download_source(
         tail = (err or "").strip().splitlines() or ["?"]
         raise RuntimeError(f"{endpoint} download failed: {tail[-1][:200]}")
     lines = (out or "").strip().splitlines()
-    return lines[-1] if lines else ""
+    return _ANSI_ESCAPE_RE.sub("", lines[-1]).strip() if lines else ""
 
 
 def fetch_repo(
@@ -537,8 +546,7 @@ def fetch_repo(
                     use_hf_transfer=cfg.use_hf_transfer,
                 )
                 if not quiet:
-                    print(f"[model] {repo} downloaded via {endpoint}", file=sys.stderr, flush=True)
-                    livelog.recovered(f"model {repo} download ({endpoint})", i)
+                    print(runlog.ok(f"model {repo} ready ({endpoint})"), flush=True)
                 return path
             except Exception as exc:
                 last = exc
@@ -565,12 +573,7 @@ def fetch_repo(
                             use_hf_transfer=cfg.use_hf_transfer,
                         )
                         if not quiet:
-                            print(
-                                f"[model] {repo} downloaded via {endpoint} (no-xet fallback)",
-                                file=sys.stderr,
-                                flush=True,
-                            )
-                            livelog.recovered(f"model {repo} download ({endpoint}, no-xet)", i)
+                            print(runlog.ok(f"model {repo} ready ({endpoint}, no-xet)"), flush=True)
                         return path
                     except Exception as fb_exc:
                         last = fb_exc
@@ -594,6 +597,12 @@ def fetch_repo(
                     raise RuntimeError(f"{repo} download cancelled")
             else:
                 time.sleep(delay)
+    if not quiet:
+        print(
+            runlog.fail(f"model {repo} failed: {_brief(last) if last else 'unknown'}"),
+            file=sys.stderr,
+            flush=True,
+        )
     raise RuntimeError(f"{repo} all sources failed: {_brief(last) if last else 'unknown'}")
 
 
@@ -972,15 +981,8 @@ class AsyncModelPrefetcher:
             return
 
         repo = str((info or {}).get("repo") or next_model)
-        rem_g = float((info or {}).get("remaining_bytes") or 0) / float(1024**3)
-        post_g = float((info or {}).get("post_free_bytes") or 0) / float(1024**3)
         with self._lock:
             self._resolved_repo = repo
-        print(
-            f"[model-prefetch] async download {next_model} ({repo}): "
-            f"need {rem_g:.1f}G, post-download free {post_g:.1f}G (>= {self._reserve_gb:.1f}G)",
-            flush=True,
-        )
         t0 = time.time()
         try:
             if self._fetch_fn is not None:
@@ -989,14 +991,18 @@ class AsyncModelPrefetcher:
                 path = fetch_repo(repo, tries=2, quiet=True, cancel_event=cancel_ev, config=self._config)
         except Exception as exc:
             if not cancel_ev.is_set():
-                print(f"[model-prefetch] failed {next_model}: {_brief(exc)}", flush=True)
+                print(
+                    runlog.fail(f"[model-prefetch] {next_model}: {_brief(exc)}"),
+                    file=sys.stderr,
+                    flush=True,
+                )
             return
 
         elapsed = time.time() - t0
         with self._lock:
             self._resolved_path = path
             self._done_models[next_model] = path
-        print(f"[model-prefetch] ready {next_model} -> {path} ({elapsed:.1f}s)", flush=True)
+        print(runlog.ok(f"[model-prefetch] {next_model} ready ({elapsed:.1f}s)"), flush=True)
 
     def wait_for(self, model_path: str) -> str | None:
         """If `model_path` is currently being prefetched, wait for completion and return its path."""
@@ -1008,7 +1014,6 @@ class AsyncModelPrefetcher:
                 return self._done_models[m]
             t = self._thread if (self._thread is not None and self._matches_target(m)) else None
         if t is not None and t.is_alive():
-            print(f"[model-prefetch] waiting for in-flight download of {m}...", flush=True)
             t.join()
         with self._lock:
             return self._done_models.get(m) or self._resolved_path

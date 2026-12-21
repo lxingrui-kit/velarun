@@ -347,11 +347,11 @@ class Monitor:
                 )
                 active_bits.append(f"{nm}{bs_s}{prog}")
             tag_s = runlog.paint("[vr-par]", "bold_blue")
-            fail_s = runlog.paint(f"fail={fail_n}", "bold_red") if fail_n > 0 else f"fail={fail_n}"
+            fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             gpu_s = runlog.paint(f"[{' '.join(gpu_bits)}]", "cyan") if gpu_bits else "[]"
             active_s = f" active={runlog.paint(','.join(active_bits[:6]), 'green')}" if active_bits else ""
             return (
-                f"{tag_s} done={done_n} {fail_s} pend={pending_n} "
+                f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "
                 f"run={len(self._active)} {gpu_s}{active_s}"
             )
 

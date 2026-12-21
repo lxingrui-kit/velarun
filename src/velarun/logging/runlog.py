@@ -14,6 +14,7 @@ _COLOR = {
     "bold_red": "1;31",
     "green": "32",
     "yellow": "33",
+    "orange_red": "1;38;5;202",
     "blue": "34",
     "bold_blue": "1;34",
     "magenta": "35",
@@ -21,7 +22,7 @@ _COLOR = {
     "cyan": "36",
 }
 
-_LEVELS = (("[warn]", "yellow"), ("[ok]", "green"), ("[FAIL]", "red"))
+_LEVELS = (("[warn]", "orange_red"), ("[WARN]", "orange_red"), ("[ok]", "green"), ("[FAIL]", "red"))
 
 
 def _auto() -> bool:
@@ -56,7 +57,7 @@ def ok(msg: str) -> str:
 
 
 def warn(msg: str) -> str:
-    return paint("[warn]", "yellow") + " " + msg
+    return paint("[warn]", "orange_red") + " " + msg
 
 
 def fail(msg: str) -> str:

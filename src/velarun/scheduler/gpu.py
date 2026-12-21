@@ -594,7 +594,18 @@ class EvalBatchController:
             spd = float(hb["spd_s"])
             if spd > 0:
                 self.last_spd_s = spd
-                self.bs_spd_samples[self.cur_bs] = spd
+                total = int(hb.get("total") or 0)
+                # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
+                # overwrite steady-state per-bs throughput and falsely trip saturation.
+                is_partial_tail = (
+                    total > 0
+                    and done == total
+                    and self.cur_bs > 1
+                    and total > self.cur_bs
+                    and (total % self.cur_bs) != 0
+                )
+                if not is_partial_tail or self.cur_bs not in self.bs_spd_samples:
+                    self.bs_spd_samples[self.cur_bs] = spd
 
     def poll_ack(self, *, lanes_on_card: int = 1, free_gb: float = 0.0) -> dict | None:
         """Read worker ack JSON (supporting both canonical `active_bs`/`oom_bs` and `batch_size`/`oom_ceiling`)."""
@@ -764,6 +775,8 @@ def task_env(
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
     env.setdefault("PYTHONUNBUFFERED", "1")
     env.setdefault("VR_COLOR", "1" if runlog.ON else "0")
+    env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
+    env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
     if not cpu:
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if eval_bs_ctrl_path:

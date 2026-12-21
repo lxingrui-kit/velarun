@@ -15,7 +15,7 @@ _GLYPH = {
 }
 _COLOR = {
     "fail": "red",
-    "warn": "yellow",
+    "warn": "orange_red",
     "recover": "dim",
     "info": "cyan",
     "good": "green",

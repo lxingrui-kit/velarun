@@ -49,8 +49,8 @@ _LEVEL_COLOR = {
     "info": "",  # Default terminal text (black on white Colab) — keep routine logs uncluttered!
     "progress": "bold_blue",
     "ok": "green",
-    "warn": "yellow",
-    "p1": "yellow",
+    "warn": "orange_red",
+    "p1": "orange_red",
     "downgrade": "bold_magenta",
     "err": "bold_red",
     "p0": "bold_red",
@@ -63,8 +63,9 @@ _DOWNGRADE_LINE_RE = re.compile(
     r"(auto-downgrade|falling back to MATH SDPA|downgraded?\s+\S+\s*->\s*eager|CELERIS_GRAPH_DOWNGRADED)",
     re.IGNORECASE,
 )
+_WARN_LINE_RE = re.compile(r"(\[WARN\]|\[warn\]|\[P1\])")
 _OOM_BACKOFF_LINE_RE = re.compile(
-    r"(\bB\d+\s*(?:→|->)\s*B\d+\s+OOM\b|\[CB soft-preempt\]|\[P1\]|\[WARN\])"
+    r"(\bB\d+\s*(?:→|->)\s*B\d+\s+OOM\b|\[CB soft-preempt\])"
 )
 _ERROR_LINE_RE = re.compile(
     r"(\[P0\]|\[ERR\]|\[ERROR\]|Traceback \(most recent call last\):|^\s*[A-Za-z0-9_]*Error:)"
@@ -93,6 +94,8 @@ def format_semantic(tag: str, msg: str, *, level: str = "info") -> str:
     head = runlog.paint(f"[{tag}]", color)
     if level in ("err", "p0"):
         return f"{reset}{head} {runlog.paint(clean_msg, 'red')}{reset}"
+    if level in ("warn", "p1"):
+        return f"{reset}{head} {runlog.paint(clean_msg, 'orange_red')}{reset}"
     if level == "downgrade":
         return f"{reset}{head} {runlog.paint(clean_msg, 'magenta')}{reset}"
     return f"{reset}{head} {clean_msg}{reset}"
@@ -123,6 +126,8 @@ def style_stream_line(clean: str) -> str:
         return f"\x1b[0m{runlog.paint(clean, 'bold_red')}\x1b[0m"
     if _DOWNGRADE_LINE_RE.search(clean):
         return f"\x1b[0m{runlog.paint(clean, 'bold_magenta')}\x1b[0m"
+    if _WARN_LINE_RE.search(clean):
+        return f"\x1b[0m{runlog.paint(clean, 'orange_red')}\x1b[0m"
     if _OOM_BACKOFF_LINE_RE.search(clean):
         return f"\x1b[0m{runlog.paint(clean, 'yellow')}\x1b[0m"
     # Routine logs: explicit `\x1b[0m` reset only -> crisp default black, zero color bleed!
