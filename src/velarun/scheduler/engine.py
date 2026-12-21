@@ -346,6 +346,20 @@ def run_batch(
     st.setdefault("hot_upshifts", 0)
 
     job_list = _normalize_jobs(jobs, attrs)
+    # Remove stale per-job log / telemetry artifacts from prior runs sharing `log_dir`
+    # so live log tailers and AutoProf never replay old failures or mix prior runs.
+    for j in job_list:
+        for stale_name in (
+            f"{j.name}.log",
+            f"{j.name}.prof.json",
+            f"{j.name}_gpu_telemetry_summary.json",
+        ):
+            stale_p = os.path.join(log_dir, stale_name)
+            if os.path.isfile(stale_p):
+                try:
+                    os.remove(stale_p)
+                except OSError:
+                    pass
     by_name: dict[str, Job] = {j.name: j for j in job_list}
     attrs_map = {j.name: j.to_attr_dict() for j in job_list}
     edges = build_edges(job_list, attrs_map, plugin=plug)

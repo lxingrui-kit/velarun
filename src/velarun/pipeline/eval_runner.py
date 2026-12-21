@@ -13,6 +13,7 @@ Eliminates boilerplate so every eval script gets:
 """
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import threading
@@ -23,6 +24,7 @@ from velarun.logging import term
 from velarun.pipeline.checkpoint import (
     append_partial_records,
     cleanup_partial,
+    iter_partial_search_dirs,
     load_partial_records,
     partial_path_for,
 )
@@ -152,6 +154,61 @@ def _record_resume_metric(payload: dict[str, Any]) -> None:
         pass
 
 
+def _load_completed_json_records(
+    target_json_path: str | os.PathLike[str],
+    *,
+    config_sig: str,
+    id_field: str = "id",
+    valid_keys: set[str] | None = None,
+    extra_dirs: Sequence[str | os.PathLike[str]] = (),
+    results_root: str | os.PathLike[str] | None = None,
+    partial_root: str | os.PathLike[str] | None = None,
+    sub_name: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Recover records from already-completed `<target>.json` summaries matching `config_sig`.
+
+    Fixes the blind spot where `cleanup_partial()` deletes `<target>.partial.jsonl` after an arm
+    completes, causing a subsequent restart in the same (or restored) directory to re-run already
+    finished arms from scratch.
+    """
+    fname = os.path.basename(str(target_json_path))
+    if not fname:
+        return {}
+    dirs = iter_partial_search_dirs(
+        target_json_path,
+        extra_dirs=extra_dirs,
+        results_root=results_root,
+        partial_root=partial_root,
+        sub_name=sub_name,
+    )
+    recovered: dict[str, dict[str, Any]] = {}
+    for d in reversed(dirs):
+        cand = os.path.join(d, fname)
+        if not os.path.isfile(cand):
+            continue
+        try:
+            with open(cand, encoding="utf-8") as fh:
+                doc = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        doc_sig = str(doc.get("config_sig") or doc.get("sig") or "")
+        if config_sig and doc_sig != str(config_sig):
+            continue
+        recs = doc.get("records")
+        if not isinstance(recs, list):
+            continue
+        for rec in recs:
+            if not isinstance(rec, dict) or id_field not in rec:
+                continue
+            k = str(rec[id_field])
+            if valid_keys is not None and k not in valid_keys:
+                continue
+            recovered[k] = dict(rec)
+    return recovered
+
+
 def run_resumable_eval(
     items: Sequence[Any],
     target_json_path: str | os.PathLike[str],
@@ -215,6 +272,18 @@ def run_resumable_eval(
 
     done_map: dict[str, dict[str, Any]] = {}
     if item_resume:
+        completed_prev = _load_completed_json_records(
+            target_json_path,
+            config_sig=config_sig,
+            id_field=id_field,
+            valid_keys=valid_keys,
+            extra_dirs=extra_dirs,
+            results_root=results_root,
+            partial_root=partial_root,
+            sub_name=sub_name,
+        )
+        if completed_prev:
+            done_map.update(completed_prev)
         loaded = load_partial_records(
             target_json_path,
             config_sig=config_sig,
@@ -228,7 +297,13 @@ def run_resumable_eval(
         assert isinstance(loaded, dict)
         done_map.update(loaded)
         if done_map:
-            term.ok("resume", f"phase={phase} recovered {len(done_map)}/{len(all_items)} items (sig={config_sig})")
+            if len(done_map) >= len(all_items):
+                term.ok(
+                    "resume",
+                    f"phase={phase} already complete ({len(done_map)}/{len(all_items)}, sig={config_sig}) — skipping",
+                )
+            else:
+                term.ok("resume", f"phase={phase} recovered {len(done_map)}/{len(all_items)} items (sig={config_sig})")
 
     pending_items = [it for k, it in keyed_items if k not in done_map]
     resumed_count = len(done_map)
