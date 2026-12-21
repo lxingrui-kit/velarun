@@ -7,6 +7,7 @@ import os
 import threading
 from typing import Any, Callable
 
+from velarun.logging import runlog
 from velarun.scheduler import gpu as gpu_mod
 
 
@@ -345,12 +346,13 @@ class Monitor:
                     else ""
                 )
                 active_bits.append(f"{nm}{bs_s}{prog}")
-            ram_s = f" ram={self.avail_ram_gb:.1f}G" if self.avail_ram_gb is not None else ""
-            disk_s = f" disk={self.disk_free_gb:.1f}G" if self.disk_free_gb < 900 else ""
+            tag_s = runlog.paint("[vr-par]", "bold_blue")
+            fail_s = runlog.paint(f"fail={fail_n}", "bold_red") if fail_n > 0 else f"fail={fail_n}"
+            gpu_s = runlog.paint(f"[{' '.join(gpu_bits)}]", "cyan") if gpu_bits else "[]"
+            active_s = f" active={runlog.paint(','.join(active_bits[:6]), 'green')}" if active_bits else ""
             return (
-                f"[vr-par] done={done_n} fail={fail_n} pend={pending_n} "
-                f"run={len(self._active)} [{' '.join(gpu_bits)}]{ram_s}{disk_s}"
-                + (f" active={','.join(active_bits[:6])}" if active_bits else "")
+                f"{tag_s} done={done_n} {fail_s} pend={pending_n} "
+                f"run={len(self._active)} {gpu_s}{active_s}"
             )
 
     def _loop(self) -> None:

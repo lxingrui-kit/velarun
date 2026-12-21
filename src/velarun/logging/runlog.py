@@ -1,6 +1,6 @@
 """Console printing primitives: ANSI coloring, status tags, bars, and duration formatting.
 
-Controlled by VR_COLOR, NO_COLOR, TERM=dumb, and TTY/TMUX/COLAB detection.
+Enabled by default (including Colab/non-TTY subprocess pipes); disable via VR_COLOR=0, NO_COLOR, or TERM=dumb.
 """
 from __future__ import annotations
 
@@ -30,12 +30,7 @@ def _auto() -> bool:
         return v not in ("0", "false", "no", "off")
     if os.environ.get("NO_COLOR") or os.environ.get("TERM") == "dumb":
         return False
-    return (
-        sys.stdout.isatty()
-        or "TMUX" in os.environ
-        or os.environ.get("IS_COLAB") == "1"
-        or os.environ.get("VR_COLAB_WATCHDOG") == "1"
-    )
+    return True
 
 
 ON = _auto()

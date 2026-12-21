@@ -302,6 +302,7 @@ class EvalBatchClient:
             "batch_size": int(self.batch_size),
             "active_bs": int(self.batch_size),
             "initial_batch_size": int(self.initial_batch_size),
+            "max_batch_size": int(self.max_batch_size),
             "oom_ceiling": oom_val,
             "oom_bs": oom_val,
             "oom_count": int(self.oom_count),

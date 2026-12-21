@@ -27,6 +27,7 @@ import time
 from typing import Any, Callable
 
 from velarun.host import gpu_profile, warm_state
+from velarun.logging import runlog
 from velarun.notify import feishu as notify
 from velarun.scheduler import gpu as gpu_mod
 from velarun.scheduler import perf
@@ -929,7 +930,8 @@ def run_batch(
                             _m["cost"] = next_cost
                             acct_used[_d] = acct_used.get(_d, 0.0) + (next_cost - prev_cost)
                         print(
-                            f"[vr-par] {jname}  B{old_bs} → B{new_b}  gpu{_d}",
+                            f"{runlog.paint('[vr-par]', 'bold_blue')} {jname}  "
+                            f"{runlog.paint(f'B{old_bs} → B{new_b}', 'green')}  gpu{_d}",
                             flush=True,
                         )
 
@@ -947,7 +949,10 @@ def run_batch(
                     )
                     if new_bs is not None:
                         st["hot_upshifts"] += 1
-                        monitor.update_job(meta["name"], cur_bs=new_bs)
+                    # Always display the worker-confirmed batch size (from ack / heartbeat),
+                    # never an unconfirmed optimistic request above the worker's max_batch_size.
+                    if ctrl.cur_bs > 0:
+                        monitor.update_job(meta["name"], cur_bs=ctrl.cur_bs)
 
             # 6. Admit ready jobs
             now_m = time.monotonic()
@@ -1402,8 +1407,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         print(json.dumps(res.stats, ensure_ascii=False, indent=2))
         return 0
+    tag_s = runlog.paint("[vr-par]", "bold_blue")
+    fail_s = runlog.paint(f"fail={len(res.fails)}", "bold_red") if res.fails else f"fail={len(res.fails)}"
     print(
-        f"[vr-par] finished: done={len(res.done)} fail={len(res.fails)} "
+        f"{tag_s} finished: done={len(res.done)} {fail_s} "
         f"skipped={len(res.skipped)} wall={res.wall_s:.1f}s rc={res.rc}",
         flush=True,
     )

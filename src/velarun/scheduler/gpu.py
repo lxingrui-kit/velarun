@@ -14,6 +14,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from velarun.logging import runlog
 from velarun.scheduler.budget import (
     DEADLINE_EXIT_CODE,
     EtaOverrunGuard,
@@ -630,6 +631,9 @@ class EvalBatchController:
             )
             if ack_oom_cnt > self.oom_count:
                 self.oom_count = ack_oom_cnt
+        worker_max = int(ack.get("max_batch_size") or 0)
+        if worker_max > 0:
+            self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
         active = int(ack.get("active_bs") or ack.get("batch_size") or 0)
         ack_seq = int(ack.get("ack_seq") if ack.get("ack_seq") is not None else (ack.get("seq") or 0))
         if active > 0:
@@ -759,6 +763,7 @@ def task_env(
     env.setdefault("MKL_NUM_THREADS", "1")
     env.setdefault("TOKENIZERS_PARALLELISM", "false")
     env.setdefault("PYTHONUNBUFFERED", "1")
+    env.setdefault("VR_COLOR", "1" if runlog.ON else "0")
     if not cpu:
         env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     if eval_bs_ctrl_path:
