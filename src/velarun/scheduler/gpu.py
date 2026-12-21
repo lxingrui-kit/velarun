@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import subprocess
@@ -520,6 +521,9 @@ class EvalBatchController:
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
 
+        self.sched_pid: int = os.getpid()
+        self.sched_token: str = secrets.token_hex(16)
+
         base_dir = ctrl_dir or tempfile.gettempdir()
         os.makedirs(base_dir, exist_ok=True)
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", self.job_name)[:64]
@@ -536,6 +540,8 @@ class EvalBatchController:
             "batch_size": int(target_bs),
             "allow_reprobe": bool(allow_reprobe),
             "reason": str(reason),
+            "scheduler_pid": self.sched_pid,
+            "token": self.sched_token,
             "ts": time.time(),
         }
         tmp = f"{self.ctrl_path}.tmp.{os.getpid()}"
@@ -739,6 +745,9 @@ def task_env(
     base: dict[str, str] | None = None,
     cpu: bool = False,
     eval_bs_ctrl_path: str | None = None,
+    sched_pid: int | None = None,
+    sched_token: str | None = None,
+    sched_handshake_path: str | None = None,
     autoprof_out: str | None = None,
     autoprof_job: str | None = None,
     autoprof_root: str | None = None,
@@ -757,6 +766,12 @@ def task_env(
         ack_s = f"{ctrl_s}.ack"
         env["VR_EVAL_BS_CTRL"] = ctrl_s
         env["VR_EVAL_BS_ACK"] = ack_s
+    if sched_pid is not None and int(sched_pid) > 0:
+        env["VR_SCHED_PID"] = str(int(sched_pid))
+    if sched_token:
+        env["VR_SCHED_TOKEN"] = str(sched_token)
+    if sched_handshake_path:
+        env["VR_SCHED_HANDSHAKE"] = str(sched_handshake_path)
     if autoprof_out:
         hook_dir = _autoprof_hook_dir()
         prev_pp = env.get("PYTHONPATH", "")

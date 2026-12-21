@@ -4,10 +4,15 @@ from __future__ import annotations
 from velarun.worker.batch_client import (
     EVAL_BS_ACK_ENV,
     EVAL_BS_CTRL_ENV,
+    SCHED_HANDSHAKE_ENV,
+    SCHED_PID_ENV,
+    SCHED_TOKEN_ENV,
     EvalBatchClient,
     EvalBatchWorker,
     OomBackoffConfig,
+    VelarunBypassError,
     is_cuda_oom,
+    verify_scheduler_handshake,
 )
 from velarun.worker.io import atomic_write_json, atomic_write_text, replace_with_retry
 from velarun.worker.runtime import (
@@ -42,10 +47,14 @@ __all__ = [
     "EVAL_BS_ACK_ENV",
     "EVAL_BS_CTRL_ENV",
     "FLASH_ATTN_EXIT_CODE",
+    "SCHED_HANDSHAKE_ENV",
+    "SCHED_PID_ENV",
+    "SCHED_TOKEN_ENV",
     "EvalBatchClient",
     "EvalBatchWorker",
     "FlashAttentionEvictedError",
     "OomBackoffConfig",
+    "VelarunBypassError",
     "atomic_write_json",
     "atomic_write_text",
     "check_session_deadline",
@@ -70,5 +79,6 @@ __all__ = [
     "resolve_auto_batch_size",
     "strip_think_block",
     "sync_ms",
+    "verify_scheduler_handshake",
     "wilson_ci",
 ]

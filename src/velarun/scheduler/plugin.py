@@ -504,9 +504,16 @@ class EvalBatchPlugin(DefaultTaskPlugin):
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
+        if not bool(hot_upshift):
+            from velarun.worker.batch_client import VelarunBypassError
+
+            raise VelarunBypassError(
+                "EvalBatchPlugin(hot_upshift=False) is FORBIDDEN in VelaRun strict mode! "
+                "Live dynamic evaluation batch upshifting must remain enabled."
+            )
         self.eval_rungs = tuple(sorted({int(x) for x in (eval_rungs or self.DEFAULT_EVAL_RUNGS) if int(x) > 0}, reverse=True))
         self.eval_scripts = frozenset(eval_scripts)
-        self.hot_upshift = bool(hot_upshift)
+        self.hot_upshift = True
         self.roofline_knee = float(roofline_knee)
 
     @staticmethod

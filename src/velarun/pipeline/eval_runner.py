@@ -203,6 +203,10 @@ def run_resumable_eval(
         )
 
     all_items = list(items)
+    if len(all_items) > 1:
+        from velarun.worker.batch_client import verify_scheduler_handshake
+
+        verify_scheduler_handshake(require_eval_ctrl=False, context=f"run_resumable_eval({phase})")
     keyed_items: list[tuple[str, Any]] = [
         (str(id_fn(it)) if id_fn is not None else _default_item_id(it, i, id_field), it)
         for i, it in enumerate(all_items)

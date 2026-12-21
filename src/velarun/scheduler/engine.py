@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+import re
+import secrets
 import sys
 import time
 from typing import Any, Callable
@@ -398,6 +400,25 @@ def run_batch(
         }
 
     # Pre-compute variants, families, ranks
+    if runner is None:
+        from velarun.worker.batch_client import VelarunBypassError
+
+        for j in job_list:
+            if j.cpu or j.fixed_batch:
+                continue
+            if EvalBatchPlugin.parse_eval_bs(j.cmd) is not None:
+                if not enable_hot_eval_bs:
+                    raise VelarunBypassError(
+                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs but `enable_hot_eval_bs=False`! "
+                        "Disabling live hot eval batch upshift is FORBIDDEN in VelaRun strict mode."
+                    )
+                if not (hasattr(plug, "is_hot_eval_bs") and bool(plug.is_hot_eval_bs(j.cmd, attrs_map.get(j.name)))):
+                    raise VelarunBypassError(
+                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs but Scheduler plugin "
+                        f"`{type(plug).__name__}` does not enable hot eval upshift! "
+                        "Pass `plugin=EvalBatchPlugin()` or `plugin=AdaptiveTaskPlugin()`."
+                    )
+
     variants_by_job: dict[str, list[Variant]] = {}
     base_fam: dict[str, str] = {}
     for j in job_list:
@@ -529,11 +550,38 @@ def run_batch(
                 ctrl.restore_oom_context(warm_oom_ctx[var.profile_key])
             hot_st = HotEvalState()
 
+        hs_path: str | None = None
+        sched_pid_val: int | None = ctrl.sched_pid if ctrl is not None else None
+        sched_tok_val: str | None = ctrl.sched_token if ctrl is not None else None
+        if ctrl is None and (not job.cpu) and runner is None:
+            sched_pid_val = os.getpid()
+            sched_tok_val = secrets.token_hex(16)
+            safe_j = re.sub(r"[^A-Za-z0-9._-]+", "_", job.name)[:64]
+            hs_path = os.path.join(log_dir, f".vr_sched_hs_{safe_j}_{sched_pid_val}.json")
+            try:
+                os.makedirs(log_dir, exist_ok=True)
+                with open(hs_path, "w", encoding="utf-8") as hfh:
+                    json.dump(
+                        {
+                            "job": job.name,
+                            "scheduler_pid": sched_pid_val,
+                            "token": sched_tok_val,
+                            "fixed_batch": bool(job.fixed_batch),
+                            "ts": time.time(),
+                        },
+                        hfh,
+                    )
+            except OSError:
+                hs_path = None
+
         autoprof_out = os.path.join(log_dir, f"{job.name}.prof.json") if enable_autoprof else None
         env = task_env(
             device=None if job.cpu else dev,
             cpu=job.cpu,
             eval_bs_ctrl_path=ctrl.ctrl_path if ctrl else None,
+            sched_pid=sched_pid_val,
+            sched_token=sched_tok_val,
+            sched_handshake_path=hs_path,
             autoprof_out=autoprof_out,
             autoprof_job=job.name,
             autoprof_root=root,
@@ -588,6 +636,7 @@ def run_batch(
             "ctrl": ctrl,
             "hot_state": hot_st,
             "lanes_at_start": lanes_now,
+            "hs_path": hs_path,
         }
         inflight[fut] = meta
         monitor.register_job(
@@ -656,6 +705,13 @@ def run_batch(
                             namespace=scale or "",
                         )
                     ctrl.cleanup()
+                hs_p = meta.get("hs_path")
+                if hs_p:
+                    try:
+                        if os.path.exists(hs_p):
+                            os.remove(hs_p)
+                    except OSError:
+                        pass
 
                 if not job.cpu:
                     tel_summary = build_job_telemetry_summary(

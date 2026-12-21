@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.5"
+__version__ = "0.1.6"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -152,6 +152,7 @@ from velarun.worker import (
     EvalBatchWorker,
     FlashAttentionEvictedError,
     OomBackoffConfig,
+    VelarunBypassError,
     atomic_write_json,
     atomic_write_text,
     check_session_deadline,
@@ -174,6 +175,7 @@ from velarun.worker import (
     resolve_auto_batch_size,
     strip_think_block,
     sync_ms,
+    verify_scheduler_handshake,
     wilson_ci,
 )
 
@@ -235,6 +237,7 @@ __all__ = [
     "TaskPlugin",
     "TieredStoreClient",
     "Variant",
+    "VelarunBypassError",
     "Versus",
     "append_partial_records",
     "build_perf_tickets",
@@ -299,4 +302,5 @@ __all__ = [
     "vast_api_key",
     "vast_instance_id",
     "vast_stop_cmds",
+    "verify_scheduler_handshake",
 ]

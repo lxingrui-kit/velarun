@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import gc
+import hmac
 import json
 import os
 import re
@@ -18,8 +19,154 @@ from velarun.worker.io import atomic_write_json
 
 EVAL_BS_CTRL_ENV = "VR_EVAL_BS_CTRL"
 EVAL_BS_ACK_ENV = "VR_EVAL_BS_ACK"
+SCHED_PID_ENV = "VR_SCHED_PID"
+SCHED_TOKEN_ENV = "VR_SCHED_TOKEN"
+SCHED_HANDSHAKE_ENV = "VR_SCHED_HANDSHAKE"
 LEGACY_EVAL_BS_CTRL_ENVS = ("VR_EVAL_BS_CTRL_FILE",)
 LEGACY_EVAL_BS_ACK_ENVS = ("VR_EVAL_BS_ACK_FILE",)
+
+
+class VelarunBypassError(RuntimeError):
+    """Raised immediately when code attempts to bypass VelaRun Scheduler / EvalBatchClient enforcement."""
+
+
+def _is_active_cuda_process(device: Any = None) -> bool:
+    """Return True when executing on an active CUDA device (explicit CUDA device or live GPU allocations)."""
+    if device is not None and str(getattr(device, "type", device)).lower().startswith("cuda"):
+        return True
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        if torch.cuda.is_available() and torch.cuda.is_initialized():
+            if int(torch.cuda.memory_allocated()) > 0:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Return True if OS process `pid` currently exists."""
+    p = int(pid or 0)
+    if p <= 0:
+        return False
+    if os.name == "posix":
+        try:
+            os.kill(p, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    try:
+        import ctypes
+
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        handle = ctypes.windll.kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, p)
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == 259  # STILL_ACTIVE
+            return True
+        finally:
+            ctypes.windll.kernel32.CloseHandle(handle)
+    except Exception:
+        return False
+
+
+def _validate_handshake_file(path: str, env_pid: int, env_token: str) -> tuple[bool, str]:
+    doc = _read_json_safe(path)
+    if not isinstance(doc, dict):
+        return False, f"handshake file missing or unreadable ({path!r})"
+    try:
+        file_pid = int(doc.get("scheduler_pid") or 0)
+    except (TypeError, ValueError):
+        file_pid = 0
+    file_tok = str(doc.get("token") or "")
+    if file_pid <= 0 or not file_tok:
+        return False, f"handshake file missing scheduler_pid/token ({path!r})"
+    if file_pid != env_pid:
+        return False, f"VR_SCHED_PID={env_pid} does not match handshake scheduler_pid={file_pid}"
+    if file_pid == os.getpid():
+        return False, "self-spoofed scheduler_pid == current process PID is FORBIDDEN"
+    if not _pid_is_alive(file_pid):
+        return False, f"parent velarun.Scheduler PID={file_pid} is not alive"
+    if not hmac.compare_digest(file_tok, env_token):
+        return False, "VR_SCHED_TOKEN mismatch against Scheduler handshake file"
+    return True, "ok"
+
+
+def verify_scheduler_handshake(
+    *,
+    require_eval_ctrl: bool = True,
+    ctrl_path: str | None = None,
+    device: Any = None,
+    context: str = "EvalBatchClient",
+) -> None:
+    """Enforce live parent `velarun.Scheduler` IPC handshake on active CUDA processes.
+
+    Prevents running GPU workloads directly via bare `python -m ...` / `subprocess.Popen` or
+    spoofing `VR_EVAL_BS_CTRL` without a live parent `velarun.Scheduler` + `EvalBatchPlugin`.
+    """
+    if not _is_active_cuda_process(device):
+        return
+
+    raw_pid = os.environ.get(SCHED_PID_ENV, "").strip()
+    env_tok = os.environ.get(SCHED_TOKEN_ENV, "").strip()
+    try:
+        env_pid = int(raw_pid) if raw_pid else 0
+    except ValueError:
+        env_pid = 0
+
+    eff_ctrl = (
+        ctrl_path
+        if ctrl_path is not None and str(ctrl_path).strip()
+        else _env_first(EVAL_BS_CTRL_ENV, LEGACY_EVAL_BS_CTRL_ENVS)
+    )
+    if env_pid <= 0 or not env_tok:
+        raise VelarunBypassError(
+            f"[{context}] Active CUDA execution WITHOUT a live `velarun.Scheduler` parent is FORBIDDEN! "
+            f"(Missing {SCHED_PID_ENV}/{SCHED_TOKEN_ENV}; {EVAL_BS_CTRL_ENV}={eff_ctrl!r}). "
+            "Launch this job through `velarun.Scheduler(plugin=EvalBatchPlugin(hot_upshift=True))` or `vr-par`."
+        )
+
+    if require_eval_ctrl:
+        if not eff_ctrl:
+            raise VelarunBypassError(
+                f"[{context}] Active CUDA execution missing {EVAL_BS_CTRL_ENV}! "
+                "Your job bypassed `EvalBatchPlugin(hot_upshift=True)` so dynamic batch upshifting is inactive. "
+                "Ensure your command passes `--batch-size` / `--eval-bs` and Scheduler uses `EvalBatchPlugin`."
+            )
+        ok, why = _validate_handshake_file(eff_ctrl, env_pid, env_tok)
+        if not ok:
+            raise VelarunBypassError(
+                f"[{context}] Invalid `velarun.Scheduler` eval control handshake: {why}. "
+                "Launch through `velarun.Scheduler(plugin=EvalBatchPlugin(hot_upshift=True))`."
+            )
+        return
+
+    # Non-eval or fixed_batch Scheduler-managed GPU jobs accept EITHER VR_EVAL_BS_CTRL OR VR_SCHED_HANDSHAKE
+    hs_path = os.environ.get(SCHED_HANDSHAKE_ENV, "").strip()
+    candidates = [p for p in (eff_ctrl, hs_path) if p]
+    if not candidates:
+        raise VelarunBypassError(
+            f"[{context}] Active CUDA execution missing both {EVAL_BS_CTRL_ENV} and {SCHED_HANDSHAKE_ENV}! "
+            "Launch through `velarun.Scheduler` / `vr-par`."
+        )
+    last_why = "no valid handshake file"
+    for cand in candidates:
+        ok, why = _validate_handshake_file(cand, env_pid, env_tok)
+        if ok:
+            return
+        last_why = why
+    raise VelarunBypassError(
+        f"[{context}] Invalid `velarun.Scheduler` handshake: {last_why}. "
+        "Launch through `velarun.Scheduler` / `vr-par`."
+    )
 
 
 def eval_bs_ctrl_paths(log_dir: str, name: str) -> tuple[str, str]:
@@ -104,6 +251,11 @@ class EvalBatchClient:
         ack_path: str | None = None,
         backoff: OomBackoffConfig | None = None,
     ) -> None:
+        if int(max_batch_size or 0) == 1:
+            raise VelarunBypassError(
+                "EvalBatchClient(max_batch_size=1) is FORBIDDEN: locking max_batch_size=1 is a hollow "
+                "wrapper that disables dynamic batch upshifting! Pass `max_batch_size >= 2` or `0` (uncapped)."
+            )
         self.initial_batch_size = max(1, int(initial_batch_size or 1))
         self.batch_size = self.initial_batch_size
         self.min_batch_size = max(1, int(min_batch_size or 1))
@@ -120,6 +272,15 @@ class EvalBatchClient:
         else:
             env_ack = _env_first(EVAL_BS_ACK_ENV, LEGACY_EVAL_BS_ACK_ENVS)
             self.ack_path = env_ack or (f"{self.ctrl_path}.ack" if self.ctrl_path else "")
+
+        self._handshake_verified = False
+        if _is_active_cuda_process():
+            verify_scheduler_handshake(
+                require_eval_ctrl=True,
+                ctrl_path=self.ctrl_path,
+                context=f"EvalBatchClient({self.tag})",
+            )
+            self._handshake_verified = True
 
         self.oom_ceiling: int | None = None
         self.oom_count = 0
@@ -158,6 +319,18 @@ class EvalBatchClient:
 
     def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int:
         """Read scheduler batch-size command at batch boundary and emit ack when state advances."""
+        if int(cap or 0) == 1:
+            raise VelarunBypassError(
+                f"EvalBatchClient({self.tag}).poll_batch(cap=1) is FORBIDDEN: hard-capping to B=1 "
+                "silently defeats dynamic upshifting! Slice your pending items instead of passing `cap=1`."
+            )
+        if (not self._handshake_verified) and _is_active_cuda_process():
+            verify_scheduler_handshake(
+                require_eval_ctrl=True,
+                ctrl_path=self.ctrl_path,
+                context=f"EvalBatchClient({self.tag}).poll_batch",
+            )
+            self._handshake_verified = True
         step_i = max(0, int(step))
         phase_s = str(phase or "")
         changed = False

@@ -21,6 +21,9 @@ def emit_eval_heartbeat(
     min_total: int = 8,
 ) -> None:
     """Emit a standardized `[step-hb]` line parsed by the scheduler & profiler."""
+    from velarun.worker.batch_client import verify_scheduler_handshake
+
+    verify_scheduler_handshake(require_eval_ctrl=False, context=f"emit_eval_heartbeat({phase})")
     if total < int(min_total):
         return
     dt = max(1e-3, time.time() - float(t0))

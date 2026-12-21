@@ -296,6 +296,10 @@ def load_frozen_base_model(
     **model_kwargs: Any,
 ) -> tuple[Any, Any]:
     """Load an eval-mode frozen CausalLM + left-padded tokenizer with optional FlashAttention probe."""
+    if str(getattr(device, "type", device)).lower().startswith("cuda"):
+        from velarun.worker.batch_client import verify_scheduler_handshake
+
+        verify_scheduler_handshake(require_eval_ctrl=False, device=device, context="load_frozen_base_model")
     torch = _import_torch()
     if torch is None:
         raise RuntimeError("torch is required for load_frozen_base_model")
