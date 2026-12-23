@@ -63,6 +63,10 @@ _DOWNGRADE_LINE_RE = re.compile(
     r"(auto-downgrade|falling back to MATH SDPA|downgraded?\s+\S+\s*->\s*eager|CELERIS_GRAPH_DOWNGRADED)",
     re.IGNORECASE,
 )
+_CELERIS_MODE_LINE_RE = re.compile(
+    r"\[celeris\]\s+(?:plan\([^)]*\):\s+.*?\bgraph=|active_mode=)(full|piecewise|eager)\b",
+    re.IGNORECASE,
+)
 _WARN_LINE_RE = re.compile(r"(\[WARN\]|\[warn\]|\[P1\]|\[ALERT\])")
 _OOM_BACKOFF_LINE_RE = re.compile(
     r"(\bB\d+\s*(?:→|->)\s*B\d+\s+OOM\b|\[CB soft-preempt\])"
@@ -126,6 +130,9 @@ def style_stream_line(clean: str) -> str:
         return f"\x1b[0m{runlog.paint(clean, 'bold_red')}\x1b[0m"
     if _DOWNGRADE_LINE_RE.search(clean):
         return f"\x1b[0m{runlog.paint(clean, 'bold_magenta')}\x1b[0m"
+    m_mode = _CELERIS_MODE_LINE_RE.search(clean)
+    if m_mode:
+        return f"\x1b[0m{runlog.paint_graph_mode(m_mode.group(1), text=clean)}\x1b[0m"
     if _WARN_LINE_RE.search(clean):
         return f"\x1b[0m{runlog.paint(clean, 'orange_red')}\x1b[0m"
     if _OOM_BACKOFF_LINE_RE.search(clean):

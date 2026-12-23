@@ -13,6 +13,7 @@ _COLOR = {
     "red": "31",
     "bold_red": "1;31",
     "green": "32",
+    "bold_green": "1;32",
     "yellow": "33",
     "orange_red": "1;38;5;202",
     "blue": "34",
@@ -20,6 +21,17 @@ _COLOR = {
     "magenta": "35",
     "bold_magenta": "1;35",
     "cyan": "36",
+    "bold_cyan": "1;36",
+}
+
+# Distinct high-contrast color families for Celeris execution modes (Colab light & dark safe):
+#   full      -> bold_green   (peak Full CUDA Graph acceleration)
+#   piecewise -> bold_cyan    (normal Piecewise Inductor/Triton compilation)
+#   eager     -> bold_magenta (degraded/fallback Eager execution — unmistakable alert tint)
+GRAPH_MODE_COLOR = {
+    "full": "bold_green",
+    "piecewise": "bold_cyan",
+    "eager": "bold_magenta",
 }
 
 _LEVELS = (("[warn]", "orange_red"), ("[WARN]", "orange_red"), ("[ok]", "green"), ("[FAIL]", "red"))
@@ -39,6 +51,21 @@ ON = _auto()
 
 def paint(text: str, color: str) -> str:
     return f"\x1b[0m\x1b[{_COLOR[color]}m{text}\x1b[0m" if ON else text
+
+
+def graph_mode_color(mode: str | None) -> str:
+    """Map Celeris graph mode (`full` / `piecewise` / `eager`) to its distinct color family."""
+    key = str(mode or "").strip().lower()
+    return GRAPH_MODE_COLOR.get(key, "green")
+
+
+def paint_graph_mode(mode: str | None, *, text: str | None = None) -> str:
+    """Paint a Celeris graph mode badge (`[FULL]` / `[PIECEWISE]` / `[EAGER]`) or custom text."""
+    key = str(mode or "").strip().lower()
+    label = text if text is not None else (f"[{key.upper()}]" if key else "")
+    if not label:
+        return ""
+    return paint(label, graph_mode_color(key))
 
 
 def tag(name: str) -> str:

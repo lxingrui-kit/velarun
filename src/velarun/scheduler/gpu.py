@@ -40,6 +40,15 @@ FLASH_EVICT_EXIT_CODE = 86
 _OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+memory in use", re.IGNORECASE)
 _OOM_ALLOC_RE = re.compile(r"([0-9.]+)\s*(GiB|MiB)\s+already allocated", re.IGNORECASE)
 _OOM_TRIED_RE = re.compile(r"Tried to allocate\s+([0-9.]+)\s*(GiB|MiB)", re.IGNORECASE)
+_ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*m")
+_CELERIS_PLAN_MODE_RE = re.compile(
+    r"\[celeris\]\s+(?:plan\([^)]*\):\s+.*?\bgraph=|active_mode=)(full|piecewise|eager)\b",
+    re.IGNORECASE,
+)
+_CELERIS_DOWNGRADE_MODE_RE = re.compile(
+    r"\[celeris\]\s+auto-downgrade\s+\S+\s*->\s*(full|piecewise|eager)\b",
+    re.IGNORECASE,
+)
 
 
 def _to_gb(val: str, unit: str) -> float:
@@ -879,6 +888,7 @@ def run_one(
     eta_overrun_ratio: float = 0.0,
     eval_ctrl: EvalBatchController | None = None,
     on_heartbeat: Callable[[str, dict], None] | None = None,
+    on_graph_mode: Callable[[str, str], None] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> tuple[str, bool, float, str, int, int]:
     """Execute one job subprocess, streaming logs, watching `[step-hb]`, timeouts, and deadlines.
@@ -938,26 +948,70 @@ def run_one(
                     lf.flush()
                     now_m = time.monotonic()
                     last_output_ts = now_m
-                    if "[ALERT]" in line:
-                        clean_alert = line.strip()
-                        if clean_alert and clean_alert not in seen_alerts:
-                            seen_alerts.add(clean_alert)
+                    plain_line = _ANSI_ESC_RE.sub("", line).strip()
+                    if "[ALERT]" in plain_line:
+                        if plain_line and plain_line not in seen_alerts:
+                            seen_alerts.add(plain_line)
                             try:
                                 from velarun.logging import runlog as _rl
 
-                                print(_rl.paint(f"[vr-par] {name}: {clean_alert}", "orange_red"), flush=True)
+                                print(_rl.paint(f"[vr-par] {name}: {plain_line}", "orange_red"), flush=True)
                             except Exception:
-                                print(f"[vr-par] {name}: {clean_alert}", flush=True)
-                    elif "[NO-GO]" in line:
-                        clean_nogo = line.strip()
-                        if clean_nogo and clean_nogo not in seen_alerts:
-                            seen_alerts.add(clean_nogo)
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
+                    elif "[NO-GO]" in plain_line:
+                        if plain_line and plain_line not in seen_alerts:
+                            seen_alerts.add(plain_line)
                             try:
                                 from velarun.logging import runlog as _rl
 
-                                print(_rl.paint(f"[vr-par] {name}: {clean_nogo}", "yellow"), flush=True)
+                                print(_rl.paint(f"[vr-par] {name}: {plain_line}", "yellow"), flush=True)
                             except Exception:
-                                print(f"[vr-par] {name}: {clean_nogo}", flush=True)
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
+                    elif "[celeris]" in plain_line:
+                        m_dg = _CELERIS_DOWNGRADE_MODE_RE.search(plain_line)
+                        if m_dg:
+                            new_gm = m_dg.group(1).lower()
+                            if on_graph_mode is not None:
+                                try:
+                                    on_graph_mode(name, new_gm)
+                                except Exception:
+                                    pass
+                            if plain_line not in seen_alerts:
+                                seen_alerts.add(plain_line)
+                                try:
+                                    from velarun.logging import runlog as _rl
+
+                                    print(
+                                        _rl.paint_graph_mode(
+                                            new_gm, text=f"[vr-par] {name}: {plain_line}"
+                                        ),
+                                        flush=True,
+                                    )
+                                except Exception:
+                                    print(f"[vr-par] {name}: {plain_line}", flush=True)
+                        else:
+                            m_pm = _CELERIS_PLAN_MODE_RE.search(plain_line)
+                            if m_pm:
+                                gm = m_pm.group(1).lower()
+                                if on_graph_mode is not None:
+                                    try:
+                                        on_graph_mode(name, gm)
+                                    except Exception:
+                                        pass
+                                dedup_k = f"gm:{gm}:{plain_line[:80]}"
+                                if dedup_k not in seen_alerts:
+                                    seen_alerts.add(dedup_k)
+                                    try:
+                                        from velarun.logging import runlog as _rl
+
+                                        print(
+                                            _rl.paint_graph_mode(
+                                                gm, text=f"[vr-par] {name}: {plain_line}"
+                                            ),
+                                            flush=True,
+                                        )
+                                    except Exception:
+                                        print(f"[vr-par] {name}: {plain_line}", flush=True)
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

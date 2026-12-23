@@ -786,6 +786,11 @@ def run_batch(
                     fields["phase_started"] = time.monotonic()
             monitor.update_job(jname, **fields)
 
+        def _on_graph_mode(jname: str, mode: str) -> None:
+            m_clean = str(mode or "").strip().lower()
+            if m_clean:
+                monitor.update_job(jname, graph_mode=m_clean)
+
         if runner is not None:
             fut = pool.submit(runner, job.name, var.cmd, log_dir, timeout_s)
         else:
@@ -801,6 +806,7 @@ def run_batch(
                 eta_overrun_ratio=eta_overrun_ratio,
                 eval_ctrl=ctrl,
                 on_heartbeat=_on_hb,
+                on_graph_mode=_on_graph_mode,
                 cancel_event=cancel_ev,
             )
 

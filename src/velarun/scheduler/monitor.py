@@ -215,6 +215,7 @@ class Monitor:
                     "live_peak_gb": round(float(rec.get("live_peak_gb") or 0.0), 2),
                     "cur_bs": rec.get("cur_bs"),
                     "rung": f"B{rec['cur_bs']}" if rec.get("cur_bs") else "",
+                    "graph_mode": rec.get("graph_mode", ""),
                     "phase": rec.get("phase", ""),
                     "done": rec.get("done"),
                     "total": rec.get("total"),
@@ -342,6 +343,8 @@ class Monitor:
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
+                gm = str(rec.get("graph_mode") or "").strip().lower()
+                gm_badge = f"[{gm.upper()}]" if gm in ("full", "piecewise", "eager") else ""
                 phase_s = str(rec.get("phase") or "").strip()
                 if len(phase_s) > 28:
                     phase_s = phase_s[:13] + ".." + phase_s[-13:]
@@ -361,11 +364,15 @@ class Monitor:
                     prog = f"({rec['done']}/{rec['total']})"
                 else:
                     prog = ""
-                active_bits.append(f"{nm}{bs_s}{prog}")
+                entry = f"{nm}{bs_s}{gm_badge}{prog}"
+                if gm in ("full", "piecewise", "eager"):
+                    active_bits.append(runlog.paint_graph_mode(gm, text=entry))
+                else:
+                    active_bits.append(runlog.paint(entry, "green"))
             tag_s = runlog.paint("[vr-par]", "bold_blue")
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             gpu_s = runlog.paint(f"[{' '.join(gpu_bits)}]", "cyan") if gpu_bits else "[]"
-            active_s = f" active={runlog.paint(','.join(active_bits[:6]), 'green')}" if active_bits else ""
+            active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
             return (
                 f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "
                 f"run={len(self._active)} {gpu_s}{active_s}"
