@@ -538,6 +538,7 @@ class EvalBatchController:
         self.bs_vram_samples: list[tuple[int, float]] = []
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
+        self.min_vram_gb: float = 0.0
 
         self.sched_pid: int = os.getpid()
         self.sched_token: str = secrets.token_hex(16)
@@ -680,6 +681,8 @@ class EvalBatchController:
         if vram_gb > 0 and self.cur_bs > 0:
             bs = int(self.cur_bs)
             val = float(vram_gb)
+            if val >= 0.5 and (self.min_vram_gb <= 0.0 or val < self.min_vram_gb):
+                self.min_vram_gb = val
             prev_pk = self.bs_peak_vram.get(bs, 0.0)
             if val > prev_pk:
                 self.bs_peak_vram[bs] = val

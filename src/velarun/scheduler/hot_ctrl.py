@@ -102,8 +102,14 @@ def _predict_vram_gb(ctrl: EvalBatchController, cur_used_gb: float, target_bs: i
         pred = intercept + slope * 1.10 * float(target_bs)
         return round(max(cur_used_gb, pred), 2)
     cur_bs = max(1, ctrl.cur_bs)
-    v_static = cur_used_gb * 0.60
-    v_act = max(0.2, cur_used_gb - v_static)
+    # Single-point fallback when <2 distinct batch sizes exist in the current phase:
+    # At tiny batch sizes (B=1..2), model weights dominate VRAM (~85-95%); a flat 0.60 static
+    # fraction hallucinates massive per-item activations on large models (e.g. 9B on 22GB L4)
+    # and mathematically deadlocks B=1 -> B=2 forever.
+    static_frac = 0.85 if cur_bs <= 2 else (0.75 if cur_bs <= 4 else 0.60)
+    base_vram = float(getattr(ctrl, "min_vram_gb", 0.0) or 0.0)
+    v_static = min(cur_used_gb, max(cur_used_gb * static_frac, base_vram * 0.90))
+    v_act = max(0.15, cur_used_gb - v_static)
     scale_ratio = float(target_bs) / float(cur_bs)
     return round(v_static + v_act * scale_ratio * 1.12, 2)
 

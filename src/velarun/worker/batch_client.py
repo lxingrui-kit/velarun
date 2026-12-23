@@ -346,12 +346,21 @@ class EvalBatchClient:
             self.last_phase = phase_s
         if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
             self._consecutive_ooms = 0
-        if phase_s and self.last_oom_phase and phase_s != self.last_oom_phase and self.oom_ceiling is not None:
+        if phase_s and self.last_oom_phase and phase_s != self.last_oom_phase:
             self.oom_ceiling = None
+            self.last_oom_phase = ""
             self._consecutive_ooms = 0
             self._safe_prev_bs = None
             self._oom_bs_trail.clear()
             self._spiral_alerted_bs = None
+            target_restore = self.initial_batch_size
+            if self.max_batch_size > 0:
+                target_restore = min(target_restore, self.max_batch_size)
+            if self.batch_size < target_restore:
+                old_bs = self.batch_size
+                self.batch_size = target_restore
+                changed = True
+                print(f"{self.tag} B{old_bs} → B{target_restore}  (phase={phase_s} reset)", flush=True)
             self._peak_bs_seen = self.batch_size
             phase_unlocked = True
 
