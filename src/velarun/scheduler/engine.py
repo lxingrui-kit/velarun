@@ -522,6 +522,7 @@ def run_batch(
     max_workers = max(4, len(card_ids) * 6 + max(2, cpu_cap or 4))
     pool = ThreadPoolExecutor(max_workers=max_workers)
     last_hb_log = time.monotonic()
+    hb_tick_n = 0
 
     def _effective_variant_vram(job: Job, v: Variant, all_v: list[Variant]) -> float:
         if job.cpu:
@@ -776,11 +777,16 @@ def run_batch(
             new_phase = str(hb.get("phase") or "")
             cur_rec = monitor.active_jobs().get(jname) or {}
             fields: dict[str, Any] = {
-                "done": hb.get("done"),
-                "total": hb.get("total"),
                 "cur_bs": hb.get("bs") or (ctrl.cur_bs if ctrl else None),
             }
-            if new_phase:
+            if hb.get("done") is not None and hb.get("total"):
+                fields["done"] = hb.get("done")
+                fields["total"] = hb.get("total")
+                fields["done_phase"] = new_phase
+            # Preserve live sub-phase from EvalBatchClient ack when active (prevents outer
+            # run_resumable_eval phase name from fighting inner step phase timers).
+            ack_phase = str(ctrl.last_phase or "") if ctrl else ""
+            if new_phase and (not ack_phase or new_phase == ack_phase):
                 fields["phase"] = new_phase
                 if new_phase != str(cur_rec.get("phase") or ""):
                     fields["phase_started"] = time.monotonic()
@@ -1239,11 +1245,14 @@ def run_batch(
                         upd_fields["cur_bs"] = ctrl.cur_bs
                     if ctrl.last_phase:
                         cur_rec = monitor.active_jobs().get(meta["name"]) or {}
-                        if ctrl.last_phase != str(cur_rec.get("phase") or ""):
+                        old_phase = str(cur_rec.get("phase") or "")
+                        if ctrl.last_phase != old_phase:
                             upd_fields["phase"] = ctrl.last_phase
                             upd_fields["phase_started"] = time.monotonic()
-                            upd_fields["done"] = None
-                            upd_fields["total"] = None
+                            # Only clear (done/total) if it belonged to the old sub-phase (keep outer global progress!)
+                            if old_phase and str(cur_rec.get("done_phase") or "") == old_phase:
+                                upd_fields["done"] = None
+                                upd_fields["total"] = None
                     if upd_fields:
                         monitor.update_job(meta["name"], **upd_fields)
 
@@ -1406,14 +1415,16 @@ def run_batch(
             else:
                 starve_since = None
 
-            # 7. Periodic heartbeat log
+            # 7. Periodic heartbeat log (every 5th beat swaps to UTC+8 + mode + [phase elapsed] snapshot)
             if heartbeat_s > 0 and (time.monotonic() - last_hb_log) >= heartbeat_s:
+                hb_tick_n += 1
                 print(
                     monitor.format_fill_line(
                         done_n=len(done_list),
                         fail_n=len(fail_list),
                         pending_n=len(pending),
                         total_vram_by_card=card_totals,
+                        hb_tick=hb_tick_n,
                     ),
                     flush=True,
                 )

@@ -1,7 +1,7 @@
 """Background telemetry monitor, live VRAM watermark tracking, and online peak profile healing."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 import threading
@@ -323,6 +323,52 @@ class Monitor:
         except OSError:
             pass
 
+    def format_status_line(
+        self,
+        *,
+        done_n: int,
+        fail_n: int,
+        pending_n: int,
+        now_utc8: datetime | None = None,
+    ) -> str:
+        """Format the 5th-beat snapshot line: UTC+8 timestamp, execution mode, `[phase elapsed]`, and `(done/total)`."""
+        now_m = time.monotonic()
+        ts_dt = now_utc8 if now_utc8 is not None else datetime.now(timezone(timedelta(hours=8)))
+        ts_str = ts_dt.strftime("%Y-%m-%d %H:%M:%S UTC+8")
+        tag_s = runlog.paint("[vr-par]", "bold_blue")
+        ts_s = runlog.paint(f"[{ts_str}]", "cyan")
+        with self._lock:
+            parts: list[str] = []
+            for nm, rec in sorted(self._active.items()):
+                gm = str(rec.get("graph_mode") or "").strip().lower()
+                if gm in ("full", "piecewise", "eager"):
+                    mode_s = runlog.paint_graph_mode(gm)
+                else:
+                    mode_s = runlog.paint("[INIT]", "dim")
+                phase_s = str(rec.get("phase") or "").strip()
+                if len(phase_s) > 28:
+                    phase_s = phase_s[:13] + ".." + phase_s[-13:]
+                p_start = rec.get("phase_started") or rec.get("started")
+                dt_s = ""
+                if isinstance(p_start, (int, float)) and p_start > 0:
+                    el = max(0.0, now_m - float(p_start))
+                    if el >= 1.0:
+                        dt_s = runlog.hms(el)
+                if phase_s:
+                    ph_inner = f"{phase_s} {dt_s}" if dt_s else phase_s
+                    ph_s = f" [{ph_inner}]"
+                elif dt_s:
+                    ph_s = f" [init {dt_s}]"
+                else:
+                    ph_s = ""
+                has_prog = rec.get("done") is not None and bool(rec.get("total"))
+                prog_s = f" ({rec['done']}/{rec['total']})" if has_prog else ""
+                parts.append(f"{nm} {mode_s}{ph_s}{prog_s}")
+        if not parts:
+            fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
+            return f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}"
+        return f"{tag_s} {ts_s} {' | '.join(parts[:6])}"
+
     def format_fill_line(
         self,
         *,
@@ -330,8 +376,16 @@ class Monitor:
         fail_n: int,
         pending_n: int,
         total_vram_by_card: dict[int, float],
+        hb_tick: int = 1,
+        now_utc8: datetime | None = None,
     ) -> str:
-        now_m = time.monotonic()
+        if hb_tick > 0 and (hb_tick % 5 == 0):
+            return self.format_status_line(
+                done_n=done_n,
+                fail_n=fail_n,
+                pending_n=pending_n,
+                now_utc8=now_utc8,
+            )
         with self._lock:
             gpu_bits = []
             for g in sorted(total_vram_by_card):
@@ -344,27 +398,9 @@ class Monitor:
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
                 gm = str(rec.get("graph_mode") or "").strip().lower()
-                gm_badge = f"[{gm.upper()}]" if gm in ("full", "piecewise", "eager") else ""
-                phase_s = str(rec.get("phase") or "").strip()
-                if len(phase_s) > 28:
-                    phase_s = phase_s[:13] + ".." + phase_s[-13:]
-                has_prog = rec.get("done") is not None and rec.get("total")
-                p_start = rec.get("phase_started")
-                dt_s = ""
-                if isinstance(p_start, (int, float)) and p_start > 0:
-                    el = max(0.0, now_m - float(p_start))
-                    if el >= 1.0:
-                        dt_s = runlog.hms(el)
-                if phase_s:
-                    inner = f"{phase_s}:{rec['done']}/{rec['total']}" if has_prog else phase_s
-                    if dt_s:
-                        inner = f"{inner} {dt_s}"
-                    prog = f"[{inner}]"
-                elif has_prog:
-                    prog = f"({rec['done']}/{rec['total']})"
-                else:
-                    prog = ""
-                entry = f"{nm}{bs_s}{gm_badge}{prog}"
+                has_prog = rec.get("done") is not None and bool(rec.get("total"))
+                prog = f"({rec['done']}/{rec['total']})" if has_prog else ""
+                entry = f"{nm}{bs_s}{prog}"
                 if gm in ("full", "piecewise", "eager"):
                     active_bits.append(runlog.paint_graph_mode(gm, text=entry))
                 else:

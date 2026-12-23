@@ -31,6 +31,26 @@ from velarun.pipeline.checkpoint import (
 from velarun.worker.io import atomic_write_json
 
 
+_LAST_RESUMABLE_HB_TS: float = 0.0
+
+
+def _emit_resumable_step_hb(phase: str, done_n: int, total_n: int, t0: float, resumed_n: int) -> None:
+    global _LAST_RESUMABLE_HB_TS
+    if total_n <= 0:
+        return
+    now = time.monotonic()
+    _LAST_RESUMABLE_HB_TS = now
+    new_done = max(0, done_n - resumed_n)
+    el = max(1e-6, now - t0)
+    spd = (el / new_done) if new_done > 0 else 0.0
+    rem = max(0, total_n - done_n)
+    eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
+    print(
+        f"[step-hb] phase={phase} done={done_n}/{total_n} spd={spd:.2f}s/item eta={eta_m:.1f}m",
+        flush=True,
+    )
+
+
 def _default_partial_push(sidecar_path: Path) -> bool:
     """Best-effort push of `<target>.partial.jsonl` to configured store/uploader/git."""
     if not sidecar_path.is_file():
@@ -307,7 +327,14 @@ def run_resumable_eval(
 
     pending_items = [it for k, it in keyed_items if k not in done_map]
     resumed_count = len(done_map)
+    total_count = len(all_items)
     hb_pushes = 0
+    _t_eval_start = time.monotonic()
+    _last_hb_emit = [0.0]
+
+    if pending_items and total_count > 0:
+        _emit_resumable_step_hb(phase, resumed_count, total_count, _t_eval_start, resumed_count)
+        _last_hb_emit[0] = time.monotonic()
 
     def _emit_record(rec: dict[str, Any]) -> None:
         if id_field not in rec:
@@ -316,6 +343,15 @@ def run_resumable_eval(
         done_map[k] = dict(rec)
         if item_resume:
             append_partial_records(target_json_path, [rec], config_sig=config_sig, fsync=True)
+        cur_done = len(done_map)
+        now_m = time.monotonic()
+        if total_count > 0 and (
+            cur_done == total_count
+            or cur_done == resumed_count + 1
+            or (now_m - _last_hb_emit[0]) >= 5.0
+        ):
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
+            _last_hb_emit[0] = now_m
 
     hb: PartialHeartbeatThread | None = None
     if partial_heartbeat and item_resume and pending_items:
