@@ -459,7 +459,17 @@ def _preflight_check_imports(proj_root: Path):
             _walk(_ast.parse(_fp.read_text(encoding="utf-8", errors="ignore")), False)
         except SyntaxError:
             pass
-    _missing = sorted(m for m in _req if importlib.util.find_spec(m) is None)
+    _chk = subprocess.run(
+        [
+            sys.executable, "-c",
+            "import importlib.util as u, json, sys; "
+            "req = json.loads(sys.argv[1]); "
+            "print(json.dumps(sorted(m for m in req if u.find_spec(m) is None)))",
+            json.dumps(sorted(_req)),
+        ],
+        capture_output=True, text=True, check=True,
+    )
+    _missing = json.loads(_chk.stdout.strip() or "[]")
     if _missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {{_missing}}")
     print(f"[Preflight OK] Verified {{len(_req)}} required imports across {{len(_py_files)}} files: {{sorted(_req)}}", flush=True)
