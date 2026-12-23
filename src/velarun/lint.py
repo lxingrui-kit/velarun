@@ -46,11 +46,11 @@ _MODEL_OBJ_NAMES = frozenset({
 _EVAL_FILENAME_TOKENS = ("eval", "bench", "probe", "infer", "run_", "stage_a", "stage_b", "runner", "arena")
 _LAUNCHER_FILENAME_RE = re.compile(r"(?:^colab_run\.py$|^run_.*\.py$|^launch.*\.py$|_launcher\.py$|_pod\.py$)", re.IGNORECASE)
 _WORKER_TARGET_RE = re.compile(
-    r"(?:stage_[ab]\b|_bench\.py\b|_eval\.py\b|_runner\b|stage_a_runner\b|\.stage_[ab]\b)",
+    r"(?:stage_[ab]\b|_bench\.py\b|_eval\.py\b|_runner\b|stage_a_runner\b|\.stage_[ab]\b|probe_[a-z0-9_]+\.py\b|\bprobe_[a-z0-9_]+\b)",
     re.IGNORECASE,
 )
 _SHELL_DIRECT_WORKER_RE = re.compile(
-    r"\bpython(?:3(?:\.\d+)?)?\b[^\n]*(?:-m\s+[A-Za-z0-9_.]*(?:stage_[ab]|eval|bench|runner)\b|[A-Za-z0-9_/.-]*(?:_bench|_eval|stage_[ab]|_runner)\.py\b)",
+    r"\bpython(?:3(?:\.\d+)?)?\b[^\n]*(?:-m\s+[A-Za-z0-9_.]*(?:stage_[ab]|eval|bench|runner|probe)\b|[A-Za-z0-9_/.-]*(?:_bench|_eval|stage_[ab]|_runner|probe_[a-z0-9_]+)\.py\b)",
     re.IGNORECASE,
 )
 _SCHED_MARKERS = ("velarun.scheduler", "vr-par", "Scheduler(", "run_batch(", "EvalBatchPlugin")
@@ -66,6 +66,9 @@ _INFER_MARKERS = (
     "InferenceEngine",
     "ContinuousBatchDecoder",
     ".generate(",
+    "AutoModelForCausalLM",
+    "from_pretrained",
+    "logits_to_keep",
 )
 _JSON_WRITE_MARKERS = (
     "atomic_write_json",
@@ -208,6 +211,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
 
     imports_velarun = _imports_pkg(tree, "velarun")
     imports_celeris = _imports_pkg(tree, "celeris")
+    imports_ml_gpu = _imports_pkg(tree, "torch") or _imports_pkg(tree, "transformers")
     uses_ecosystem = imports_velarun or imports_celeris
     is_internal = _is_internal_lib_path(p_obj)
     is_test = _is_test_path(p_obj)
@@ -487,14 +491,18 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
-        # 3b) Hand-rolled token-by-token autoregressive loop calling forward_decode + argmax/multinomial
-        if uses_ecosystem and not is_internal and not is_test and isinstance(node, (ast.While, ast.For)):
+        # 3b) Hand-rolled token-by-token autoregressive loop calling forward_decode/model + argmax/multinomial
+        if (uses_ecosystem or (imports_ml_gpu and uses_inference)) and not is_internal and not is_test and isinstance(node, (ast.While, ast.For)):
             ln = getattr(node, "lineno", 1)
             loop_calls: set[str] = set()
+            has_model_call = False
             for sub in ast.walk(node):
                 if isinstance(sub, ast.Call):
-                    loop_calls.add(_call_name(sub))
-            if ("forward_decode" in loop_calls) and ({"argmax", "multinomial"} & loop_calls):
+                    cn = _call_name(sub)
+                    loop_calls.add(cn)
+                    if cn in _MODEL_OBJ_NAMES:
+                        has_model_call = True
+            if (("forward_decode" in loop_calls) or has_model_call) and ({"argmax", "multinomial"} & loop_calls):
                 if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
@@ -503,7 +511,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             priority="P0",
                             code="RAW_AUTOREGRESSIVE_LOOP",
                             message=(
-                                "Hand-rolled token-by-token decode loop (`forward_decode` + `argmax`/`multinomial`) "
+                                "Hand-rolled token-by-token decode loop (`forward_decode`/`model(...)` + `argmax`/`multinomial`) "
                                 "bypasses `celeris.Celeris` / `ContinuousBatchDecoder`! Route through Celeris or "
                                 "justify with `# celeris-allow: <reason>`."
                             ),
@@ -533,6 +541,30 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     "Eval script writes JSON without item-level partial resume (`run_resumable_eval` / "
                     "`load_partial_records` / `ResumableLog`); wrap with `run_resumable_eval` or add "
                     "`# user-approved-no-resume: <reason>`."
+                ),
+            )
+        )
+
+    # 4b) Bare GPU/LLM eval or probe script completely omitting `velarun` integration (closes zero-import blind spot!)
+    if (
+        is_eval_script
+        and imports_ml_gpu
+        and (uses_inference or writes_json)
+        and not imports_velarun
+        and not is_internal
+        and not is_test
+        and not _has_pragma(lines, 1, _ALLOW_CELERIS_RE, whole_file=True)
+    ):
+        findings.append(
+            LintFinding(
+                path=path,
+                lineno=1,
+                priority="P0",
+                code="MISSING_VELARUN_INTEGRATION",
+                message=(
+                    "GPU/LLM eval or probe script imports `torch`/`transformers` without `velarun`! "
+                    "Wire `velarun.pipeline` (`run_resumable_eval` / `PartialHeartbeatThread` / `*.partial.jsonl`), "
+                    "`velarun.worker` (`EvalBatchClient`, `is_cuda_oom`, `clear_cuda`, `atomic_write_json`), and `celeris`."
                 ),
             )
         )

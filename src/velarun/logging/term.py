@@ -335,6 +335,7 @@ class CleanConsoleHandle:
         dedup: LogSpamDeduplicator,
         orig_stderr: TextIO | None = None,
         orig_showwarning: Callable[..., Any] | None = None,
+        dedup_showwarning: Callable[..., Any] | None = None,
         fd2_orig: int | None = None,
         fd2_pipe_r: int | None = None,
         fd2_thread: threading.Thread | None = None,
@@ -342,18 +343,23 @@ class CleanConsoleHandle:
         self.dedup = dedup
         self._orig_stderr = orig_stderr
         self._orig_showwarning = orig_showwarning
+        self._dedup_showwarning = dedup_showwarning
         self._fd2_orig = fd2_orig
         self._fd2_pipe_r = fd2_pipe_r
         self._fd2_thread = fd2_thread
         self._restored = False
 
     def restore(self) -> None:
+        global _GLOBAL_HANDLE
         if self._restored:
             return
         self._restored = True
+        if _GLOBAL_HANDLE is self:
+            _GLOBAL_HANDLE = None
         try:
             if self._orig_showwarning is not None:
-                warnings.showwarning = self._orig_showwarning
+                if self._dedup_showwarning is None or warnings.showwarning is self._dedup_showwarning:
+                    warnings.showwarning = self._orig_showwarning
                 self._orig_showwarning = None
             if self._fd2_orig is not None:
                 try:
@@ -398,11 +404,21 @@ def install_clean_console(
     global _GLOBAL_HANDLE
     reset_console_color()
     if _GLOBAL_HANDLE is not None and not _GLOBAL_HANDLE._restored:
+        if (
+            dedup_warnings
+            and _GLOBAL_HANDLE._dedup_showwarning is not None
+            and warnings.showwarning is not _GLOBAL_HANDLE._dedup_showwarning
+        ):
+            # Re-arm warning deduplicator if a third-party context (e.g. pytest,
+            # logging.captureWarnings, or notebooks) overwrote warnings.showwarning.
+            _GLOBAL_HANDLE._orig_showwarning = warnings.showwarning
+            warnings.showwarning = _GLOBAL_HANDLE._dedup_showwarning
         return _GLOBAL_HANDLE
 
     dedup = LogSpamDeduplicator(window_s=dedup_window_s, dedup_warnings=dedup_warnings)
 
     orig_showwarning: Callable[..., Any] | None = None
+    dedup_showwarning: Callable[..., Any] | None = None
     if dedup_warnings:
         orig_showwarning = warnings.showwarning
         seen_py_warns: set[tuple[str, int, str, str]] = set()
@@ -440,10 +456,11 @@ def install_clean_console(
             except OSError:
                 pass
 
+        dedup_showwarning = _dedup_showwarning
         warnings.showwarning = _dedup_showwarning
 
     if not dedup_cpp_oom and not dedup_warnings:
-        h = CleanConsoleHandle(dedup=dedup, orig_showwarning=orig_showwarning)
+        h = CleanConsoleHandle(dedup=dedup, orig_showwarning=orig_showwarning, dedup_showwarning=dedup_showwarning)
         _GLOBAL_HANDLE = h
         return h
 
@@ -478,6 +495,7 @@ def install_clean_console(
             h = CleanConsoleHandle(
                 dedup=dedup,
                 orig_showwarning=orig_showwarning,
+                dedup_showwarning=dedup_showwarning,
                 fd2_orig=orig_fd2,
                 fd2_pipe_r=r_fd,
                 fd2_thread=th,
@@ -490,7 +508,12 @@ def install_clean_console(
 
     orig_err = sys.stderr
     sys.stderr = _FilteredStream(orig_err, dedup)  # type: ignore[assignment]
-    h = CleanConsoleHandle(dedup=dedup, orig_stderr=orig_err, orig_showwarning=orig_showwarning)
+    h = CleanConsoleHandle(
+        dedup=dedup,
+        orig_stderr=orig_err,
+        orig_showwarning=orig_showwarning,
+        dedup_showwarning=dedup_showwarning,
+    )
     _GLOBAL_HANDLE = h
     atexit.register(h.restore)
     return h

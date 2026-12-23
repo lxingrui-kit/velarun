@@ -927,7 +927,11 @@ def run_one(
         nonlocal last_hb_ts, last_output_ts
         seen_alerts: set[str] = set()
         try:
-            with open(log_path, "w", encoding="utf-8", errors="replace") as lf:
+            is_retry_log = os.path.isfile(log_path) and os.path.getsize(log_path) > 0
+            with open(log_path, "a", encoding="utf-8", errors="replace") as lf:
+                if is_retry_log:
+                    lf.write(f"\n===== [vr-par] RETRY ATTEMPT {name} =====\n")
+                    lf.flush()
                 assert proc.stdout is not None
                 for line in proc.stdout:
                     lf.write(line)

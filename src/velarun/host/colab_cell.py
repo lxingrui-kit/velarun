@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""Canonical, regression-proof Colab single-cell generator (`python -m velarun.host.colab_cell`).
+
+Eliminates hand-written 200-line Colab boilerplate so hard-won invariants NEVER regress:
+  1. Startup GPU orphan reaper (`pkill -9` + `nvidia-smi` clean VRAM verification).
+  2. `start_new_session=True` + full process-group `os.killpg` on `KeyboardInterrupt` (zero GPU zombies on Stop; keeps runtime alive).
+  3. Automatic `google.colab.runtime.unassign()` on normal finish OR unhandled exception.
+  4. Safe Triton acceleration stack (`flash-linear-attention`, `liger-kernel`, `hf-transfer`) +
+     `--only-binary=:all:` zero-compile try for `causal-conv1d` & `flashinfer-python` (never compiles `flash-attn` or installs `vllm`).
+  5. `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`, `HF_HUB_ENABLE_HF_TRANSFER=1`, `HF_TOKEN` from `google.colab.userdata`.
+  6. Pure-Python `requests` Google Drive REST API v3 (zero `drive.mount`, zero `rclone` binary inside Colab).
+  7. Automatic `RUN_ID` resume matching the latest Drive run folder and pulling back historical checkpoints.
+  8. Background incremental Drive sync + final flush INCLUDING `_vr_state/<RUN_ID>/*.log`, `perf_probe.md`, `perf_ticket.json`.
+  9. Top-of-cell `SUITES`, `MODEL_ID`, `FORCE_NEW_RUN` variables always visible at lines 1-6.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import configparser
+import json
+from pathlib import Path
+import sys
+from typing import Sequence
+
+DEFAULT_RCLONE_CONF = r"C:\Users\Gionix\scoop\apps\rclone\current\rclone.conf"
+
+# Common top-level import name -> PyPI package name mapping
+_IMPORT_TO_PIP: dict[str, str] = {
+    "absl": "absl-py",
+    "bs4": "beautifulsoup4",
+    "cv2": "opencv-python",
+    "dateutil": "python-dateutil",
+    "dotenv": "python-dotenv",
+    "einops": "einops",
+    "fla": "flash-linear-attention",
+    "huggingface_hub": "huggingface_hub",
+    "liger_kernel": "liger-kernel",
+    "PIL": "Pillow",
+    "pkg_resources": "setuptools",
+    "sklearn": "scikit-learn",
+    "yaml": "PyYAML",
+}
+
+_BUILTIN_OR_PREINSTALLED = {
+    "celeris",
+    "google",
+    "numpy",
+    "packaging",
+    "pandas",
+    "pip",
+    "pytest",
+    "requests",
+    "scipy",
+    "setuptools",
+    "torch",
+    "torchaudio",
+    "torchvision",
+    "tqdm",
+    "transformers",
+    "triton",
+    "velarun",
+}
+
+
+def discover_required_imports(project_dir: str | Path) -> list[str]:
+    """AST-scan all `.py` files under `project_dir` for unconditional third-party top-level imports.
+
+    Includes lazy imports inside functions/classes so hidden dependencies (like `colorama` inside a
+    grader) are caught BEFORE launching a GPU job, while skipping imports guarded by `try/except`.
+    """
+    root = Path(project_dir)
+    if not root.is_dir():
+        return []
+    stdlib = set(getattr(sys, "stdlib_module_names", ()))
+    skip_dirs = {"__pycache__", ".git", ".pytest_cache", "build", "dist", "tests"}
+    py_files: list[Path] = []
+    local_mods: set[str] = set()
+    for fp in sorted(root.rglob("*.py")):
+        rel_parts = fp.relative_to(root).parts
+        if any(p in skip_dirs or p.startswith("_local_micro_check") or p.startswith("_colab") for p in rel_parts):
+            continue
+        py_files.append(fp)
+        local_mods.add(fp.stem)
+        if fp.parent != root:
+            local_mods.add(fp.parent.name)
+
+    found: set[str] = set()
+
+    def _walk(node: ast.AST, in_try_import: bool) -> None:
+        if isinstance(node, ast.Try):
+            catches_import = False
+            for h in node.handlers:
+                if h.type is None:
+                    catches_import = True
+                elif isinstance(h.type, ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException"):
+                    catches_import = True
+                elif isinstance(h.type, ast.Tuple):
+                    for elt in h.type.elts:
+                        if isinstance(elt, ast.Name) and elt.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException"):
+                            catches_import = True
+            for stmt in node.body:
+                _walk(stmt, in_try_import or catches_import)
+            for h in node.handlers:
+                for stmt in h.body:
+                    _walk(stmt, in_try_import)
+            for stmt in node.orelse + node.finalbody:
+                _walk(stmt, in_try_import)
+            return
+        if not in_try_import:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top and top not in stdlib and top not in local_mods:
+                        found.add(top)
+            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                top = node.module.split(".")[0]
+                if top and top not in stdlib and top not in local_mods:
+                    found.add(top)
+        for child in ast.iter_child_nodes(node):
+            _walk(child, in_try_import)
+
+    for fp in py_files:
+        try:
+            tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
+        except SyntaxError:
+            continue
+        _walk(tree, False)
+    return sorted(found)
+
+
+def discover_required_pip_packages(project_dir: str | Path) -> list[str]:
+    """Map discovered unconditional third-party imports under `project_dir` to PyPI package names."""
+    pkgs: list[str] = []
+    for mod in discover_required_imports(project_dir):
+        if mod in _BUILTIN_OR_PREINSTALLED:
+            continue
+        pkgs.append(_IMPORT_TO_PIP.get(mod, mod))
+    return sorted(set(pkgs))
+
+
+def read_rclone_drive_oauth(conf_path: str | Path = DEFAULT_RCLONE_CONF, section: str = "gdrive") -> dict[str, str]:
+    """Read OAuth client_id, client_secret, and refresh_token from local rclone.conf."""
+    cp = configparser.ConfigParser()
+    p = Path(conf_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"rclone.conf not found at {p}")
+    cp.read(p, encoding="utf-8")
+    if section not in cp:
+        raise KeyError(f"Section [{section}] not found in {p}")
+    sec = cp[section]
+    tok_raw = json.loads(sec["token"])
+    return {
+        "client_id": sec["client_id"].strip(),
+        "client_secret": sec["client_secret"].strip(),
+        "refresh_token": str(tok_raw["refresh_token"]).strip(),
+    }
+
+
+def render_colab_cell(
+    *,
+    project: str,
+    bundle_name: str,
+    entry_relpath: str,
+    model_id: str,
+    suites: str,
+    run_prefix: str = "",
+    force_new_run: bool = False,
+    heartbeat_sec: int = 45,
+    extra_pip: Sequence[str] = (),
+    scan_dir: str | Path | None = None,
+    extra_setup_py: str = "",
+    extra_cli_args: Sequence[str] = (),
+    oauth_client_id: str = "",
+    oauth_client_secret: str = "",
+    oauth_refresh_token: str = "",
+    reap_pattern: str = "",
+) -> str:
+    """Render the single canonical, regression-proof Colab notebook cell."""
+    proj = project.strip()
+    prefix = (run_prefix or f"{proj.lower()}-").strip()
+    if not prefix.endswith("-"):
+        prefix += "-"
+    entry_stem = Path(entry_relpath).stem
+    reap_pat = reap_pattern.strip() or f"probe_.*\\.py|{entry_stem}|vr-par"
+    scanned_pip = discover_required_pip_packages(scan_dir) if scan_dir else []
+    pip_pkgs = [
+        "flash-linear-attention",
+        "liger-kernel",
+        "hf-transfer",
+        "datasets",
+        "huggingface_hub",
+        *scanned_pip,
+        *[str(x).strip() for x in extra_pip if str(x).strip()],
+    ]
+    # Deduplicate preserving order
+    seen: set[str] = set()
+    pip_dedup: list[str] = []
+    for pkg in pip_pkgs:
+        if pkg not in seen:
+            seen.add(pkg)
+            pip_dedup.append(pkg)
+
+    extra_args_literal = json.dumps([str(x) for x in extra_cli_args])
+    extra_setup_block = ""
+    if extra_setup_py.strip():
+        extra_setup_block = f"subprocess.run([sys.executable, '-c', {extra_setup_py.strip()!r}], check=True)\n"
+
+    return f'''# ======================== 顶部可调参数 ========================
+SUITES = {suites!r}
+MODEL_ID = {model_id!r}
+FORCE_NEW_RUN = {bool(force_new_run)!r}
+HEARTBEAT_UPLOAD_SEC = {int(heartbeat_sec)}
+# ============================================================
+
+import importlib.util, json, os, signal, subprocess, sys, tarfile, threading, time
+from datetime import datetime, timezone
+from pathlib import Path
+import requests
+
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+
+# 0) 启动前强制清理上次点停止可能残留的孤儿 GPU 进程（名称匹配 + nvidia-smi 显存占用 PID 双保险）
+subprocess.run(["pkill", "-9", "-f", {reap_pat!r}], check=False)
+_gpu_pids = subprocess.run(
+    ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
+    capture_output=True, text=True, check=False,
+).stdout.splitlines()
+for _line in _gpu_pids:
+    _s = _line.strip()
+    if _s.isdigit() and int(_s) != os.getpid():
+        try:
+            os.kill(int(_s), signal.SIGKILL)
+        except OSError:
+            pass
+time.sleep(1.0)
+smi = subprocess.run(["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"], capture_output=True, text=True)
+print("[GPU Clean Check]", smi.stdout.strip(), flush=True)
+
+# 1) 注入 HF_TOKEN（保持原生 hf_xet / hf_transfer 全速）
+try:
+    from google.colab import userdata
+    hf_tok = userdata.get("HF_TOKEN")
+    if hf_tok:
+        os.environ["HF_TOKEN"] = hf_tok.strip()
+        os.environ["HUGGING_FACE_HUB_TOKEN"] = hf_tok.strip()
+        print("[HF] Injected HF_TOKEN from Colab Secrets.", flush=True)
+except Exception as e:
+    print(f"[HF] Note: HF_TOKEN secret not loaded ({{e}}); proceeding with public access.", flush=True)
+
+# 2) 纯 Python Google Drive REST API v3 客户端（零弹窗直连）
+OAUTH_CLIENT_ID = {oauth_client_id!r}
+OAUTH_CLIENT_SECRET = {oauth_client_secret!r}
+OAUTH_REFRESH_TOKEN = {oauth_refresh_token!r}
+
+class PureDriveV3:
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._token = None
+        self._exp = 0.0
+        self._folder_cache = {{}}
+
+    def _headers(self):
+        with self._lock:
+            now = time.time()
+            if not self._token or now > self._exp - 120:
+                r = requests.post(
+                    "https://oauth2.googleapis.com/token",
+                    data={{
+                        "client_id": OAUTH_CLIENT_ID,
+                        "client_secret": OAUTH_CLIENT_SECRET,
+                        "refresh_token": OAUTH_REFRESH_TOKEN,
+                        "grant_type": "refresh_token",
+                    }},
+                    timeout=30,
+                )
+                r.raise_for_status()
+                d = r.json()
+                self._token = d["access_token"]
+                self._exp = now + float(d.get("expires_in", 3600))
+            return {{"Authorization": f"Bearer {{self._token}}"}}
+
+    def list_children(self, parent_id, *, name=None, mime=None):
+        q = [f"'{{parent_id}}' in parents", "trashed = false"]
+        if name is not None:
+            esc = name.replace("'", "\\\\'")
+            q.append(f"name = '{{esc}}'")
+        if mime is not None:
+            q.append(f"mimeType = '{{mime}}'")
+        out, tok = [], None
+        while True:
+            params = {{
+                "q": " and ".join(q),
+                "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
+                "orderBy": "modifiedTime desc",
+                "pageSize": 200,
+            }}
+            if tok:
+                params["pageToken"] = tok
+            r = requests.get("https://www.googleapis.com/drive/v3/files", headers=self._headers(), params=params, timeout=30)
+            r.raise_for_status()
+            body = r.json()
+            out.extend(body.get("files", []))
+            tok = body.get("nextPageToken")
+            if not tok:
+                break
+        return out
+
+    def ensure_folder(self, path_parts):
+        cur = "root"
+        acc = ()
+        for part in path_parts:
+            acc = acc + (part,)
+            if acc in self._folder_cache:
+                cur = self._folder_cache[acc]
+                continue
+            hits = self.list_children(cur, name=part, mime="application/vnd.google-apps.folder")
+            if hits:
+                cur = hits[0]["id"]
+            else:
+                r = requests.post(
+                    "https://www.googleapis.com/drive/v3/files",
+                    headers={{**self._headers(), "Content-Type": "application/json"}},
+                    json={{"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [cur]}},
+                    timeout=30,
+                )
+                r.raise_for_status()
+                cur = r.json()["id"]
+            self._folder_cache[acc] = cur
+        return cur
+
+    def download_file(self, file_id, dst_path: Path):
+        dst_path.parent.mkdir(parents=True, exist_ok=True)
+        r = requests.get(
+            f"https://www.googleapis.com/drive/v3/files/{{file_id}}?alt=media",
+            headers=self._headers(),
+            stream=True,
+            timeout=120,
+        )
+        r.raise_for_status()
+        tmp = dst_path.with_suffix(dst_path.suffix + ".tmp")
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1 << 20):
+                if chunk:
+                    f.write(chunk)
+        os.replace(tmp, dst_path)
+
+    def upload_or_update(self, parent_id, local_path: Path, remote_name=None):
+        name = remote_name or local_path.name
+        hits = self.list_children(parent_id, name=name)
+        data = local_path.read_bytes()
+        if hits:
+            fid = hits[0]["id"]
+            r = requests.patch(
+                f"https://www.googleapis.com/upload/drive/v3/files/{{fid}}?uploadType=media",
+                headers={{**self._headers(), "Content-Type": "application/octet-stream"}},
+                data=data,
+                timeout=120,
+            )
+            r.raise_for_status()
+            return fid
+        boundary = "===VR_COLAB_BOUNDARY==="
+        meta = json.dumps({{"name": name, "parents": [parent_id]}}).encode("utf-8")
+        body = (
+            f"--{{boundary}}\\r\\nContent-Type: application/json; charset=UTF-8\\r\\n\\r\\n".encode()
+            + meta
+            + f"\\r\\n--{{boundary}}\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n".encode()
+            + data
+            + f"\\r\\n--{{boundary}}--\\r\\n".encode()
+        )
+        r = requests.post(
+            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
+            headers={{**self._headers(), "Content-Type": f"multipart/related; boundary={{boundary}}"}},
+            data=body,
+            timeout=120,
+        )
+        r.raise_for_status()
+        return r.json()["id"]
+
+drive = PureDriveV3()
+WORK_ROOT = Path("/content/{proj.lower()}_work")
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+
+# 3) 拉取并覆盖解压最新 bundle（含项目代码 + 精确版本 velarun & celeris）
+bundles_fid = drive.ensure_folder([{proj!r}, "_bundles"])
+b_hits = drive.list_children(bundles_fid, name={bundle_name!r})
+assert b_hits, "Missing {proj}/_bundles/{bundle_name} on Drive!"
+tgz_path = WORK_ROOT / {bundle_name!r}
+drive.download_file(b_hits[0]["id"], tgz_path)
+with tarfile.open(tgz_path, "r:gz") as tf:
+    tf.extractall(WORK_ROOT, filter="data")
+print(f"[Drive] Downloaded & extracted {bundle_name} ({{tgz_path.stat().st_size/1024:.1f}} KiB)", flush=True)
+
+# 4) 安装 velarun + celeris + 纯 Triton 安全加速全家桶（零源码编译）
+if (WORK_ROOT / "velarun").is_dir() and (WORK_ROOT / "celeris").is_dir():
+    subprocess.run(
+        [sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--no-build-isolation",
+         "-e", str(WORK_ROOT / "velarun"), "-e", str(WORK_ROOT / "celeris")],
+        check=True,
+    )
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{json.dumps(pip_dedup)}], check=True)
+# C++ 扩展仅以 --only-binary=:all: 零编译尝试（有预编译 wheel 就秒装，否则静默跳过）
+for _bin_pkg in ("causal-conv1d", "flashinfer-python"):
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", _bin_pkg], check=False)
+accel_chk = subprocess.run(
+    [sys.executable, "-c",
+     "import importlib.util as u; "
+     "st = {{k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}}; "
+     "print('[Accel]', st)"],
+    capture_output=True, text=True,
+)
+print(accel_chk.stdout.strip() or accel_chk.stderr[:200], flush=True)
+{extra_setup_block}
+# 4.5) Fail-Fast 启动前全仓 AST 静态依赖体检（含函数内懒加载 import，加载大模型前 1 秒揪出缺包！）
+def _preflight_check_imports(proj_root: Path):
+    import ast as _ast
+    _stdlib = set(getattr(sys, "stdlib_module_names", ()))
+    _local = set()
+    _py_files = []
+    for _fp in sorted(proj_root.rglob("*.py")):
+        if any(p in ("__pycache__", ".git", "tests") for p in _fp.relative_to(proj_root).parts):
+            continue
+        _py_files.append(_fp)
+        _local.add(_fp.stem)
+        if _fp.parent != proj_root:
+            _local.add(_fp.parent.name)
+    _req = set()
+    def _walk(_n, _in_try):
+        if isinstance(_n, _ast.Try):
+            _guard = any(
+                h.type is None
+                or (isinstance(h.type, _ast.Name) and h.type.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException"))
+                or (isinstance(h.type, _ast.Tuple) and any(isinstance(e, _ast.Name) and e.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException") for e in h.type.elts))
+                for h in _n.handlers
+            )
+            for _s in _n.body:
+                _walk(_s, _in_try or _guard)
+            for _h in _n.handlers:
+                for _s in _h.body:
+                    _walk(_s, _in_try)
+            for _s in _n.orelse + _n.finalbody:
+                _walk(_s, _in_try)
+            return
+        if not _in_try:
+            if isinstance(_n, _ast.Import):
+                for _a in _n.names:
+                    _top = _a.name.split(".")[0]
+                    if _top and _top not in _stdlib and _top not in _local:
+                        _req.add(_top)
+            elif isinstance(_n, _ast.ImportFrom) and _n.level == 0 and _n.module:
+                _top = _n.module.split(".")[0]
+                if _top and _top not in _stdlib and _top not in _local:
+                    _req.add(_top)
+        for _c in _ast.iter_child_nodes(_n):
+            _walk(_c, _in_try)
+    for _fp in _py_files:
+        try:
+            _walk(_ast.parse(_fp.read_text(encoding="utf-8", errors="ignore")), False)
+        except SyntaxError:
+            pass
+    _missing = sorted(m for m in _req if importlib.util.find_spec(m) is None)
+    if _missing:
+        raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {{_missing}}")
+    print(f"[Preflight OK] Verified {{len(_req)}} required imports across {{len(_py_files)}} files: {{sorted(_req)}}", flush=True)
+
+_preflight_check_imports(WORK_ROOT / {proj!r})
+
+# 5) RUN_ID 自动续跑匹配（反向拉回 Drive 最新同名目录产物）
+runs_fid = drive.ensure_folder([{proj!r}, "runs"])
+existing_runs = [
+    f for f in drive.list_children(runs_fid, mime="application/vnd.google-apps.folder")
+    if f["name"].startswith({prefix!r})
+]
+if existing_runs and not FORCE_NEW_RUN:
+    RUN_ID = existing_runs[0]["name"]
+    run_remote_fid = existing_runs[0]["id"]
+    print(f"[Resume] Reusing latest Drive RUN_ID={{RUN_ID}}", flush=True)
+else:
+    RUN_ID = {prefix!r} + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    run_remote_fid = drive.ensure_folder([{proj!r}, "runs", RUN_ID])
+    print(f"[Resume] Created fresh RUN_ID={{RUN_ID}}", flush=True)
+
+OUT_DIR = WORK_ROOT / "runs" / RUN_ID
+OUT_DIR.mkdir(parents=True, exist_ok=True)
+for rf in drive.list_children(run_remote_fid):
+    if rf["mimeType"] != "application/vnd.google-apps.folder":
+        dst = OUT_DIR / rf["name"]
+        drive.download_file(rf["id"], dst)
+        print(f"[Resume] Restored {{rf['name']}} ({{dst.stat().st_size}} B)", flush=True)
+
+# 6) 后台增量上传线程（含 *.partial.jsonl / *_ckpt_*.json / *.json / *.md / run.log / _vr_state/*.log）
+_stop_sync = threading.Event()
+_uploaded_sig = {{}}
+
+def _sync_once():
+    cands = []
+    for p in OUT_DIR.iterdir():
+        if p.is_file() and (p.suffix in (".json", ".jsonl", ".md", ".log") or p.name.endswith(".partial.jsonl")):
+            cands.append((p, p.name))
+    vr_state = OUT_DIR / "_vr_state" / RUN_ID
+    if vr_state.is_dir():
+        for fp in vr_state.iterdir():
+            if fp.is_file() and (fp.name in ("perf_probe.md", "perf_ticket.json") or fp.suffix == ".log"):
+                cands.append((fp, f"vr_{{fp.name}}" if fp.suffix == ".log" else fp.name))
+    for fp, rname in cands:
+        try:
+            st = fp.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+            if _uploaded_sig.get(rname) == sig:
+                continue
+            drive.upload_or_update(run_remote_fid, fp, remote_name=rname)
+            _uploaded_sig[rname] = sig
+        except Exception as exc:
+            print(f"[DriveSync] warn uploading {{rname}}: {{exc}}", flush=True)
+
+def _sync_loop():
+    while not _stop_sync.wait(HEARTBEAT_UPLOAD_SEC):
+        _sync_once()
+
+sync_thr = threading.Thread(target=_sync_loop, daemon=True)
+sync_thr.start()
+
+# 7) 启动 velarun.Scheduler 主入口（独立进程组：点停止立刻 killpg 清理整棵子进程树且不 unassign；完成/异常自动 unassign）
+LOG_PATH = OUT_DIR / "run.log"
+cmd = [
+    sys.executable, "-u", str(WORK_ROOT / {entry_relpath!r}),
+    "--model-id", MODEL_ID,
+    "--out-dir", str(OUT_DIR),
+    "--run-id", RUN_ID,
+    "--suites", SUITES,
+    *{extra_args_literal},
+]
+print("[Launch]", " ".join(cmd), flush=True)
+
+user_stopped = False
+rc = -1
+proc = None
+try:
+    with open(LOG_PATH, "a", encoding="utf-8") as logf:
+        logf.write(f"\\n===== RUN {{RUN_ID}} START {{datetime.now(timezone.utc).isoformat()}} =====\\n")
+        logf.flush()
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            start_new_session=True,
+        )
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            logf.write(line)
+            logf.flush()
+        rc = proc.wait()
+        logf.write(f"===== RUN {{RUN_ID}} END rc={{rc}} {{datetime.now(timezone.utc).isoformat()}} =====\\n")
+        logf.flush()
+    if rc != 0:
+        raise RuntimeError(f"{entry_relpath} exited with rc={{rc}}")
+except KeyboardInterrupt:
+    user_stopped = True
+    print("\\n[Colab] Interrupted by user — terminating entire worker process group cleanly...", flush=True)
+    if proc is not None and proc.poll() is None:
+        try:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+    subprocess.run(["pkill", "-9", "-f", {reap_pat!r}], check=False)
+    print("[Colab] Worker tree cleaned — flushing Drive uploads and KEEPING runtime alive.", flush=True)
+finally:
+    _stop_sync.set()
+    sync_thr.join(timeout=5.0)
+    _sync_once()
+    print(f"[Drive] Final sync complete -> gdrive:{proj}/runs/{{RUN_ID}}", flush=True)
+    if not user_stopped:
+        print("[Colab] Auto-unassigning runtime cleanly...", flush=True)
+        try:
+            from google.colab import runtime
+            runtime.unassign()
+        except Exception as e:
+            print(f"[Colab] unassign skipped: {{e}}", flush=True)
+'''
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Generate the canonical regression-proof Colab single-cell runner.")
+    ap.add_argument("--project", required=True)
+    ap.add_argument("--bundle-name", required=True)
+    ap.add_argument("--entry", required=True, help="Relative path inside WORK_ROOT, e.g. IFDriftProbe/run_ifdrift.py")
+    ap.add_argument("--model-id", required=True)
+    ap.add_argument("--suites", required=True)
+    ap.add_argument("--run-prefix", default="")
+    ap.add_argument("--force-new-run", action="store_true")
+    ap.add_argument("--heartbeat-sec", type=int, default=45)
+    ap.add_argument("--extra-pip", nargs="*", default=[])
+    ap.add_argument("--scan-dir", default="", help="Auto-scan project dir AST for required third-party pip packages")
+    ap.add_argument("--extra-setup-py", default="")
+    ap.add_argument("--rclone-conf", default=DEFAULT_RCLONE_CONF)
+    ap.add_argument("--out", default="", help="Optional output file path (prints to stdout if omitted)")
+    args = ap.parse_args(argv)
+
+    oauth = read_rclone_drive_oauth(args.rclone_conf)
+    cell = render_colab_cell(
+        project=args.project,
+        bundle_name=args.bundle_name,
+        entry_relpath=args.entry,
+        model_id=args.model_id,
+        suites=args.suites,
+        run_prefix=args.run_prefix,
+        force_new_run=args.force_new_run,
+        heartbeat_sec=args.heartbeat_sec,
+        extra_pip=args.extra_pip,
+        scan_dir=args.scan_dir or None,
+        extra_setup_py=args.extra_setup_py,
+        oauth_client_id=oauth["client_id"],
+        oauth_client_secret=oauth["client_secret"],
+        oauth_refresh_token=oauth["refresh_token"],
+    )
+    if args.out:
+        Path(args.out).write_text(cell, encoding="utf-8")
+    else:
+        sys.stdout.write(cell)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

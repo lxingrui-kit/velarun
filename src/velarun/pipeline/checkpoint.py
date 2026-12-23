@@ -171,6 +171,28 @@ def load_partial_records(
     return merged
 
 
+def _existing_header_sig(sidecar: str) -> str | None:
+    """Return `config_sig` from the first `_partial_header` line of `sidecar`, or None if absent."""
+    if not os.path.isfile(sidecar):
+        return None
+    try:
+        with open(sidecar, encoding="utf-8", errors="replace") as fh:
+            for raw in fh:
+                ln = raw.strip()
+                if not ln:
+                    continue
+                try:
+                    obj = json.loads(ln)
+                except ValueError:
+                    return None
+                if isinstance(obj, dict) and obj.get("_partial_header"):
+                    return str(obj.get("config_sig") or "")
+                return None
+    except OSError:
+        return None
+    return None
+
+
 def append_partial_records(
     target_json_path: str | os.PathLike[str],
     records: Iterable[dict[str, Any]],
@@ -181,17 +203,47 @@ def append_partial_records(
     fsync: bool = True,
     publisher: Callable[[Path], Any] | None = None,
 ) -> str:
-    """Append item records to `<target>.partial.jsonl` (fsynced atomically) with optional publish hook."""
+    """Append item records to `<target>.partial.jsonl` (fsynced atomically) with optional publish hook.
+
+    Hardened against two real crash/resume hazards:
+      1. Stale `config_sig` header mismatch: if an existing sidecar carries a different `_partial_header`
+         signature, reset it cleanly before writing the new header so new records are never hidden behind
+         a stale header!
+      2. Mid-line crash tail without trailing newline: if the existing file does not end with `\\n`,
+         emit a leading `\\n` before appending so the new JSON record is never glued onto a truncated line.
+    """
     sidecar = partial_path_for(target_json_path)
     parent = os.path.dirname(os.path.abspath(sidecar))
     if parent:
         os.makedirs(parent, exist_ok=True)
-    need_header = write_header and ((not os.path.exists(sidecar)) or os.path.getsize(sidecar) == 0)
+
+    # Reset stale sidecar if its header belongs to a different config_sig
+    stale_reset = False
+    if write_header and config_sig is not None and sig_field is None and os.path.isfile(sidecar):
+        prev_sig = _existing_header_sig(sidecar)
+        if prev_sig is not None and prev_sig != str(config_sig):
+            stale_reset = True
+
+    exists_nonempty = (not stale_reset) and os.path.exists(sidecar) and os.path.getsize(sidecar) > 0
+    need_header = write_header and (not exists_nonempty)
     recs = list(records)
     if not recs and not need_header:
         return sidecar
 
-    with open(sidecar, "a", encoding="utf-8", newline="\n") as fh:
+    need_leading_nl = False
+    if exists_nonempty:
+        try:
+            with open(sidecar, "rb") as rfh:
+                rfh.seek(-1, os.SEEK_END)
+                if rfh.read(1) != b"\n":
+                    need_leading_nl = True
+        except OSError:
+            pass
+
+    mode = "w" if stale_reset else "a"
+    with open(sidecar, mode, encoding="utf-8", newline="\n") as fh:
+        if need_leading_nl:
+            fh.write("\n")
         if need_header and config_sig is not None and sig_field is None:
             fh.write(json.dumps({"_partial_header": True, "config_sig": str(config_sig)}, ensure_ascii=False) + "\n")
         for rec in recs:

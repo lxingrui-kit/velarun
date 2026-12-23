@@ -63,6 +63,7 @@ __all__ = [
     "LiveStatusRenderer",
     "call_colab_runtime_unassign",
     "clear_warm_state",
+    "colab_cell",
     "colab_watchdog",
     "collect_running_jobs",
     "cpu_count",
@@ -87,12 +88,14 @@ __all__ = [
     "probe_shell_exports",
     "ram_gb",
     "read_active_pool",
+    "read_rclone_drive_oauth",
     "reap",
     "record_eval_bs_state",
     "record_profiles",
     "record_resolved_model",
     "record_vram_peak",
     "refuse_local",
+    "render_colab_cell",
     "scan",
     "stop_cmds",
     "stop_pod",
@@ -103,3 +106,11 @@ __all__ = [
     "vast_instance_id",
     "vast_stop_cmds",
 ]
+
+
+def __getattr__(name: str):
+    if name in ("colab_cell", "read_rclone_drive_oauth", "render_colab_cell"):
+        from velarun.host import colab_cell as _mod
+
+        return _mod if name == "colab_cell" else getattr(_mod, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
