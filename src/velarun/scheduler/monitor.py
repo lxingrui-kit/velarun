@@ -366,8 +366,8 @@ class Monitor:
                 parts.append(f"{nm} {mode_s}{ph_s}{prog_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
-            return f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}"
-        return f"{tag_s} {ts_s} {' | '.join(parts[:6])}"
+            return runlog.clip_line(f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}")
+        return runlog.clip_line(f"{tag_s} {ts_s} {' | '.join(parts[:6])}")
 
     def format_fill_line(
         self,
@@ -409,7 +409,7 @@ class Monitor:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             gpu_s = runlog.paint(f"[{' '.join(gpu_bits)}]", "cyan") if gpu_bits else "[]"
             active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
-            return (
+            return runlog.clip_line(
                 f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "
                 f"run={len(self._active)} {gpu_s}{active_s}"
             )

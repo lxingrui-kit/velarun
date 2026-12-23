@@ -5,7 +5,54 @@ Enabled by default (including Colab/non-TTY subprocess pipes); disable via VR_CO
 from __future__ import annotations
 
 import os
+import re
 import sys
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def _max_console_width() -> int:
+    raw = (os.environ.get("VR_MAX_LINE_WIDTH") or "").strip()
+    if raw.isdigit() and int(raw) >= 40:
+        return int(raw)
+    return 140
+
+
+MAX_CONSOLE_WIDTH = _max_console_width()
+
+
+def clip_line(text: str, max_len: int | None = None) -> str:
+    """Truncate a single console line to at most `max_len` visible chars (ANSI-escape aware)."""
+    lim = MAX_CONSOLE_WIDTH if max_len is None else max(16, int(max_len))
+    raw = str(text)
+    if "\n" not in raw and len(_ANSI_RE.sub("", raw)) <= lim:
+        return raw
+    # Preserve newline only if caller passed trailing newline
+    trailing_nl = raw.endswith("\n")
+    body = raw.rstrip("\r\n")
+    if len(_ANSI_RE.sub("", body)) <= lim:
+        return body + ("\n" if trailing_nl else "")
+    budget = lim - 3
+    out: list[str] = []
+    vis = 0
+    saw_ansi = False
+    pos = 0
+    for m in _ANSI_RE.finditer(body):
+        seg = body[pos : m.start()]
+        if seg:
+            take = min(len(seg), budget - vis)
+            if take > 0:
+                out.append(seg[:take])
+                vis += take
+            if vis >= budget:
+                break
+        out.append(m.group(0))
+        saw_ansi = True
+        pos = m.end()
+    if vis < budget and pos < len(body):
+        out.append(body[pos : pos + (budget - vis)])
+    clipped = "".join(out) + "..." + ("\x1b[0m" if saw_ansi else "")
+    return clipped + ("\n" if trailing_nl else "")
 
 _COLOR = {
     "dim": "2",
