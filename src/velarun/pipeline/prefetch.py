@@ -244,6 +244,9 @@ class AsyncAssetPool:
         self._records: dict[str, _AssetRecord] = {}
         self._prefetch_order: deque[str] = deque()
         self._evicted_keys: list[str] = []
+        self._model_prefetch_paused: bool = False
+        self._model_prefetch_allow_keys: set[str] = set()
+        self._ready_listeners: dict[str, list[Callable[[str, Any], None]]] = {}
         self._total_prep_s = 0.0
         self._total_wait_s = 0.0
         self._total_folded_s = 0.0
@@ -307,6 +310,53 @@ class AsyncAssetPool:
             if key not in self._prefetch_order:
                 self._prefetch_order.append(key)
             self._schedule_prefetches_locked()
+
+    def pause_model_prefetch(self, *, allow_keys: Sequence[str] | set[str] | None = None) -> None:
+        """Pause background prefetching of upcoming models (except optional `allow_keys`).
+
+        Foreground `acquire()` calls and non-model assets (datasets, etc.) are unaffected.
+        """
+        with self._cv:
+            self._model_prefetch_paused = True
+            self._model_prefetch_allow_keys = set(allow_keys or ())
+
+    def resume_model_prefetch(self) -> int:
+        """Resume background prefetching of queued models and immediately wake eligible slots."""
+        with self._cv:
+            self._model_prefetch_paused = False
+            self._model_prefetch_allow_keys.clear()
+            started = self._schedule_prefetches_locked()
+            self._cv.notify_all()
+            return started
+
+    def has_key(self, key: str) -> bool:
+        with self._lock:
+            return key in self._records
+
+    def peek_value(self, key: str) -> Any | None:
+        """Return cached asset value if already resident (non-blocking, does not pin or consume uses)."""
+        with self._lock:
+            rec = self._records.get(key)
+            if rec is not None and rec.state == "ready":
+                return rec.value
+            return None
+
+    def on_asset_ready(self, key: str, callback: Callable[[str, Any], None]) -> None:
+        """Register a one-shot callback invoked outside the pool lock when `key` reaches `ready`."""
+        immediate_val: Any = None
+        fire_now = False
+        with self._lock:
+            rec = self._records.get(key)
+            if rec is not None and rec.state == "ready":
+                immediate_val = rec.value
+                fire_now = True
+            else:
+                self._ready_listeners.setdefault(key, []).append(callback)
+        if fire_now:
+            try:
+                callback(key, immediate_val)
+            except Exception:
+                pass
 
     def _wake_deferred_locked(self) -> None:
         for r in self._records.values():
@@ -426,6 +476,7 @@ class AsyncAssetPool:
             val = self._load_asset_value(spec)
             dt = max(0.0, time.monotonic() - t0)
             detached: tuple[AssetSpec, Any] | None = None
+            ready_cbs: list[Callable[[str, Any], None]] = []
             with self._cv:
                 rec.value = val
                 rec.prep_s = dt
@@ -436,10 +487,17 @@ class AsyncAssetPool:
                 # If all future references were cancelled while downloading, detach for immediate eviction!
                 if rec.active_pins == 0 and rec.remaining_uses == 0:
                     detached = self._detach_for_eviction_locked(rec)
+                    self._ready_listeners.pop(key, None)
                 else:
+                    ready_cbs = self._ready_listeners.pop(key, [])
                     # Always wake queued models/assets once a worker slot or model download slot frees up!
                     self._schedule_prefetches_locked()
                     self._cv.notify_all()
+            for cb in ready_cbs:
+                try:
+                    cb(key, val)
+                except Exception:
+                    pass
             if detached is not None:
                 self._run_eviction_unlocked(*detached)
                 with self._cv:
@@ -487,6 +545,12 @@ class AsyncAssetPool:
             if rec is None or rec.remaining_uses <= 0:
                 continue
             if rec.state in ("ready", "loading", "error", "deferred"):
+                continue
+            if (
+                rec.spec.kind == "model"
+                and self._model_prefetch_paused
+                and key not in self._model_prefetch_allow_keys
+            ):
                 continue
             if rec.spec.kind == "model" and models_in_flight >= self._max_concurrent_models:
                 # Never let a future stage's multi-GB model contend for bandwidth with the active model!
@@ -703,6 +767,7 @@ class AsyncAssetPool:
         to_evict: list[tuple[AssetSpec, Any]] = []
         with self._cv:
             self._closed = True
+            self._ready_listeners.clear()
             pool = self._pool
             self._pool = None
             for rec in self._records.values():
@@ -843,6 +908,19 @@ class AsyncStagePrefetcher:
             pairs = self._register_stage_assets(sp)
             task_key_lists.append([k for _, k in pairs])
         self.pool.plan(task_key_lists)
+
+    def pause_model_prefetch(self, *, allow_keys: Sequence[str] | set[str] | None = None) -> None:
+        """Pause background prefetching of upcoming model weights (except optional `allow_keys`)."""
+        self.pool.pause_model_prefetch(allow_keys=allow_keys)
+
+    def resume_model_prefetch(self) -> int:
+        """Resume background prefetching of upcoming model weights."""
+        return self.pool.resume_model_prefetch()
+
+    def peek_model_path(self, model_id: str) -> str | None:
+        """Return prefetched local path for `model_id` if already resident (non-blocking)."""
+        val = self.pool.peek_value(f"model:{model_id}")
+        return str(val) if val else None
 
     def prefetch(self, spec: StagePrefetchSpec) -> bool:
         pairs = self._register_stage_assets(spec)

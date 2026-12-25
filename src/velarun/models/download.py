@@ -71,7 +71,20 @@ HF_SPEED_MB = _env_float(("VR_HF_SPEED_MB",), 8.0)
 HF_STALL_S = _env_float(("VR_HF_STALL_S",), 45.0)
 HF_HEARTBEAT_S = _env_float(("VR_HF_HEARTBEAT_S",), 15.0)
 HF_TRICKLE_MIN_MBPS = _env_float(("VR_HF_TRICKLE_MIN_MBPS",), 15.0)
+HF_MAX_WORKERS_DEFAULT = 16
 IO_TIMEOUT_S = 20.0
+
+
+def _resolve_hf_max_workers(max_workers: int | None = None) -> int:
+    if max_workers is not None:
+        return max(1, int(max_workers))
+    raw = _env_any("VR_HF_MAX_WORKERS")
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return HF_MAX_WORKERS_DEFAULT
 
 
 class SlowDownloadAbort(RuntimeError):
@@ -92,6 +105,7 @@ class DownloadConfig:
     use_mirror: bool | None = None
     use_hf_transfer: bool | None = None
     disable_xet: bool | None = None
+    max_workers: int | None = None
     prefetch_reserve_gb: float | None = None
     fallback_mirrors: Mapping[str, Sequence[str]] = field(
         default_factory=lambda: dict(DEFAULT_FALLBACK_MIRRORS)
@@ -437,10 +451,12 @@ def download_source(
     trickle_min_mbps: float | None = None,
     trickle_window_s: float | None = None,
     use_hf_transfer: bool | None = None,
+    max_workers: int | None = None,
 ) -> str:
     """Download a repo snapshot from `endpoint` in an isolated subprocess with stall & trickle watchdogs."""
     stall = HF_STALL_S if stall_s is None else float(stall_s)
     hb = HF_HEARTBEAT_S if heartbeat_s is None else float(heartbeat_s)
+    eff_workers = _resolve_hf_max_workers(max_workers)
     if trickle_min_mbps is not None:
         trickle_mbps = float(trickle_min_mbps)
     else:
@@ -458,8 +474,12 @@ def download_source(
         xet_off = bool(disable_xet)
 
     code = (
-        "import sys;from huggingface_hub import snapshot_download;"
-        "print(snapshot_download(repo_id=sys.argv[1]), flush=True)"
+        "import inspect, sys\n"
+        "from huggingface_hub import snapshot_download\n"
+        "kw = {'repo_id': sys.argv[1]}\n"
+        "if 'max_workers' in inspect.signature(snapshot_download).parameters:\n"
+        "    kw['max_workers'] = int(sys.argv[2])\n"
+        "print(snapshot_download(**kw), flush=True)\n"
     )
     env, proto = build_download_env(endpoint, disable_xet=xet_off, use_hf_transfer=use_hf_transfer)
     show_progress = (not quiet) and (
@@ -475,7 +495,7 @@ def download_source(
     }
     if os.name != "nt":
         popen_kw["start_new_session"] = True
-    proc = subprocess.Popen([sys.executable, "-c", code, repo], **popen_kw)
+    proc = subprocess.Popen([sys.executable, "-c", code, repo, str(eff_workers)], **popen_kw)
     hub = hub_repo_dir(repo)
     xet_dir = "" if xet_off else xet_cache_dir()
     init_hub = last_hub = _dir_bytes(hub)
@@ -611,6 +631,7 @@ def fetch_repo(
                     heartbeat_s=cfg.heartbeat_s,
                     trickle_min_mbps=cfg.trickle_min_mbps,
                     use_hf_transfer=cfg.use_hf_transfer,
+                    max_workers=cfg.max_workers,
                 )
                 if not quiet:
                     print(runlog.ok(f"model {repo} ready ({endpoint})"), flush=True)
@@ -638,6 +659,7 @@ def fetch_repo(
                             heartbeat_s=cfg.heartbeat_s,
                             trickle_min_mbps=cfg.trickle_min_mbps,
                             use_hf_transfer=cfg.use_hf_transfer,
+                            max_workers=cfg.max_workers,
                         )
                         if not quiet:
                             print(runlog.ok(f"model {repo} ready ({endpoint}, no-xet)"), flush=True)
@@ -679,6 +701,7 @@ def resolve_model_path(
     quiet: bool = False,
     tries: int = 3,
     config: DownloadConfig | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> str:
     """Resolve a local dir or HF repo ID to an on-disk directory (checking cache, then mirrors)."""
     cfg = config or DownloadConfig()
@@ -692,13 +715,15 @@ def resolve_model_path(
         return default_p or p
     last: Exception | None = None
     for repo in repo_candidates(p, fallback_mirrors=cfg.fallback_mirrors, default_model_path=default_p):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(f"{p} download cancelled")
         hit = cached_snapshot(repo)
         if hit:
             if repo != p and not quiet:
                 print(f"[model] using cached mirror {repo} for {p}", file=sys.stderr)
             return hit
         try:
-            path = fetch_repo(repo, tries=tries, quiet=quiet, config=cfg)
+            path = fetch_repo(repo, tries=tries, quiet=quiet, cancel_event=cancel_event, config=cfg)
         except Exception as exc:
             last = exc
             if not quiet:

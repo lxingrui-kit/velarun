@@ -29,6 +29,14 @@ OOM_PAT = re.compile(
     r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDA error: out of memory",
     re.IGNORECASE,
 )
+_MODEL_LOAD_OOM_PAT = re.compile(
+    r"caching_allocator_warmup|from_pretrained|_load_pretrained_model|load_frozen_base_model",
+    re.IGNORECASE,
+)
+_RESIDENT_ISOLATED_FAIL_PAT = re.compile(
+    r"ResidentWorker had isolated failure|\[ResidentChain\]\[ERROR\] Isolated failure",
+    re.IGNORECASE,
+)
 from velarun.worker.nogo import (
     NOGO_EXIT_CODE,
     NOGO_GROUP_ENV,
@@ -82,6 +90,31 @@ def parse_oom_gb(log_text: str) -> float | None:
 
 def is_oom_log(log_text: str) -> bool:
     return bool(OOM_PAT.search(log_text or ""))
+
+
+def is_resident_isolated_failure_log(log_text: str) -> bool:
+    """Return True if `log_text` reports an isolated failure inside a resident chain worker."""
+    return bool(_RESIDENT_ISOLATED_FAIL_PAT.search(log_text or ""))
+
+
+def is_model_load_oom_log(log_text: str) -> bool:
+    """Return True when every fatal CUDA OOM in `log_text` occurred during model load, not batch execution.
+
+    Distinguishes weight-loading OOMs (`from_pretrained` / `caching_allocator_warmup`) from
+    decode/prefill batch-size OOMs so `Scheduler` does not blindly downshift batch rungs
+    (`b64 -> b48 -> b32`) and re-run an entire resident chain when shrinking batch size cannot help.
+    """
+    text = log_text or ""
+    if not is_oom_log(text) or not _MODEL_LOAD_OOM_PAT.search(text):
+        return False
+    tb_parts = re.split(r"(?=Traceback \(most recent call last\):)", text)
+    tb_blocks = [p for p in tb_parts if p.startswith("Traceback (most recent call last):")]
+    if tb_blocks:
+        oom_blocks = [b for b in tb_blocks if is_oom_log(b)]
+        if not oom_blocks:
+            return False
+        return all(bool(_MODEL_LOAD_OOM_PAT.search(b)) for b in oom_blocks)
+    return True
 
 
 _UUID_TO_IDX_CACHE: dict[str, int] | None = None

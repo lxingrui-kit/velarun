@@ -528,17 +528,55 @@ def clear_cuda(
     *,
     reset_peak: bool = False,
     on_clear: Callable[[], None] | None = None,
+    release_workspaces: bool = False,
 ) -> None:
-    """Run optional cache-clear callback, Python GC, and `torch.cuda.empty_cache()`."""
+    """Run optional cache-clear callback, Python GC, and `torch.cuda.empty_cache()`.
+
+    When `release_workspaces=True`, performs a deterministic zero-leak teardown across
+    model switches: double `gc.collect()`, `torch.cuda.synchronize()`, cuBLAS workspace
+    release (`_cuda_clearCublasWorkspaces`), cuFFT plan cache clear, `empty_cache()`,
+    and `ipc_collect()`.
+    """
     if on_clear is not None:
         try:
             on_clear()
         except Exception:
             pass
     gc.collect()
+    if release_workspaces:
+        gc.collect()
     torch = _import_torch()
     if torch is not None and torch.cuda.is_available():
+        if release_workspaces:
+            try:
+                torch.cuda.synchronize()
+            except Exception:
+                pass
+            clear_cublas = getattr(getattr(torch, "_C", None), "_cuda_clearCublasWorkspaces", None)
+            if callable(clear_cublas):
+                try:
+                    clear_cublas()
+                except Exception:
+                    pass
+            cufft_cache = getattr(
+                getattr(getattr(torch, "backends", None), "cuda", None),
+                "cufft_plan_cache",
+                None,
+            )
+            cufft_clear = getattr(cufft_cache, "clear", None)
+            if callable(cufft_clear):
+                try:
+                    cufft_clear()
+                except Exception:
+                    pass
         torch.cuda.empty_cache()
+        if release_workspaces:
+            ipc_collect = getattr(torch.cuda, "ipc_collect", None)
+            if callable(ipc_collect):
+                try:
+                    ipc_collect()
+                except Exception:
+                    pass
         if reset_peak and device is not None and getattr(device, "type", "") == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 

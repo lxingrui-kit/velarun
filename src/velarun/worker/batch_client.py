@@ -363,6 +363,7 @@ class EvalBatchClient:
         self._last_ack_mono: float = 0.0
         self._last_acked_step: int = -1
         self._ack_throttle_s: float = 2.0
+        self._min_bs_retried_keys: set[tuple[str, int]] = set()
 
     def _read_ctrl_cached(self, *, force: bool = False) -> dict[str, Any] | None:
         """Read `ctrl_path` JSON only when `(st_mtime_ns, st_size, st_ino)` changed (zero open/parse when idle)."""
@@ -671,11 +672,13 @@ class EvalBatchClient:
         torch_mod: Any = None,
         phase: str = "",
         active_batch_size: int | None = None,
+        allow_min_bs_retry: bool = False,
     ) -> int | None:
         """Roll back batch size gently on CUDA OOM and report temporary OOM ceiling via ack.
 
         Returns the new fallback batch size, or `None` if `exc` is not CUDA OOM or `failed_bs`
-        is already at `min_batch_size`.
+        is already at `min_batch_size` (unless `allow_min_bs_retry=True`, which clears CUDA
+        workspaces and allows at most one retry per `(phase, step)` at `min_batch_size`).
         """
         if exc is not None:
             if not is_cuda_oom(exc):
@@ -686,7 +689,40 @@ class EvalBatchClient:
         act_bs = int(active_batch_size or 0)
         failed_bs = min(int(self.batch_size), act_bs) if act_bs > 0 else int(self.batch_size)
         if failed_bs <= self.min_batch_size:
-            return None
+            if not allow_min_bs_retry:
+                return None
+            retry_key = (str(phase or self.last_phase or ""), step_i)
+            if retry_key in self._min_bs_retried_keys:
+                return None
+            self._min_bs_retried_keys.add(retry_key)
+            self._consecutive_ooms += 1
+            self._last_oom_step = step_i
+            self.oom_count += 1
+            self.last_oom_phase = str(phase or "")
+            self._ctrl_stat_sig = None
+            self.batch_size = self.min_batch_size
+            from velarun.worker.torch_guard import clear_cuda
+
+            clear_cuda(release_workspaces=True)
+            if torch_mod is not None and getattr(torch_mod, "cuda", None) is not None and torch_mod.cuda.is_available():
+                try:
+                    torch_mod.cuda.synchronize()
+                except Exception:
+                    pass
+                clear_cublas = getattr(getattr(torch_mod, "_C", None), "_cuda_clearCublasWorkspaces", None)
+                if callable(clear_cublas):
+                    try:
+                        clear_cublas()
+                    except Exception:
+                        pass
+                torch_mod.cuda.empty_cache()
+            self._acked_initial = True
+            self._write_ack(step_i, phase=phase)
+            print(
+                f"{self.tag} B{failed_bs} → B{self.min_batch_size}  OOM (workspace clear retry)",
+                flush=True,
+            )
+            return self.min_batch_size
 
         cfg = self.backoff
         is_consecutive = self._consecutive_ooms > 0

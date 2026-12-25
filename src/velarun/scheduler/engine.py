@@ -44,7 +44,9 @@ from velarun.scheduler.gpu import (
     gpu_used,
     gpus,
     host_avail_ram_gb,
+    is_model_load_oom_log,
     is_oom_log,
+    is_resident_isolated_failure_log,
     parse_oom_gb,
     run_one,
     task_env,
@@ -1065,7 +1067,7 @@ def run_batch(
                     continue
 
                 # Failure handling
-                tail = _read_tail(log_path)
+                tail = _read_tail(log_path, max_bytes=32768)
                 siblings = [(v.micro_bs, v.profile_key) for v in variants_by_job.get(job.name, ())]
 
                 # A. FlashAttention eviction guard (rc=86) -> configurable abort vs solo retry
@@ -1098,9 +1100,31 @@ def run_batch(
                     pending.insert(0, job.name)
                     continue
 
-                # C. CUDA OOM -> learn bound, ban rung if flex/eval, retry up to oom_retries
+                # C. CUDA OOM -> distinguish model-load OOM from batch-size OOM
                 if is_oom_log(tail):
                     st["oom_events"] += 1
+                    if is_model_load_oom_log(tail):
+                        is_res_iso = is_resident_isolated_failure_log(tail)
+                        # Only retry once solo if co-scheduled contention could have caused the load OOM;
+                        # never blindly downshift batch rungs (`b64 -> b48 -> b32`) for a solo or resident model-load OOM.
+                        if (not is_res_iso) and lanes_at_start > 1 and oom_attempts.get(job.name, 0) < 1:
+                            oom_attempts[job.name] = oom_attempts.get(job.name, 0) + 1
+                            job.exclusive = True
+                            ready_after_ts[job.name] = time.monotonic() + retry_backoff_s
+                            pending.insert(0, job.name)
+                            continue
+                        print(
+                            f"[vr-par] Skipping batch-size OOM downshift for {job.name}: "
+                            "log contains only model-load OOM (`from_pretrained`/`caching_allocator_warmup`)",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        fail_list.append((job.name, "CUDA OOM during model load (not batch-size OOM)"))
+                        fail_set.add(job.name)
+                        if on_job_done:
+                            on_job_done(job.name, False, elapsed_s, rc)
+                        continue
+
                     parsed_gb = parse_oom_gb(tail)
                     learned = (
                         math.ceil(parsed_gb)
@@ -1798,6 +1822,7 @@ __all__ = [
     "gpu_used",
     "gpus",
     "host_avail_ram_gb",
+    "is_model_load_oom_log",
     "is_oom_log",
     "make_span",
     "parse_oom_gb",

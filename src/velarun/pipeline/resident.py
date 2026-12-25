@@ -9,21 +9,423 @@ Executes an ordered sequence of tasks inside a SINGLE long-lived GPU worker proc
     liveness-aware `AsyncAssetPool`) to overlap upcoming model downloads and dataset preparation
     with active GPU execution. Passing a shared `dataset_key` across tasks deduplicates dataset
     loading automatically and evicts each asset immediately after its last consumer releases it.
-  - **Zero-leak model teardown & per-task fault isolation**: switching models clears all
-    references (`model_unloader`, `gc.collect()`, `clear_cuda()`) before loading the next model;
-    exceptions inside a task can be isolated so remaining tasks continue uninterrupted.
+  - **Smallest-Model-First scheduling & I/O-deconflicted prefetch**: optional `order_policy="smallest_first"`
+    orders model groups smallest-first so large model downloads fold behind small model compute, while
+    `defer_next_model_until_loaded=True` holds Model #2+ downloads until Model #1 finishes loading.
+  - **Host-RAM Async Double-Buffering**: optional `cpu_model_loader` preloads the next model into
+    Host CPU RAM on large-RAM VMs (`host_avail_ram_gb()`) while the current model runs on GPU.
+  - **Deterministic zero-leak model teardown & per-task fault isolation**: switching models detaches
+    GPU parameter/buffer storage, clears Celeris/Accelerate/cuBLAS/cuFFT workspaces, reports live
+    post-unload VRAM, and clears traceback frames on isolated task failures.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass, field
 import gc
+import inspect
+import os
 from pathlib import Path
+import re
+import threading
 import time
 import traceback
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Literal, Sequence
 
 from velarun.pipeline.prefetch import AsyncStagePrefetcher, StagePrefetchSpec
 from velarun.worker.torch_guard import clear_cuda
+
+
+def _host_avail_ram_gb() -> float | None:
+    try:
+        from velarun.scheduler.gpu import host_avail_ram_gb
+
+        return host_avail_ram_gb()
+    except Exception:
+        return None
+
+_MOE_PARAMS_RE = re.compile(r"(?<![a-zA-Z0-9])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB](?![a-zA-Z0-9])")
+_PARAM_TAG_RE = re.compile(r"(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*([bBmM])(?![a-zA-Z0-9])")
+_TIER_PARAMS_B: tuple[tuple[re.Pattern[str], float], ...] = (
+    (re.compile(r"(?<![a-zA-Z0-9])(nano|tiny)(?![a-zA-Z0-9])", re.IGNORECASE), 1.5),
+    (re.compile(r"(?<![a-zA-Z0-9])micro(?![a-zA-Z0-9])", re.IGNORECASE), 3.0),
+    (re.compile(r"(?<![a-zA-Z0-9])mini(?![a-zA-Z0-9])", re.IGNORECASE), 3.8),
+    (re.compile(r"(?<![a-zA-Z0-9])small(?![a-zA-Z0-9])", re.IGNORECASE), 8.0),
+    (re.compile(r"(?<![a-zA-Z0-9])medium(?![a-zA-Z0-9])", re.IGNORECASE), 14.0),
+    (re.compile(r"(?<![a-zA-Z0-9])large(?![a-zA-Z0-9])", re.IGNORECASE), 32.0),
+)
+_QUANT_4BIT_RE = re.compile(r"(?<![a-zA-Z0-9])(4bit|int4|nf4|awq|gptq|q4)(?![a-zA-Z0-9])", re.IGNORECASE)
+_QUANT_8BIT_RE = re.compile(r"(?<![a-zA-Z0-9])(fp8|8bit|int8|q8)(?![a-zA-Z0-9])", re.IGNORECASE)
+
+
+def _dir_weight_bytes(path: str) -> int:
+    if not path or not os.path.isdir(path):
+        return 0
+    weight_bytes = 0
+    all_bytes = 0
+    try:
+        for entry in os.scandir(path):
+            if not entry.is_file():
+                continue
+            try:
+                sz = int(entry.stat().st_size)
+            except OSError:
+                continue
+            all_bytes += sz
+            if entry.name.endswith((".safetensors", ".bin", ".pt", ".pth")):
+                weight_bytes += sz
+    except OSError:
+        return 0
+    return weight_bytes if weight_bytes > 0 else all_bytes
+
+
+def estimate_model_size_gb(model_id: str, *, local_path: str | None = None) -> float | None:
+    """Estimate a model's on-disk weight footprint in GiB (local snapshot first, then fast name heuristic).
+
+    Returns `None` for opaque/unrecognized identifiers with no local files so callers can preserve
+    original ordering on ties or apply safe RAM defaults.
+    """
+    for cand_dir in (local_path, model_id):
+        if cand_dir and os.path.isdir(cand_dir):
+            b = _dir_weight_bytes(cand_dir)
+            if b > 0:
+                return round(b / float(1024**3), 3)
+
+    mid = str(model_id or "").strip()
+    if mid and "/" in mid and not os.path.isdir(mid):
+        try:
+            from velarun.models.download import cached_snapshot
+
+            snap = cached_snapshot(mid)
+            if snap:
+                b = _dir_weight_bytes(snap)
+                if b > 0:
+                    return round(b / float(1024**3), 3)
+        except Exception:
+            pass
+
+    if not mid:
+        return None
+
+    params_b: float | None = None
+    m_moe = _MOE_PARAMS_RE.search(mid)
+    if m_moe:
+        params_b = float(m_moe.group(1)) * float(m_moe.group(2))
+    else:
+        m_tag = _PARAM_TAG_RE.search(mid)
+        if m_tag:
+            val = float(m_tag.group(1))
+            unit = m_tag.group(2).lower()
+            params_b = val if unit == "b" else (val / 1000.0)
+        else:
+            for pat, est_b in _TIER_PARAMS_B:
+                if pat.search(mid):
+                    params_b = est_b
+                    break
+    if params_b is None:
+        return None
+    if _QUANT_4BIT_RE.search(mid):
+        bpp = 0.6
+    elif _QUANT_8BIT_RE.search(mid):
+        bpp = 1.1
+    else:
+        bpp = 2.0
+    return round(params_b * bpp, 3)
+
+
+def _reorder_tasks_smallest_first(tasks: Sequence[ResidentTaskSpec]) -> list[ResidentTaskSpec]:
+    """Group tasks by `model_id` (preserving intra-group order) and sort groups by size ascending."""
+    groups: dict[str, list[ResidentTaskSpec]] = {}
+    first_idx: dict[str, int] = {}
+    for i, t in enumerate(tasks):
+        if t.model_id not in groups:
+            groups[t.model_id] = []
+            first_idx[t.model_id] = i
+        groups[t.model_id].append(t)
+
+    def _sort_key(mid: str) -> tuple[float, int]:
+        est = estimate_model_size_gb(mid)
+        return (est if est is not None else float("inf"), first_idx[mid])
+
+    ordered: list[ResidentTaskSpec] = []
+    for mid in sorted(groups.keys(), key=_sort_key):
+        ordered.extend(groups[mid])
+    return ordered
+
+
+def _accepts_kwarg(fn: Callable[..., Any], kw_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for p in sig.parameters.values():
+        if p.kind == inspect.Parameter.VAR_KEYWORD or p.name == kw_name:
+            return True
+    return False
+
+
+def _move_obj_to_cuda(obj: Any) -> Any:
+    """Best-effort move a preloaded CPU model object (or context/tuple) onto CUDA non-blocking."""
+    try:
+        import torch  # type: ignore[import-not-found]
+
+        use_cuda = bool(torch.cuda.is_available())
+    except Exception:
+        use_cuda = False
+    if not use_cuda:
+        return obj
+
+    def _to_cuda(m: Any) -> Any:
+        to_fn = getattr(m, "to", None)
+        if not callable(to_fn):
+            return m
+        try:
+            return to_fn("cuda", non_blocking=True)
+        except TypeError:
+            return to_fn("cuda")
+
+    if isinstance(obj, ResidentModelContext):
+        obj.model = _to_cuda(obj.model)
+        return obj
+    if isinstance(obj, tuple) and len(obj) >= 2:
+        return (_to_cuda(obj[0]), *obj[1:])
+    return _to_cuda(obj)
+
+
+def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
+    """Return compact descriptions of top-k remaining CUDA tensors and their referrer types."""
+    found: list[tuple[int, str, str, list[str]]] = []
+    objs = gc.get_objects()
+    try:
+        tensor_cls = torch_mod.Tensor
+        for obj in objs:
+            try:
+                if not issubclass(type(obj), tensor_cls):
+                    continue
+                if not getattr(obj, "is_cuda", False):
+                    continue
+                nbytes = int(obj.numel()) * int(obj.element_size())
+                if nbytes <= 0:
+                    continue
+                shape_s = str(tuple(obj.shape))
+                dtype_s = str(obj.dtype).replace("torch.", "")
+                refs = gc.get_referrers(obj)
+                ref_types: list[str] = []
+                for r in refs:
+                    if r is objs or r is found:
+                        continue
+                    tn = type(r).__name__
+                    if tn == "frame":
+                        continue
+                    if tn not in ref_types:
+                        ref_types.append(tn)
+                    if len(ref_types) >= 4:
+                        break
+                del refs
+                found.append((nbytes, shape_s, dtype_s, ref_types))
+            except Exception:
+                continue
+    finally:
+        del objs
+    found.sort(key=lambda x: x[0], reverse=True)
+    return [
+        f"shape={shape_s} dtype={dtype_s} size={nbytes / float(1024**2):.1f}MiB refs={ref_types}"
+        for nbytes, shape_s, dtype_s, ref_types in found[:top_k]
+    ]
+
+
+class _CpuDoubleBuffer:
+    """Single-worker daemon preloader overlapping next-model Host-RAM read with GPU compute."""
+
+    def __init__(
+        self,
+        *,
+        loader: Callable[[str, str | None], Any] | None,
+        enabled: bool,
+        ram_factor: float,
+        avail_ram_fn: Callable[[], float | None],
+        log_prefix: str,
+    ) -> None:
+        self._loader = loader
+        self._enabled = bool(enabled) and (loader is not None)
+        self._ram_factor = max(0.5, float(ram_factor))
+        self._avail_ram_fn = avail_ram_fn
+        self._log_prefix = log_prefix
+        self._lock = threading.Lock()
+        self._generation: int = 0
+        self._target_model_id: str | None = None
+        self._started: bool = False
+        self._thread: threading.Thread | None = None
+        self._result: Any = None
+        self._error: str | None = None
+        self._load_s: float = 0.0
+        self._cancelled = threading.Event()
+        self._skipped_models: set[str] = set()
+
+    def _resolve_ready_disk_path(self, model_id: str, prefetcher: AsyncStagePrefetcher) -> str | None:
+        p = prefetcher.peek_model_path(model_id)
+        if p:
+            return p
+        if model_id and os.path.isdir(model_id):
+            return model_id
+        if model_id and "/" in model_id:
+            try:
+                from velarun.models.download import cached_snapshot
+
+                snap = cached_snapshot(model_id)
+                if snap:
+                    return snap
+            except Exception:
+                pass
+        return None
+
+    def schedule(self, next_model_id: str, prefetcher: AsyncStagePrefetcher) -> bool:
+        if not self._enabled or not next_model_id:
+            return False
+        with self._lock:
+            if self._target_model_id == next_model_id or next_model_id in self._skipped_models:
+                return False
+            self._generation += 1
+            gen = self._generation
+            self._cancelled.clear()
+        ready_path = self._resolve_ready_disk_path(next_model_id, prefetcher)
+        if ready_path is not None:
+            return self._try_launch(next_model_id, ready_path, expected_gen=gen)
+        mkey = f"model:{next_model_id}"
+        if prefetcher.pool.enabled and prefetcher.pool.has_key(mkey):
+            with self._lock:
+                if self._generation != gen or self._started or self._target_model_id == next_model_id:
+                    return False
+                self._target_model_id = next_model_id
+            prefetcher.pool.on_asset_ready(
+                mkey,
+                lambda _k, val, mid=next_model_id, g=gen: self._on_disk_ready(mid, str(val), g),
+            )
+            return True
+        return False
+
+    def _on_disk_ready(self, model_id: str, local_path: str, expected_gen: int) -> None:
+        with self._lock:
+            if (
+                self._cancelled.is_set()
+                or self._generation != expected_gen
+                or self._target_model_id != model_id
+                or self._started
+            ):
+                return
+        self._try_launch(model_id, local_path, expected_gen=expected_gen)
+
+    def _try_launch(self, model_id: str, local_path: str, *, expected_gen: int) -> bool:
+        if self._loader is None:
+            return False
+        est_gb = estimate_model_size_gb(model_id, local_path=local_path)
+        disk_gb = float(est_gb) if est_gb is not None else 0.0
+        need_gb = max(8.0, disk_gb * self._ram_factor + 4.0)
+        try:
+            avail_gb = self._avail_ram_fn()
+        except Exception:
+            avail_gb = None
+        if avail_gb is None or float(avail_gb) < need_gb:
+            with self._lock:
+                self._skipped_models.add(model_id)
+                if self._generation == expected_gen and self._target_model_id == model_id:
+                    self._target_model_id = None
+            avail_s = f"{float(avail_gb):.1f}G" if avail_gb is not None else "unknown"
+            print(
+                f"{self._log_prefix} Skip host-RAM double-buffer for {model_id} "
+                f"(avail_ram={avail_s} < need={need_gb:.1f}G)",
+                flush=True,
+            )
+            return False
+
+        with self._lock:
+            if self._cancelled.is_set() or self._generation != expected_gen or self._started:
+                return False
+            self._target_model_id = model_id
+            self._started = True
+            self._result = None
+            self._error = None
+            self._load_s = 0.0
+            thr = threading.Thread(
+                target=self._worker,
+                args=(model_id, local_path, expected_gen),
+                name=f"vr-cpu-dblbuf-{model_id.split('/')[-1][:20]}",
+                daemon=True,
+            )
+            self._thread = thr
+            thr.start()
+        print(
+            f"{self._log_prefix} Host-RAM double-buffering next model={model_id} in background "
+            f"(avail_ram={float(avail_gb):.1f}G >= need={need_gb:.1f}G)",
+            flush=True,
+        )
+        return True
+
+    def _worker(self, model_id: str, local_path: str, expected_gen: int) -> None:
+        assert self._loader is not None
+        t0 = time.perf_counter()
+        try:
+            obj = self._loader(model_id, local_path)
+            dt = time.perf_counter() - t0
+            with self._lock:
+                if self._cancelled.is_set() or self._generation != expected_gen or self._target_model_id != model_id:
+                    del obj
+                    gc.collect()
+                    return
+                self._result = obj
+                self._load_s = dt
+                self._error = None
+        except Exception as exc:
+            with self._lock:
+                if self._generation == expected_gen and self._target_model_id == model_id:
+                    self._error = f"{type(exc).__name__}: {exc}"
+                    self._result = None
+
+    def take(self, model_id: str) -> tuple[Any | None, float]:
+        thr: threading.Thread | None = None
+        with self._lock:
+            if self._target_model_id == model_id and self._started:
+                thr = self._thread
+        if thr is not None and thr.is_alive():
+            thr.join()
+        with self._lock:
+            if self._target_model_id == model_id and self._started:
+                res = self._result
+                err = self._error
+                dt = self._load_s
+                self._generation += 1
+                self._result = None
+                self._error = None
+                self._load_s = 0.0
+                self._target_model_id = None
+                self._started = False
+                self._thread = None
+                if err is not None:
+                    print(
+                        f"{self._log_prefix}[WARN] Host-RAM double-buffer failed for {model_id}: {err} "
+                        "(falling back to direct load)",
+                        flush=True,
+                    )
+                    return None, 0.0
+                return res, dt
+            # Target did not match or never started — invalidate pending callbacks and release stale slot
+            self._generation += 1
+            self._result = None
+            self._error = None
+            self._target_model_id = None
+            self._started = False
+            self._thread = None
+        return None, 0.0
+
+    def cancel_and_clear(self) -> None:
+        with self._lock:
+            self._generation += 1
+            self._cancelled.set()
+            self._result = None
+            self._error = None
+            self._target_model_id = None
+            self._started = False
+            self._thread = None
+        gc.collect()
 
 
 @dataclass
@@ -129,7 +531,7 @@ class ResidentChainRunner:
     def __init__(
         self,
         *,
-        model_loader: Callable[[str, str | None], ResidentModelContext | tuple[Any, ...]],
+        model_loader: Callable[..., ResidentModelContext | tuple[Any, ...]],
         model_unloader: Callable[[ResidentModelContext], None] | None = None,
         prefetch_enabled: bool = True,
         prefetch_workers: int = 2,
@@ -141,6 +543,12 @@ class ResidentChainRunner:
         isolate_errors: bool = True,
         clear_cuda_between_tasks: bool = True,
         record_autoprof: bool = True,
+        detach_model_storage_on_unload: bool = True,
+        order_policy: Literal["keep", "smallest_first"] = "keep",
+        defer_next_model_until_loaded: bool = True,
+        cpu_model_loader: Callable[[str, str | None], Any] | None = None,
+        host_ram_double_buffer: bool = True,
+        double_buffer_ram_factor: float = 2.5,
         on_task_start: Callable[[ResidentTaskSpec, int, int], None] | None = None,
         on_task_complete: Callable[[ResidentTaskSpec, float], None] | None = None,
         on_task_error: Callable[[ResidentTaskSpec, BaseException, str], None] | None = None,
@@ -158,6 +566,14 @@ class ResidentChainRunner:
         self.isolate_errors = bool(isolate_errors)
         self.clear_cuda_between_tasks = bool(clear_cuda_between_tasks)
         self.record_autoprof = bool(record_autoprof)
+        self.detach_model_storage_on_unload = bool(detach_model_storage_on_unload)
+        self.order_policy: Literal["keep", "smallest_first"] = (
+            "smallest_first" if str(order_policy).strip().lower() == "smallest_first" else "keep"
+        )
+        self.defer_next_model_until_loaded = bool(defer_next_model_until_loaded)
+        self.cpu_model_loader = cpu_model_loader
+        self.host_ram_double_buffer = bool(host_ram_double_buffer)
+        self.double_buffer_ram_factor = float(double_buffer_ram_factor)
         self.on_task_start = on_task_start
         self.on_task_complete = on_task_complete
         self.on_task_error = on_task_error
@@ -166,16 +582,96 @@ class ResidentChainRunner:
     def _unload_context(self, ctx: ResidentModelContext | None) -> None:
         if ctx is None:
             return
+        model_id = str(ctx.model_id or "")
         try:
             ctx.current_assets.clear()
             if self.model_unloader is not None:
                 self.model_unloader(ctx)
         finally:
+            model_obj = ctx.model
+            if model_obj is not None:
+                is_module_like = callable(getattr(model_obj, "parameters", None)) or callable(
+                    getattr(model_obj, "modules", None)
+                )
+                if is_module_like:
+                    try:
+                        from celeris import release_model_caches  # type: ignore[import-not-found]
+
+                        release_model_caches(model_obj, clear_cublas=False)
+                    except Exception:
+                        pass
+                    if hasattr(model_obj, "_hf_hook") or any(
+                        hasattr(m, "_hf_hook") for m in (model_obj.modules() if callable(getattr(model_obj, "modules", None)) else ())
+                    ):
+                        try:
+                            from accelerate.hooks import remove_hook_from_submodules  # type: ignore[import-not-found]
+
+                            remove_hook_from_submodules(model_obj)
+                        except Exception:
+                            pass
+                if self.detach_model_storage_on_unload and is_module_like:
+                    try:
+                        import torch as _torch_detach  # type: ignore[import-not-found]
+                    except ImportError:
+                        _torch_detach = None  # type: ignore[assignment]
+                    if _torch_detach is not None:
+                        empty_cpu = _torch_detach.empty(0)
+                        try:
+                            with _torch_detach.no_grad():
+                                params_fn = getattr(model_obj, "parameters", None)
+                                if callable(params_fn):
+                                    for p in params_fn():
+                                        if getattr(p, "is_cuda", False):
+                                            try:
+                                                p.data = empty_cpu
+                                                if getattr(p, "grad", None) is not None:
+                                                    p.grad = None
+                                            except Exception:
+                                                pass
+                                bufs_fn = getattr(model_obj, "buffers", None)
+                                if callable(bufs_fn):
+                                    for b in bufs_fn():
+                                        if getattr(b, "is_cuda", False):
+                                            try:
+                                                b.data = empty_cpu
+                                            except Exception:
+                                                pass
+                        except Exception:
+                            pass
             ctx.extras.clear()
             ctx.model = None
             ctx.tokenizer = None
-        gc.collect()
-        clear_cuda()
+            model_obj = None
+        clear_cuda(release_workspaces=True)
+        try:
+            import torch as _torch_diag  # type: ignore[import-not-found]
+        except ImportError:
+            _torch_diag = None  # type: ignore[assignment]
+        if (
+            _torch_diag is not None
+            and _torch_diag.cuda.is_available()
+            and (not hasattr(_torch_diag.cuda, "is_initialized") or _torch_diag.cuda.is_initialized())
+        ):
+            try:
+                alloc_gb = float(_torch_diag.cuda.memory_allocated()) / float(1024**3)
+                res_gb = float(_torch_diag.cuda.memory_reserved()) / float(1024**3)
+                free_b, tot_b = _torch_diag.cuda.mem_get_info()
+                free_gb = float(free_b) / float(1024**3)
+                tot_gb = float(tot_b) / float(1024**3)
+                print(
+                    f"{self.log_prefix} Unloaded {model_id} -> "
+                    f"VRAM alloc={alloc_gb:.2f}G res={res_gb:.2f}G free={free_gb:.2f}/{tot_gb:.2f}G",
+                    flush=True,
+                )
+                if alloc_gb > 0.25:
+                    top_leaks = _diagnose_cuda_leaks(_torch_diag, top_k=3)
+                    print(
+                        f"{self.log_prefix}[WARN] Residual CUDA VRAM after unload of {model_id} "
+                        f"(alloc={alloc_gb:.2f}G > 0.25G)! Top remaining tensors: {top_leaks}",
+                        flush=True,
+                    )
+            except Exception:
+                pass
 
     def run(self, tasks: Sequence[ResidentTaskSpec]) -> ResidentChainSummary:
         """Execute all pending tasks in order, hot-switching same-model tasks with zero reload."""
@@ -196,6 +692,16 @@ class ResidentChainRunner:
         if not pending:
             print(f"{self.log_prefix} All planned tasks already complete — exiting cleanly.", flush=True)
             return ResidentChainSummary(skipped=skipped)
+
+        if self.order_policy == "smallest_first" and len(pending) > 1:
+            orig_names = [t.name for t in pending]
+            pending = _reorder_tasks_smallest_first(pending)
+            new_names = [t.name for t in pending]
+            if new_names != orig_names:
+                print(
+                    f"{self.log_prefix} order_policy=smallest_first reordered tasks -> {new_names}",
+                    flush=True,
+                )
 
         prefetcher = AsyncStagePrefetcher(
             max_workers=self.prefetch_workers,
@@ -245,7 +751,20 @@ class ResidentChainRunner:
                     model_download_kwargs=dict(t.model_download_kwargs),
                 )
             )
+
+        distinct_models = {t.model_id for t in pending if t.model_id}
+        use_defer_gate = self.defer_next_model_until_loaded and self.prefetch_enabled and len(distinct_models) > 1
+        if use_defer_gate:
+            prefetcher.pause_model_prefetch(allow_keys={f"model:{pending[0].model_id}"})
         prefetcher.plan_stages(stage_specs)
+
+        dbl_buf = _CpuDoubleBuffer(
+            loader=self.cpu_model_loader,
+            enabled=self.host_ram_double_buffer,
+            ram_factor=self.double_buffer_ram_factor,
+            avail_ram_fn=_host_avail_ram_gb,
+            log_prefix=self.log_prefix,
+        )
 
         cur_ctx: ResidentModelContext | None = None
         completed: list[str] = []
@@ -255,6 +774,7 @@ class ResidentChainRunner:
         model_loads = 0
         pf_stats: dict[str, Any] = {}
         t_all0 = time.perf_counter()
+        loader_accepts_cpu = _accepts_kwarg(self.model_loader, "cpu_preloaded")
 
         try:
             for idx, task in enumerate(pending, start=1):
@@ -273,6 +793,10 @@ class ResidentChainRunner:
                 did_hot_switch = False
                 task_failed = False
                 next_task = pending[idx] if idx < len(pending) else None
+                next_diff_model = next(
+                    (pending[j].model_id for j in range(idx, len(pending)) if pending[j].model_id != task.model_id),
+                    None,
+                )
                 try:
                     pf_res = prefetcher.get(task.name, raise_on_error=False)
                     if pf_res is not None and pf_res.error:
@@ -297,7 +821,31 @@ class ResidentChainRunner:
                         local_path = (
                             pf_res.model_path if (pf_res is not None and pf_res.model_path) else None
                         )
-                        raw_loaded = self.model_loader(task.model_id, local_path)
+                        if use_defer_gate:
+                            prefetcher.pause_model_prefetch(allow_keys={f"model:{task.model_id}"})
+                        cpu_obj, cpu_preload_s = dbl_buf.take(task.model_id)
+                        used_cpu_preload = False
+                        try:
+                            if cpu_obj is not None:
+                                if loader_accepts_cpu:
+                                    raw_loaded = self.model_loader(
+                                        task.model_id, local_path, cpu_preloaded=cpu_obj
+                                    )
+                                    used_cpu_preload = True
+                                elif isinstance(cpu_obj, ResidentModelContext) or (
+                                    isinstance(cpu_obj, tuple) and len(cpu_obj) >= 2
+                                ):
+                                    raw_loaded = _move_obj_to_cuda(cpu_obj)
+                                    used_cpu_preload = True
+                                else:
+                                    cpu_obj = None
+                                    raw_loaded = self.model_loader(task.model_id, local_path)
+                            else:
+                                raw_loaded = self.model_loader(task.model_id, local_path)
+                        finally:
+                            cpu_obj = None
+                            if use_defer_gate:
+                                prefetcher.resume_model_prefetch()
                         ld_dt = time.perf_counter() - t_ld0
                         cur_ctx = _coerce_model_context(
                             raw_loaded,
@@ -305,11 +853,17 @@ class ResidentChainRunner:
                             local_model_path=local_path,
                             load_s=ld_dt,
                         )
+                        raw_loaded = None
                         model_loads += 1
                         fold_s = float(pf_res.folded_s) if pf_res is not None else 0.0
+                        src_tag = (
+                            f"cpu_double_buffer({cpu_preload_s:.1f}s)"
+                            if used_cpu_preload
+                            else ("local_prefetch" if local_path else "direct")
+                        )
                         print(
                             f"{self.log_prefix} Loaded resident model={task.model_id} in {ld_dt:.1f}s "
-                            f"(src={'local_prefetch' if local_path else 'direct'}, folded_prefetch={fold_s:.1f}s)",
+                            f"(src={src_tag}, folded_prefetch={fold_s:.1f}s)",
                             flush=True,
                         )
                     else:
@@ -320,6 +874,9 @@ class ResidentChainRunner:
                             "(0.0s model reload, live engine caches preserved)",
                             flush=True,
                         )
+
+                    if next_diff_model is not None:
+                        dbl_buf.schedule(next_diff_model, prefetcher)
 
                     cur_ctx.current_assets = dict(pf_res.assets) if (pf_res is not None and pf_res.assets) else {}
                     t_task0 = time.perf_counter()
@@ -344,6 +901,8 @@ class ResidentChainRunner:
                 except Exception as exc:
                     task_failed = True
                     tb_s = traceback.format_exc()
+                    if getattr(exc, "__traceback__", None) is not None:
+                        traceback.clear_frames(exc.__traceback__)
                     failed[task.name] = f"{type(exc).__name__}: {exc}"
                     task_telemetry.append({
                         "task": task.name,
@@ -365,11 +924,15 @@ class ResidentChainRunner:
                         cur_ctx.current_assets.clear()
                     if pf_res is not None:
                         pf_res.release()
+                        pf_res = None
                     # Avoid empty_cache() allocator teardown on healthy same-model hot-switches!
                     switching_model = next_task is None or next_task.model_id != task.model_id
                     if self.clear_cuda_between_tasks and (task_failed or switching_model):
-                        clear_cuda()
+                        clear_cuda(release_workspaces=bool(task_failed))
         finally:
+            if use_defer_gate:
+                prefetcher.resume_model_prefetch()
+            dbl_buf.cancel_and_clear()
             pf_stats = prefetcher.stats()
             if self.record_autoprof:
                 try:

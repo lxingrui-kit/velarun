@@ -22,8 +22,10 @@ import argparse
 import ast
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+import importlib
 import importlib.metadata as importlib_metadata
 import importlib.util
+import inspect
 import json
 import os
 from pathlib import Path
@@ -33,6 +35,7 @@ import re
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 from typing import Any, Mapping, Sequence
@@ -585,6 +588,278 @@ def _is_editable_inside(pkg_name: str, expected_root: Path) -> bool:
         return False
 
 
+def _check_triton_conv1d_ok() -> bool:
+    """Fast subprocess check for Celeris pure-Triton causal_conv1d readiness (zero parent CUDA memory)."""
+    if importlib.util.find_spec("triton") is None:
+        return False
+    try:
+        chk = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
+                "print('1' if _tc() else '0')\n",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return chk.returncode == 0 and (chk.stdout or "").strip().endswith("1")
+    except Exception:
+        return False
+
+
+def _probe_triton_cache_env_tag() -> str | None:
+    """Compute compact Triton cache env tag `<sm>_pt<torch_mm>_tr<triton_ver>` with zero parent CUDA memory."""
+    sm_tag = ""
+    try:
+        r_smi = subprocess.run(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        lines = [ln.strip() for ln in (r_smi.stdout or "").splitlines() if ln.strip()]
+        if lines and "." in lines[0]:
+            parts = lines[0].split(".", 1)
+            if parts[0].isdigit() and parts[1].isdigit():
+                sm_tag = f"sm{parts[0]}{parts[1]}"
+    except Exception:
+        pass
+
+    torch_mm = ""
+    triton_ver = ""
+    try:
+        t_raw = importlib_metadata.version("torch").split("+", 1)[0]
+        tp = t_raw.split(".")
+        if len(tp) >= 2:
+            torch_mm = f"{tp[0]}.{tp[1]}"
+    except Exception:
+        pass
+    for _tr_dist in ("triton", "triton-windows"):
+        try:
+            triton_ver = importlib_metadata.version(_tr_dist).split("+", 1)[0]
+            if triton_ver:
+                break
+        except Exception:
+            continue
+
+    if not (sm_tag and torch_mm and triton_ver):
+        code = (
+            "import json, torch, triton\n"
+            "if not torch.cuda.is_available():\n"
+            "    print('null'); raise SystemExit(0)\n"
+            "maj, min_ = torch.cuda.get_device_capability(0)\n"
+            "tp = str(torch.__version__).split('+')[0].split('.')\n"
+            "tr = str(getattr(triton, '__version__', '')).split('+')[0]\n"
+            "print(json.dumps({'sm': f'sm{maj}{min_}', 'torch_mm': f'{tp[0]}.{tp[1]}', 'triton_ver': tr}))\n"
+        )
+        try:
+            r = subprocess.run(
+                [sys.executable, "-c", code],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if r.returncode == 0:
+                out_lines = [ln.strip() for ln in (r.stdout or "").splitlines() if ln.strip()]
+                if out_lines:
+                    d = json.loads(out_lines[-1])
+                    if isinstance(d, dict):
+                        sm_tag = sm_tag or str(d.get("sm") or "")
+                        torch_mm = torch_mm or str(d.get("torch_mm") or "")
+                        triton_ver = triton_ver or str(d.get("triton_ver") or "")
+        except Exception:
+            pass
+
+    if not (sm_tag and torch_mm and triton_ver):
+        return None
+    raw_tag = f"{sm_tag}_pt{torch_mm}_tr{triton_ver}"
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", raw_tag)
+
+
+def _count_files_recursive(root: Path) -> int:
+    if not root.is_dir():
+        return 0
+    cnt = 0
+    for _dp, _dn, fns in os.walk(root):
+        cnt += len(fns)
+    return cnt
+
+
+def _safe_extract_tar(tf: tarfile.TarFile, dst_dir: Path) -> None:
+    if "filter" in inspect.signature(tf.extractall).parameters:
+        tf.extractall(dst_dir, filter="data")
+        return
+    base = dst_dir.resolve()
+    members = []
+    for m in tf.getmembers():
+        if m.issym() or m.islnk() or os.path.isabs(m.name):
+            continue
+        target = (base / m.name).resolve()
+        if target == base or base in target.parents:
+            members.append(m)
+    tf.extractall(dst_dir, members=members)
+
+
+def _restore_triton_cache(
+    drive: PureDriveV3,
+    project: str,
+    work_root: Path,
+    *,
+    env_tag: str | None = None,
+) -> dict[str, Any] | None:
+    """Restore Drive-backed `TRITON_CACHE_DIR` archive `<project>/_triton_cache/<env_tag>.tar.gz` (best-effort)."""
+    try:
+        tag = env_tag or _probe_triton_cache_env_tag()
+        if not tag:
+            return None
+        cache_root = Path(work_root) / "_triton_cache"
+        cache_dir = cache_root / tag
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        os.environ["TRITON_CACHE_DIR"] = str(cache_dir)
+
+        tar_name = f"{tag}.tar.gz"
+        cache_fid = drive.ensure_folder([project, "_triton_cache"])
+        hits = drive.list_children(cache_fid, name=tar_name)
+        restored = False
+        t0 = time.perf_counter()
+        if hits:
+            dl_tar = cache_root / f"{tag}.download.tar.gz"
+            try:
+                drive.download_file(str(hits[0]["id"]), dl_tar)
+                with tarfile.open(dl_tar, "r:gz") as tf:
+                    _safe_extract_tar(tf, cache_dir)
+                restored = True
+            finally:
+                try:
+                    dl_tar.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        initial_files = _count_files_recursive(cache_dir)
+        if restored:
+            print(
+                f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
+                f"in {time.perf_counter() - t0:.1f}s -> {cache_dir}",
+                flush=True,
+            )
+        else:
+            print(
+                f"[TritonCache] Cold cache initialized for {tag} -> {cache_dir} (local={initial_files} files)",
+                flush=True,
+            )
+        return {
+            "env_tag": tag,
+            "cache_dir": str(cache_dir),
+            "cache_fid": cache_fid,
+            "tar_name": tar_name,
+            "initial_files": int(initial_files),
+            "restored": bool(restored),
+        }
+    except Exception as exc:
+        print(f"[TritonCache] warn restore skipped: {exc}", flush=True)
+        return None
+
+
+def _save_triton_cache(
+    drive: PureDriveV3,
+    project: str,
+    work_root: Path,
+    meta: dict[str, Any] | None,
+    *,
+    max_bytes: int = 64 * 1024 * 1024,
+) -> bool:
+    """Persist updated `TRITON_CACHE_DIR` back to Drive if new kernels compiled and archive <= `max_bytes`."""
+    if not meta:
+        return False
+    tmp_tar: Path | None = None
+    try:
+        tag = str(meta.get("env_tag") or "")
+        cache_dir = Path(str(meta.get("cache_dir") or ""))
+        if not tag or not cache_dir.is_dir():
+            return False
+        init_files = int(meta.get("initial_files") or 0)
+        cur_files = _count_files_recursive(cache_dir)
+        if cur_files <= init_files:
+            return False
+
+        cache_root = Path(work_root) / "_triton_cache"
+        cache_root.mkdir(parents=True, exist_ok=True)
+        tmp_tar = cache_root / f"{tag}.upload.{os.getpid()}.tar.gz"
+        with tarfile.open(tmp_tar, "w:gz") as tf:
+            for fp in sorted(cache_dir.rglob("*")):
+                if fp.is_file():
+                    tf.add(fp, arcname=fp.relative_to(cache_dir).as_posix())
+        tar_sz = int(tmp_tar.stat().st_size)
+        if tar_sz > int(max_bytes):
+            print(
+                f"[TritonCache] Skip upload for {tag}: archive {tar_sz / float(1024**2):.1f} MiB "
+                f"> {max_bytes / float(1024**2):.0f} MiB cap",
+                flush=True,
+            )
+            return False
+        cache_fid = str(meta.get("cache_fid") or "") or drive.ensure_folder([project, "_triton_cache"])
+        tar_name = str(meta.get("tar_name") or f"{tag}.tar.gz")
+        drive.upload_or_update(cache_fid, tmp_tar, remote_name=tar_name)
+        print(
+            f"[TritonCache] Uploaded {cur_files} kernel file(s) (+{cur_files - init_files} new, "
+            f"{tar_sz / float(1024**2):.2f} MiB) -> gdrive:{project}/_triton_cache/{tar_name}",
+            flush=True,
+        )
+        return True
+    except Exception as exc:
+        print(f"[TritonCache] warn save skipped: {exc}", flush=True)
+        return False
+    finally:
+        if tmp_tar is not None:
+            try:
+                tmp_tar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _start_early_model_prefetch(
+    model_id: str,
+) -> tuple[threading.Thread, threading.Event] | None:
+    """Launch non-blocking background HF snapshot download to overlap with startup I/O."""
+    mid = str(model_id or "").strip()
+    if not mid or os.path.isdir(mid):
+        return None
+    if os.environ.get("VR_COLAB_EARLY_PREFETCH", "1").strip() == "0":
+        return None
+    if importlib.util.find_spec("huggingface_hub") is None:
+        return None
+
+    cancel_ev = threading.Event()
+
+    def _run() -> None:
+        t0 = time.perf_counter()
+        try:
+            from velarun.models.download import resolve_model_path
+
+            resolve_model_path(mid, quiet=True, tries=2, cancel_event=cancel_ev)
+            if not cancel_ev.is_set():
+                print(
+                    f"[Prefetch] Early background prefetch ready for {mid} ({time.perf_counter() - t0:.1f}s)",
+                    flush=True,
+                )
+        except Exception as exc:
+            if not cancel_ev.is_set():
+                print(f"[Prefetch] Early background prefetch note for {mid}: {exc}", flush=True)
+
+    thr = threading.Thread(
+        target=_run,
+        name=f"vr-early-pf-{mid.split('/')[-1][:20]}",
+        daemon=True,
+    )
+    thr.start()
+    print(f"[Prefetch] Started early background prefetch for {mid}", flush=True)
+    return thr, cancel_ev
+
+
 def install_runtime_deps(
     *,
     work_root: Path,
@@ -621,32 +896,50 @@ def install_runtime_deps(
     if missing_pip:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_pip], check=True)
 
-    _try_fast_causal_conv1d_wheel(drive, project, work_root)
-    for mod_name, bin_pkg in (("causal_conv1d", "causal-conv1d"), ("flashinfer", "flashinfer-python")):
+    force_cc1d = os.environ.get("VR_FORCE_CAUSAL_CONV1D", "0").strip() == "1"
+    triton_conv1d_ok = False if force_cc1d else _check_triton_conv1d_ok()
+    if triton_conv1d_ok:
+        print("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe", flush=True)
+    else:
+        _try_fast_causal_conv1d_wheel(drive, project, work_root)
+
+    bin_targets: list[tuple[str, str]] = [("flashinfer", "flashinfer-python")]
+    if not triton_conv1d_ok:
+        bin_targets.insert(0, ("causal_conv1d", "causal-conv1d"))
+    for mod_name, bin_pkg in bin_targets:
         if importlib.util.find_spec(mod_name) is None:
             subprocess.run(
                 [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", bin_pkg],
                 check=False,
             )
 
-    accel_chk = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import importlib.util as u\n"
-            "st = {k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}\n"
-            "try:\n"
-            "    from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
-            "    st['triton_conv1d'] = 'ok' if _tc() else 'skip'\n"
-            "except Exception:\n"
-            "    st['triton_conv1d'] = 'skip'\n"
-            "print('[Accel]', st)\n",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    print(accel_chk.stdout.strip() or accel_chk.stderr[:200], flush=True)
+    if triton_conv1d_ok:
+        importlib.invalidate_caches()
+        st = {
+            k: ("ok" if importlib.util.find_spec(k) else "skip")
+            for k in ("fla", "liger_kernel", "causal_conv1d", "flashinfer")
+        }
+        st["triton_conv1d"] = "ok"
+        print("[Accel]", st, flush=True)
+    else:
+        accel_chk = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import importlib.util as u\n"
+                "st = {k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}\n"
+                "try:\n"
+                "    from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
+                "    st['triton_conv1d'] = 'ok' if _tc() else 'skip'\n"
+                "except Exception:\n"
+                "    st['triton_conv1d'] = 'skip'\n"
+                "print('[Accel]', st)\n",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        print(accel_chk.stdout.strip() or accel_chk.stderr[:200], flush=True)
 
     if any(p.lower() == "nltk" for p in merged_pkgs):
         subprocess.run(
@@ -920,6 +1213,8 @@ def run_colab_launcher(
     skip_resume_exts: Sequence[str] = (".log", ".md", ".pt"),
     skip_resume_names: Sequence[str] = (),
     auto_unassign: bool = True,
+    early_prefetch_model: bool = True,
+    triton_cache_sync: bool = True,
 ) -> int:
     """Execute the full managed Colab run lifecycle after the slim stub extracts the bundle."""
     _ = bundle_name
@@ -944,24 +1239,51 @@ def run_colab_launcher(
         client_secret=oauth["client_secret"],
         refresh_token=oauth["refresh_token"],
     )
-    install_runtime_deps(
-        work_root=wroot,
-        drive=drive,
-        project=proj,
-        pip_pkgs=pip_pkgs,
-        extra_setup_py=extra_setup_py,
-    )
-    preflight_check_imports(wroot / proj)
 
-    run_id, run_remote_fid, out_dir, uploaded_sig = resume_from_drive(
-        drive,
-        project=proj,
-        run_prefix=prefix,
-        force_new_run=bool(force_new_run),
-        work_root=wroot,
-        skip_resume_exts=skip_resume_exts,
-        skip_resume_names=skip_resume_names,
+    want_triton_sync = (
+        bool(triton_cache_sync)
+        and os.environ.get("VR_TRITON_CACHE_SYNC", "1").strip() != "0"
     )
+    triton_cache_meta: dict[str, Any] | None = None
+    early_pf: tuple[threading.Thread, threading.Event] | None = None
+    if early_prefetch_model:
+        early_pf = _start_early_model_prefetch(model_id)
+
+    try:
+        if want_triton_sync and importlib.util.find_spec("triton") is not None:
+            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
+
+        install_runtime_deps(
+            work_root=wroot,
+            drive=drive,
+            project=proj,
+            pip_pkgs=pip_pkgs,
+            extra_setup_py=extra_setup_py,
+        )
+
+        if early_prefetch_model and early_pf is None:
+            importlib.invalidate_caches()
+            early_pf = _start_early_model_prefetch(model_id)
+        if want_triton_sync and triton_cache_meta is None:
+            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
+
+        preflight_check_imports(wroot / proj)
+
+        run_id, run_remote_fid, out_dir, uploaded_sig = resume_from_drive(
+            drive,
+            project=proj,
+            run_prefix=prefix,
+            force_new_run=bool(force_new_run),
+            work_root=wroot,
+            skip_resume_exts=skip_resume_exts,
+            skip_resume_names=skip_resume_names,
+        )
+    except BaseException:
+        if early_pf is not None:
+            pf_thr, pf_cancel = early_pf
+            pf_cancel.set()
+            pf_thr.join(timeout=5.0)
+        raise
 
     syncer = DriveSyncThread(
         drive,
@@ -1020,6 +1342,8 @@ def run_colab_launcher(
     except KeyboardInterrupt:
         user_stopped = True
         print("\n[Colab] Interrupted by user — terminating entire worker process group cleanly...", flush=True)
+        if early_pf is not None:
+            early_pf[1].set()
         if proc is not None and proc.poll() is None:
             try:
                 os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
@@ -1033,8 +1357,14 @@ def run_colab_launcher(
         print("[Colab] Worker tree cleaned — flushing Drive uploads and KEEPING runtime alive.", flush=True)
         return 130
     finally:
+        if early_pf is not None:
+            pf_thr, pf_cancel = early_pf
+            pf_cancel.set()
+            pf_thr.join(timeout=5.0)
         syncer.stop_and_flush()
         print(f"[Drive] Final sync complete -> gdrive:{proj}/runs/{run_id}", flush=True)
+        if triton_cache_meta is not None and not user_stopped:
+            _save_triton_cache(drive, proj, wroot, triton_cache_meta)
         if auto_unassign and not user_stopped:
             print("[Colab] Auto-unassigning runtime cleanly...", flush=True)
             sync_fn = getattr(os, "sync", None)
