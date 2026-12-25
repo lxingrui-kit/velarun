@@ -214,15 +214,31 @@ class DirStoreClient:
             raise
 
     @staticmethod
-    def _atomic_copy_file(src: str, dst: str) -> None:
+    def _atomic_copy_file(src: str, dst: str, *, compute_sha256: bool = False) -> str:
         parent = os.path.dirname(os.path.abspath(dst))
         os.makedirs(parent, exist_ok=True)
         tmp = os.path.join(
             parent, f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}"
         )
+        h = hashlib.sha256() if compute_sha256 else None
         try:
-            shutil.copyfile(src, tmp)
+            st_src = os.stat(src)
+            if h is not None:
+                with open(src, "rb") as rfh, open(tmp, "wb") as wfh:
+                    while True:
+                        chunk = rfh.read(1 << 20)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+                        wfh.write(chunk)
+            else:
+                shutil.copyfile(src, tmp)
+            try:
+                os.utime(tmp, ns=(st_src.st_atime_ns, st_src.st_mtime_ns))
+            except OSError:
+                pass
             os.replace(tmp, dst)
+            return h.hexdigest() if h is not None else ""
         except Exception:
             try:
                 os.remove(tmp)
@@ -241,15 +257,36 @@ class DirStoreClient:
     def upload_file(self, Filename: str, Bucket: str, Key: str) -> None:
         dst = self._path(Key)
         try:
-            if (
-                os.path.isfile(dst)
-                and os.path.getsize(dst) == os.path.getsize(Filename)
-                and self._sha256(dst) == self._sha256(Filename)
-            ):
-                return
+            if os.path.isfile(dst):
+                st_src = os.stat(Filename)
+                st_dst = os.stat(dst)
+                if st_dst.st_size == st_src.st_size:
+                    if st_dst.st_mtime_ns == st_src.st_mtime_ns:
+                        return
+                    # Avoid reading multi-GB files back over FUSE when only mtime differs
+                    if st_src.st_size <= (64 * 1024 * 1024) and self._sha256(dst) == self._sha256(Filename):
+                        return
         except OSError:
             pass
         self._atomic_copy_file(Filename, dst)
+
+    def upload_file_and_sha256(self, Filename: str, Bucket: str, Key: str) -> str:
+        """Upload `Filename` to `Key` and return its SHA-256 without reading multi-GB files twice."""
+        dst = self._path(Key)
+        try:
+            if os.path.isfile(dst):
+                st_src = os.stat(Filename)
+                st_dst = os.stat(dst)
+                if st_dst.st_size == st_src.st_size:
+                    if st_dst.st_mtime_ns == st_src.st_mtime_ns:
+                        return self._sha256(Filename) if st_src.st_size <= (64 * 1024 * 1024) else ""
+                    if st_src.st_size <= (64 * 1024 * 1024):
+                        src_sha = self._sha256(Filename)
+                        if self._sha256(dst) == src_sha:
+                            return src_sha
+        except OSError:
+            pass
+        return self._atomic_copy_file(Filename, dst, compute_sha256=True)
 
     def download_file(self, Bucket: str, Key: str, Filename: str) -> None:
         src = self._path(Key)
@@ -886,10 +923,13 @@ class DualTrackSync:
             full = p if os.path.isabs(p) else os.path.join(self.root, p)
             if os.path.realpath(full).startswith(os.path.realpath(git_dir)):
                 cands.add(full)
+        existing_locks = [p for p in sorted(cands) if os.path.isfile(p)]
+        if not existing_locks:
+            return []
         no_live_git = self._repo_git_processes_alive() is False
         removed: list[str] = []
         now = time.time()
-        for lock_file in sorted(cands):
+        for lock_file in existing_locks:
             try:
                 if not os.path.isfile(lock_file):
                     continue
@@ -1405,29 +1445,47 @@ class DualTrackSync:
             key = run_base + rel
             try:
                 size = os.path.getsize(path)
-                sha = self._sha256_file(path) if self.cfg.cross_run_dedup else ""
-                if not force and manifest is not None:
-                    reused = self._remote_file_matches(wclient, bucket, rel, size, sha, manifest.get(rel))
+                sha = ""
+                prev_entry = manifest.get(rel) if manifest is not None else None
+                # Skip expensive full-file SHA-256 on force=True or when prev_entry size mismatches!
+                if (
+                    not force
+                    and self.cfg.cross_run_dedup
+                    and isinstance(prev_entry, dict)
+                    and prev_entry.get("size") == size
+                ):
+                    sha = self._sha256_file(path)
+                    reused = self._remote_file_matches(wclient, bucket, rel, size, sha, prev_entry)
                     if reused is not None:
                         with lock:
                             stat["skip"] += 1
                             entries[rel] = reused
                         return
                 remote_size = remote.get(rel) if remote is not None else None
-                if remote is None:
+                if remote is None and not force:
                     try:
                         remote_size = wclient.head_object(Bucket=bucket, Key=key)["ContentLength"]
                     except Exception:
                         remote_size = None
                 if not force and remote_size == size:
                     entry: dict = {"run": rid, "size": size}
-                    if sha:
-                        entry["sha256"] = sha
+                    existing_sha = sha or (
+                        str(prev_entry.get("sha256") or "")
+                        if isinstance(prev_entry, dict) and prev_entry.get("size") == size
+                        else ""
+                    )
+                    if existing_sha:
+                        entry["sha256"] = existing_sha
                     with lock:
                         stat["skip"] += 1
                         entries[rel] = entry
                     return
-                wclient.upload_file(path, bucket, key)
+                if (not force) and latest and self.cfg.cross_run_dedup and not sha and hasattr(wclient, "upload_file_and_sha256"):
+                    sha = str(wclient.upload_file_and_sha256(path, bucket, key) or "")
+                else:
+                    wclient.upload_file(path, bucket, key)
+                    if (not force) and latest and self.cfg.cross_run_dedup and not sha:
+                        sha = self._sha256_file(path)
                 entry = {"run": rid, "size": size}
                 if sha:
                     entry["sha256"] = sha
@@ -1720,6 +1778,7 @@ class DualTrackSync:
         self,
         *,
         dirs: list[str] | None = None,
+        files: list[str] | None = None,
         run_id: str | None = None,
         run_dir: str | None = None,
         partial_run_prefix: str | None = None,
@@ -1727,16 +1786,31 @@ class DualTrackSync:
         if_changed_stamp: str | None = None,
         git: bool = True,
         store: bool = True,
+        force: bool = False,
         stage: str | None = None,
     ) -> int:
         """Push `*.partial.jsonl` eval checkpoints for seamless cross-machine/deadline handoff."""
         rid = run_id or self.run_id()
-        found = self.collect_handoff_partials(
-            dirs=dirs,
-            run_dir=run_dir,
-            partial_run_prefix=partial_run_prefix,
-            include_completed=include_completed,
-        )
+        if files is not None:
+            found = []
+            for fp in files:
+                full = fp if os.path.isabs(fp) else os.path.join(self.root, fp)
+                if not os.path.isfile(full):
+                    continue
+                try:
+                    rel = os.path.relpath(full, self.root).replace("\\", "/")
+                except ValueError:
+                    continue
+                if not rel.startswith("..") and not self._is_excluded(rel):
+                    found.append(rel)
+            found = sorted(set(found))
+        else:
+            found = self.collect_handoff_partials(
+                dirs=dirs,
+                run_dir=run_dir,
+                partial_run_prefix=partial_run_prefix,
+                include_completed=include_completed,
+            )
         if not found:
             print("[sync] no *.partial.jsonl checkpoints found", flush=True)
             return 0
@@ -1757,7 +1831,7 @@ class DualTrackSync:
                 pass
         ok = True
         if store and self.store_configured(write=True):
-            failed = self.upload_files(self.client(), self.store_bucket(), found, rid, latest=True, force=True)
+            failed = self.upload_files(self.client(), self.store_bucket(), found, rid, latest=True, force=bool(force))
             ok = ok and (failed == 0)
         if git:
             ok = self.git_push(found, rid, stage or "partial-handoff") and ok

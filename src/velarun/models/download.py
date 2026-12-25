@@ -113,19 +113,47 @@ def is_cloud_fail_fast_slow(override: bool | None = None) -> bool:
         return True
     if raw in ("0", "false", "no"):
         return False
+    in_colab = False
+    try:
+        from velarun.host.detector import is_colab
+
+        in_colab = bool(is_colab())
+    except Exception:
+        in_colab = False
     return bool(
-        os.environ.get("VAST_CONTAINERLABEL")
+        in_colab
+        or os.environ.get("VAST_CONTAINERLABEL")
         or os.environ.get("RUNPOD_POD_ID")
         or os.environ.get("IS_VAST", "").strip() == "1"
     )
 
 
+def _hf_token() -> str:
+    tok = (os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or "").strip()
+    if tok:
+        return tok
+    base = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
+    tp = os.path.join(base, "token")
+    try:
+        if os.path.isfile(tp):
+            with open(tp, encoding="utf-8", errors="ignore") as fh:
+                return fh.read().strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _hf_auth_headers(extra: Mapping[str, str] | None = None) -> dict[str, str]:
+    hdrs: dict[str, str] = dict(extra) if extra else {}
+    tok = _hf_token()
+    if tok:
+        hdrs.setdefault("Authorization", f"Bearer {tok}")
+    return hdrs
+
+
 def has_hf_token() -> bool:
     """Return True if a HuggingFace token is configured via env or local cache."""
-    if os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN"):
-        return True
-    base = os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface")
-    return os.path.exists(os.path.join(base, "token"))
+    return bool(_hf_token())
 
 
 def repo_candidates(
@@ -219,7 +247,8 @@ def cached_snapshot(repo: str) -> str | None:
 def _repo_weight_files(endpoint: str, repo: str, *, io_timeout_s: float = IO_TIMEOUT_S) -> list[str]:
     url = f"{endpoint}/api/models/{repo}"
     try:
-        with urllib.request.urlopen(url, timeout=io_timeout_s) as resp:
+        req = urllib.request.Request(url, headers=_hf_auth_headers())
+        with urllib.request.urlopen(req, timeout=io_timeout_s) as resp:
             info = json.loads(resp.read().decode("utf-8"))
         names = [str(f.get("rfilename", "")) for f in (info.get("siblings") or [])]
         return [n for n in names if n.endswith((".safetensors", ".bin", ".pt"))]
@@ -239,7 +268,7 @@ def _speed_bps(
     if not names:
         return 0.0
     url = f"{endpoint}/{repo}/resolve/main/{names[0]}"
-    req = urllib.request.Request(url, headers={"Range": f"bytes=0-{want - 1}"})
+    req = urllib.request.Request(url, headers=_hf_auth_headers({"Range": f"bytes=0-{want - 1}"}))
     got, t0 = 0, time.time()
     with urllib.request.urlopen(req, timeout=io_timeout_s) as resp:
         while got < want:
@@ -306,6 +335,15 @@ def _module_available(name: str) -> bool:
         return False
 
 
+def _hf_xet_high_perf_supported() -> bool:
+    try:
+        from huggingface_hub import constants as hf_const  # type: ignore[import-not-found]
+
+        return hasattr(hf_const, "HF_XET_HIGH_PERFORMANCE")
+    except Exception:
+        return False
+
+
 def build_download_env(
     endpoint: str,
     *,
@@ -332,8 +370,13 @@ def build_download_env(
         proto = "xet"
         return env, proto
 
+    # Avoid emitting deprecated HF_HUB_ENABLE_HF_TRANSFER=1 FutureWarning when modern huggingface_hub
+    # already supports HF_XET_HIGH_PERFORMANCE (unless caller explicitly forced use_hf_transfer=True).
+    xet_env_supported = _hf_xet_high_perf_supported()
     if use_hf_transfer is not None:
         want_transfer = bool(use_hf_transfer)
+    elif xet_env_supported:
+        want_transfer = False
     else:
         want_transfer = _env_any("VR_HF_TRANSFER", default="1").lower() not in (
             "0", "false", "no",
@@ -353,6 +396,20 @@ def build_download_env(
             env.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
         proto = "http"
     return env, proto
+
+
+def _proc_io_write_bytes(pid: int) -> int | None:
+    """O(1) Linux `/proc/<pid>/io` `write_bytes` probe avoiding slow `os.walk(xet_dir)`."""
+    if os.name == "nt" or pid <= 0:
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/io", encoding="utf-8", errors="ignore") as fh:
+            for ln in fh:
+                if ln.startswith("write_bytes:"):
+                    return int(ln.split(":", 1)[1].strip())
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 def _dir_bytes(path: str) -> int:
@@ -422,7 +479,13 @@ def download_source(
     hub = hub_repo_dir(repo)
     xet_dir = "" if xet_off else xet_cache_dir()
     init_hub = last_hub = _dir_bytes(hub)
-    init_xet = last_xet = (_dir_bytes(xet_dir) if (xet_dir and os.path.isdir(xet_dir)) else 0)
+    init_io = _proc_io_write_bytes(getattr(proc, "pid", 0))
+    use_proc_io = init_io is not None
+    init_xet = last_xet = (
+        int(init_io)
+        if use_proc_io and init_io is not None
+        else (_dir_bytes(xet_dir) if (xet_dir and os.path.isdir(xet_dir)) else 0)
+    )
     t_start = moved = last_hb = win_t = time.time()
     win_bytes = init_hub + init_xet
     out = err = ""
@@ -439,7 +502,11 @@ def download_source(
                 raise RuntimeError(f"{endpoint} download cancelled")
             now_t = time.time()
             now_hub = _dir_bytes(hub)
-            now_xet = _dir_bytes(xet_dir) if (xet_dir and os.path.isdir(xet_dir)) else 0
+            if use_proc_io:
+                io_b = _proc_io_write_bytes(getattr(proc, "pid", 0))
+                now_xet = int(io_b) if io_b is not None else last_xet
+            else:
+                now_xet = _dir_bytes(xet_dir) if (xet_dir and os.path.isdir(xet_dir)) else 0
             if now_hub > last_hub or now_xet > last_xet:
                 last_hub = max(last_hub, now_hub)
                 last_xet = max(last_xet, now_xet)
@@ -671,7 +738,8 @@ def _repo_total_bytes_from_endpoint(endpoint: str, repo: str, timeout: float) ->
 
     url = f"{endpoint.rstrip('/')}/api/models/{repo}?blobs=true"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        req = urllib.request.Request(url, headers=_hf_auth_headers())
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             info = json.loads(resp.read().decode("utf-8"))
         total = 0
         for f in (info.get("siblings") or []):

@@ -15,6 +15,7 @@ import time
 from typing import Any, Callable
 
 from velarun.logging import runlog
+from velarun.scheduler import _nvml
 from velarun.scheduler.budget import (
     DEADLINE_EXIT_CODE,
     EtaOverrunGuard,
@@ -22,6 +23,7 @@ from velarun.scheduler.budget import (
     parse_step_hb,
     should_stop_for_deadline,
 )
+from velarun.worker import ipc_schema
 
 OOM_PAT = re.compile(
     r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDA error: out of memory",
@@ -82,8 +84,15 @@ def is_oom_log(log_text: str) -> bool:
     return bool(OOM_PAT.search(log_text or ""))
 
 
+_UUID_TO_IDX_CACHE: dict[str, int] | None = None
+_UUID_CACHE_LOCK = threading.Lock()
+
+
 def gpus() -> list[tuple[int, str, float]]:
     """Return `[(gpu_idx, gpu_name, total_vram_gb), ...]` respecting `CUDA_VISIBLE_DEVICES`."""
+    nv = _nvml.nvml_gpus()
+    if nv is not None:
+        return nv
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,name,memory.total", "--format=csv,noheader,nounits"],
@@ -115,7 +124,10 @@ def gpus() -> list[tuple[int, str, float]]:
 
 
 def gpu_used() -> dict[int, float]:
-    """Return `{gpu_idx: used_vram_gb}` via `nvidia-smi`."""
+    """Return `{gpu_idx: used_vram_gb}` via zero-fork ctypes NVML (falling back to `nvidia-smi`)."""
+    nv = _nvml.nvml_gpu_used()
+    if nv is not None:
+        return nv
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,memory.used", "--format=csv,noheader,nounits"],
@@ -142,7 +154,10 @@ def gpu_total() -> dict[int, float]:
 
 
 def gpu_util() -> dict[int, float]:
-    """Return `{gpu_idx: sm_util_pct}` via `nvidia-smi`."""
+    """Return `{gpu_idx: sm_util_pct}` via zero-fork ctypes NVML (falling back to `nvidia-smi`)."""
+    nv = _nvml.nvml_gpu_util()
+    if nv is not None:
+        return nv
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,utilization.gpu", "--format=csv,noheader,nounits"],
@@ -165,7 +180,10 @@ def gpu_util() -> dict[int, float]:
 
 
 def gpu_metrics() -> dict[int, dict[str, float]]:
-    """Return `{gpu_idx: {used_gb, total_gb, gpu_util_pct, mem_util_pct, power_w}}` in one `nvidia-smi` call."""
+    """Return `{gpu_idx: {used_gb, total_gb, gpu_util_pct, mem_util_pct, power_w}}` via NVML or `nvidia-smi`."""
+    nv = _nvml.nvml_gpu_metrics()
+    if nv is not None:
+        return nv
     try:
         out = subprocess.run(
             [
@@ -209,6 +227,10 @@ def gpu_metrics() -> dict[int, dict[str, float]]:
 
 
 def _gpu_uuid_to_index() -> dict[str, int]:
+    global _UUID_TO_IDX_CACHE
+    with _UUID_CACHE_LOCK:
+        if _UUID_TO_IDX_CACHE is not None:
+            return dict(_UUID_TO_IDX_CACHE)
     try:
         out = subprocess.run(
             ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
@@ -227,11 +249,17 @@ def _gpu_uuid_to_index() -> dict[str, int]:
                 res[parts[1]] = int(parts[0])
             except ValueError:
                 continue
+    if res:
+        with _UUID_CACHE_LOCK:
+            _UUID_TO_IDX_CACHE = dict(res)
     return res
 
 
 def smi_apps() -> dict[int, tuple[int, float]]:
-    """Return `{pid: (gpu_idx, used_vram_gb)}` via `nvidia-smi --query-compute-apps`."""
+    """Return `{pid: (gpu_idx, used_vram_gb)}` via NVML (falling back to `nvidia-smi --query-compute-apps`)."""
+    nv = _nvml.nvml_smi_apps()
+    if nv is not None:
+        return nv
     uuid_map = _gpu_uuid_to_index()
     try:
         out = subprocess.run(
@@ -461,12 +489,22 @@ def dynamic_vram_reserve_gb(
     frac: float = 0.03,
     floor_gb: float = 0.0,
     explicit_gb: float | None = None,
+    platform_floor: bool = False,
 ) -> float:
-    """Compute GPU VRAM reserve dynamically from live remaining/total GiB (zero hardcoded floor by default)."""
+    """Compute GPU VRAM reserve dynamically from live remaining/total GiB with OS-aware safety floor."""
     if explicit_gb is not None:
         return round(max(0.0, float(explicit_gb)), 2)
-    val = max(0.0, float(total_or_free_gb)) * max(0.0, float(frac))
-    return round(max(float(floor_gb), val), 2)
+    tot = max(0.0, float(total_or_free_gb))
+    eff_floor = float(floor_gb)
+    if platform_floor and tot > 0.0:
+        if os.name == "nt":
+            # Windows WDDM reserves dedicated VRAM for desktop compositor & prevents silent PCIe RAM spill
+            eff_floor = max(eff_floor, min(1.4, tot * 0.14))
+        elif tot >= 12.0:
+            # Linux cloud GPU safety margin (e.g. ~1.35 GiB on 22.5 GiB L4, ~2.4 GiB on 40 GiB A100)
+            eff_floor = max(eff_floor, min(tot * 0.10, max(1.25, tot * 0.06)))
+    val = tot * max(0.0, float(frac))
+    return round(max(eff_floor, val), 2)
 
 
 def dynamic_ram_reserve_gb(
@@ -505,6 +543,7 @@ class EvalBatchController:
         max_bs: int = 0,
         min_bs: int = 1,
     ) -> None:
+        self._lock = threading.RLock()
         self.job_name = str(job_name)
         self.initial_bs = max(int(min_bs), int(initial_bs))
         self.cur_bs = self.initial_bs
@@ -531,6 +570,8 @@ class EvalBatchController:
         self.phase_solo_ooms: int = 0
         self.pending_target: int | None = None
         self.pending_seq: int = 0
+        self._pending_is_downshift: bool = False
+        self.last_ctrl_alert: str = ""
         self.seq: int = 0
         self.step_count: int = 0
         self.gpu_steps: int = 0
@@ -540,6 +581,7 @@ class EvalBatchController:
         self._hb_base_done: dict[str, int] = {}
         self.last_phase: str = ""
         self.last_spd_s: float | None = None
+        self.last_tokens_per_sec: float = 0.0
         self.last_change_ts: float = time.time()
         self.peak_live_bs: int = 0
         self.live_bs_reported: bool = False
@@ -548,9 +590,13 @@ class EvalBatchController:
         self.peak_active_tokens: int = 0
         self.token_budget_pauses: int = 0
         self.watermark_pauses: int = 0
+        self.torch_reserved_gb: float = 0.0
+        self.torch_allocated_gb: float = 0.0
+        self.dxgi_nonlocal_gb: float = 0.0
         self.bs_vram_samples: list[tuple[int, float]] = []
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
+        self.bs_tps_samples: dict[int, float] = {}
         self.min_vram_gb: float = 0.0
 
         self.sched_pid: int = os.getpid()
@@ -563,118 +609,145 @@ class EvalBatchController:
         self.ack_path = self.ctrl_path + ".ack"
         self._write_ctrl(self.cur_bs, reason="init")
 
-    def _write_ctrl(self, target_bs: int, *, reason: str = "", allow_reprobe: bool = False) -> None:
-        self.seq += 1
-        payload = {
-            "job": self.job_name,
-            "seq": self.seq,
-            "target_bs": int(target_bs),
-            "batch_size": int(target_bs),
-            "allow_reprobe": bool(allow_reprobe),
-            "reason": str(reason),
-            "scheduler_pid": self.sched_pid,
-            "token": self.sched_token,
-            "ts": time.time(),
-        }
-        tmp = f"{self.ctrl_path}.tmp.{os.getpid()}"
-        try:
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh)
-            os.replace(tmp, self.ctrl_path)
-        except OSError:
-            pass
+    def _write_ctrl(
+        self,
+        target_bs: int,
+        *,
+        reason: str = "",
+        allow_reprobe: bool = False,
+        allow_downshift: bool = True,
+    ) -> None:
+        with self._lock:
+            self.seq += 1
+            payload = ipc_schema.build_ctrl_msg(
+                job=self.job_name,
+                seq=self.seq,
+                target_bs=int(target_bs),
+                reason=str(reason),
+                allow_reprobe=bool(allow_reprobe),
+                allow_downshift=bool(allow_downshift),
+                scheduler_pid=self.sched_pid,
+                token=self.sched_token,
+            )
+            tmp = f"{self.ctrl_path}.tmp.{os.getpid()}.{threading.get_ident()}"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh)
+                os.replace(tmp, self.ctrl_path)
+            except OSError:
+                pass
 
-    def request_bs(self, target_bs: int, *, reason: str = "upshift", allow_reprobe: bool = False) -> int:
-        t = max(self.min_bs, int(target_bs))
-        if self.max_bs > 0:
-            t = min(self.max_bs, t)
-        if self.oom_cap_bs is not None and not allow_reprobe:
-            t = min(t, max(self.min_bs, self.oom_cap_bs - 1))
-        if t == self.cur_bs and self.pending_target is None:
-            return self.cur_bs
-        self.pending_target = t
-        self._write_ctrl(t, reason=reason, allow_reprobe=allow_reprobe)
-        self.pending_seq = self.seq
-        self.last_change_ts = time.time()
-        return t
+    def request_bs(
+        self,
+        target_bs: int,
+        *,
+        reason: str = "upshift",
+        allow_reprobe: bool = False,
+        allow_downshift: bool = True,
+    ) -> int:
+        with self._lock:
+            t = max(self.min_bs, int(target_bs))
+            if self.max_bs > 0:
+                t = min(self.max_bs, t)
+            if self.oom_cap_bs is not None and not allow_reprobe:
+                t = min(t, max(self.min_bs, self.oom_cap_bs - 1))
+            if t == self.cur_bs and self.pending_target is None:
+                return self.cur_bs
+            self._pending_is_downshift = t < self.cur_bs
+            self.pending_target = t
+            self._write_ctrl(
+                t,
+                reason=reason,
+                allow_reprobe=allow_reprobe,
+                allow_downshift=allow_downshift,
+            )
+            self.pending_seq = self.seq
+            self.last_change_ts = time.time()
+            return t
 
     def _reset_phase_metrics(self, *, clear_oom: bool = True, reset_steps: bool = False) -> None:
-        self.bs_vram_samples.clear()
-        self.bs_peak_vram.clear()
-        self.bs_spd_samples.clear()
-        self.phase_solo_ooms = 0
-        self.peak_live_bs = 0
-        self.live_bs_reported = False
-        self.last_total_items = 0
-        self.last_active_tokens = 0
-        self.token_budget_pauses = 0
-        self.watermark_pauses = 0
-        self.gpu_steps = 0
-        self._last_ack_step = 0
-        if reset_steps:
-            self.step_count = 0
-            self.pending_target = None
-        if clear_oom and self.oom_cap_bs is not None:
-            self.clear_oom_cap()
+        with self._lock:
+            self.bs_vram_samples.clear()
+            self.bs_peak_vram.clear()
+            self.bs_spd_samples.clear()
+            self.bs_tps_samples.clear()
+            self.last_tokens_per_sec = 0.0
+            self.phase_solo_ooms = 0
+            self.peak_live_bs = 0
+            self.live_bs_reported = False
+            self.last_total_items = 0
+            self.last_active_tokens = 0
+            self.token_budget_pauses = 0
+            self.watermark_pauses = 0
+            self.gpu_steps = 0
+            self._last_ack_step = 0
+            if reset_steps:
+                self.step_count = 0
+                self.pending_target = None
+                self._pending_is_downshift = False
+            if clear_oom and self.oom_cap_bs is not None:
+                self.clear_oom_cap()
 
     def observe_heartbeat(self, hb: dict) -> None:
         """Update controller state from parsed `[step-hb]` stdout telemetry."""
-        phase = str(hb.get("phase") or "")
-        has_bs = "bs" in hb and int(hb.get("bs") or 0) > 0
-        ack_active = os.path.isfile(self.ack_path)
-        # Outer resumable progress heartbeats (e.g. `gate8_olmo_micro` with no `bs=`) interleave with
-        # inner GPU batch phases (`g3micro_fused_short`). When `ack.json` is active, never let a non-bs
-        # outer heartbeat clobber `last_phase`, wipe VRAM/OOM telemetry, or spoof `gpu_steps` from disk resume!
-        if ack_active and not has_bs and self.last_phase and phase and phase != self.last_phase:
-            return
+        with self._lock:
+            phase = str(hb.get("phase") or "")
+            has_bs = "bs" in hb and int(hb.get("bs") or 0) > 0
+            ack_active = os.path.isfile(self.ack_path)
+            # Outer resumable progress heartbeats (e.g. `gate8_olmo_micro` with no `bs=`) interleave with
+            # inner GPU batch phases (`g3micro_fused_short`). When `ack.json` is active, never let a non-bs
+            # outer heartbeat clobber `last_phase`, wipe VRAM/OOM telemetry, or spoof `gpu_steps` from disk resume!
+            if ack_active and not has_bs and self.last_phase and phase and phase != self.last_phase:
+                return
 
-        if phase and self.last_phase and phase != self.last_phase:
-            clear_oom = bool(self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase))
-            self._reset_phase_metrics(clear_oom=clear_oom, reset_steps=False)
-        if phase:
-            self.last_phase = phase
-        done = int(hb.get("done") or 0)
-        total = int(hb.get("total") or 0)
-        spd = float(hb.get("spd_s") or 0.0) if "spd_s" in hb else 0.0
-        phase_key = phase or self.last_phase or "_"
-        if phase_key not in self._hb_base_done:
-            # First heartbeat in a phase with spd==0.0 is typically a disk-resume snapshot, not a GPU step.
-            self._hb_base_done[phase_key] = done if (spd <= 0.0 and not has_bs) else 0
-        base_done = self._hb_base_done.get(phase_key, 0)
-        real_done = max(0, done - base_done)
-        if total > 0 and (has_bs or not ack_active):
-            self.last_total_items = max(self.last_total_items, total)
-        if real_done > 0 and (spd > 0.0 or has_bs):
-            if done > self.step_count:
+            if phase and self.last_phase and phase != self.last_phase:
+                clear_oom = bool(self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase))
+                self._reset_phase_metrics(clear_oom=clear_oom, reset_steps=False)
+            if phase:
+                self.last_phase = phase
+            done = int(hb.get("done") or 0)
+            total = int(hb.get("total") or 0)
+            spd = float(hb.get("spd_s") or 0.0) if "spd_s" in hb else 0.0
+            phase_key = phase or self.last_phase or "_"
+            if phase_key not in self._hb_base_done:
+                # First heartbeat in a phase with spd==0.0 is typically a disk-resume snapshot, not a GPU step.
+                self._hb_base_done[phase_key] = done if (spd <= 0.0 and not has_bs) else 0
+            base_done = self._hb_base_done.get(phase_key, 0)
+            real_done = max(0, done - base_done)
+            if total > 0 and (has_bs or not ack_active):
+                self.last_total_items = max(self.last_total_items, total)
+            if real_done > 0 and (spd > 0.0 or has_bs):
+                if done > self.step_count:
+                    self.step_count = done
+                if real_done > self.gpu_steps:
+                    self.gpu_steps = real_done
+            elif not ack_active and done > self.step_count and spd > 0.0:
                 self.step_count = done
-            if real_done > self.gpu_steps:
-                self.gpu_steps = real_done
-        elif not ack_active and done > self.step_count and spd > 0.0:
-            self.step_count = done
-            self.gpu_steps = max(self.gpu_steps, real_done)
+                self.gpu_steps = max(self.gpu_steps, real_done)
 
-        if has_bs:
-            bs = int(hb["bs"])
-            self.peak_live_bs = max(self.peak_live_bs, bs)
-            if not ack_active:
-                self.cur_bs = bs
-            if self.pending_target is not None and bs == self.pending_target:
-                self.pending_target = None
-            if bs > self.proven_safe_bs and real_done >= 1:
-                self.proven_safe_bs = bs
-        if spd > 0.0 and (has_bs or not ack_active):
-            self.last_spd_s = spd
-            # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
-            # overwrite steady-state per-bs throughput and falsely trip saturation.
-            is_partial_tail = (
-                total > 0
-                and done == total
-                and self.cur_bs > 1
-                and total > self.cur_bs
-                and (total % self.cur_bs) != 0
-            )
-            if not is_partial_tail or self.cur_bs not in self.bs_spd_samples:
-                self.bs_spd_samples[self.cur_bs] = spd
+            if has_bs:
+                bs = int(hb["bs"])
+                self.peak_live_bs = max(self.peak_live_bs, bs)
+                if not ack_active:
+                    self.cur_bs = bs
+                if self.pending_target is not None and bs == self.pending_target:
+                    self.pending_target = None
+                    self._pending_is_downshift = False
+                if bs > self.proven_safe_bs and real_done >= 1:
+                    self.proven_safe_bs = bs
+            if spd > 0.0 and (has_bs or not ack_active):
+                self.last_spd_s = spd
+                # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
+                # overwrite steady-state per-bs throughput and falsely trip saturation.
+                is_partial_tail = (
+                    total > 0
+                    and done == total
+                    and self.cur_bs > 1
+                    and total > self.cur_bs
+                    and (total % self.cur_bs) != 0
+                )
+                if not is_partial_tail or self.cur_bs not in self.bs_spd_samples:
+                    self.bs_spd_samples[self.cur_bs] = spd
 
     def poll_ack(self, *, lanes_on_card: int = 1, free_gb: float = 0.0) -> dict | None:
         """Read worker ack JSON (supporting both canonical `active_bs`/`oom_bs` and `batch_size`/`oom_ceiling`)."""
@@ -682,114 +755,167 @@ class EvalBatchController:
             return None
         try:
             with open(self.ack_path, encoding="utf-8") as fh:
-                ack = json.load(fh)
+                raw_ack = json.load(fh)
         except (OSError, ValueError):
             return None
-        if not isinstance(ack, dict):
+        if not isinstance(raw_ack, dict):
+            return None
+        parsed = ipc_schema.parse_ack_msg(raw_ack)
+        if parsed is None:
             return None
 
-        ack_cid = str(ack.get("client_id") or "")
-        if ack_cid:
-            if self.client_id and ack_cid != self.client_id:
-                self.client_gen += 1
-                self._reset_phase_metrics(clear_oom=True, reset_steps=True)
-                self.max_bs = self._sched_max_bs
-                self.oom_count = 0
-                self.solo_ooms = 0
-                self._hb_base_done.clear()
-                self.last_phase = ""
-                new_init = int(ack.get("initial_batch_size") or ack.get("active_bs") or ack.get("batch_size") or self.min_bs)
-                self.initial_bs = max(self.min_bs, new_init)
-                self.proven_safe_bs = max(self.min_bs, new_init)
-            self.client_id = ack_cid
+        with self._lock:
+            ack_cid = str(parsed.get("client_id") or "")
+            if ack_cid:
+                if self.client_id and ack_cid != self.client_id:
+                    self.client_gen += 1
+                    self._reset_phase_metrics(clear_oom=True, reset_steps=True)
+                    self.max_bs = self._sched_max_bs
+                    self.oom_count = 0
+                    self.solo_ooms = 0
+                    self.min_vram_gb = 0.0
+                    self.torch_reserved_gb = 0.0
+                    self.torch_allocated_gb = 0.0
+                    self.dxgi_nonlocal_gb = 0.0
+                    self._hb_base_done.clear()
+                    self.last_phase = ""
+                    new_init = int(
+                        parsed.get("initial_batch_size")
+                        or parsed.get("active_bs")
+                        or parsed.get("batch_size")
+                        or self.min_bs
+                    )
+                    self.initial_bs = max(self.min_bs, new_init)
+                    self.proven_safe_bs = max(self.min_bs, new_init)
+                self.client_id = ack_cid
 
-        phase = str(ack.get("phase") or "")
-        if phase and self.last_phase and phase != self.last_phase:
-            self._reset_phase_metrics(clear_oom=True, reset_steps=False)
-            self.pending_target = None
-        if phase:
-            self.last_phase = phase
-        oom_val = ack.get("oom_bs") if ack.get("oom_bs") is not None else ack.get("oom_ceiling")
-        ack_oom_cnt = int(ack.get("oom_count") or 0)
-        if oom_val and (ack_oom_cnt > self.oom_count or (ack_oom_cnt == 0 and self.oom_cap_bs != int(oom_val))):
-            is_cont = bool(ack.get("contention", False)) or int(lanes_on_card) > 1
-            self.on_oom_stepdown(
-                int(oom_val),
-                contention=is_cont,
-                lanes_on_card=int(lanes_on_card),
-                free_gb=float(free_gb),
-                phase=str(ack.get("oom_phase") or phase),
-                emit_ctrl=ack.get("batch_size") is None,
-            )
-            if ack_oom_cnt > self.oom_count:
-                self.oom_count = ack_oom_cnt
-        worker_max = int(ack.get("max_batch_size") or 0)
-        if worker_max > 0:
-            self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
-        live_bs = int(ack.get("live_bs") or 0)
-        if bool(ack.get("live_bs_reported")) or live_bs > 0:
-            self.live_bs_reported = True
-        if live_bs > 0:
-            self.peak_live_bs = max(self.peak_live_bs, live_bs)
-        rem_items = int(ack.get("remaining_items") or 0)
-        if rem_items > 0:
-            self.last_total_items = max(self.last_total_items, rem_items)
-        act_toks = int(ack.get("active_tokens") or 0)
-        if act_toks > 0:
-            self.last_active_tokens = act_toks
-            self.peak_active_tokens = max(self.peak_active_tokens, act_toks)
-        tp_cnt = int(ack.get("token_budget_pauses") or 0)
-        if tp_cnt > self.token_budget_pauses:
-            self.token_budget_pauses = tp_cnt
-        wp_cnt = int(ack.get("watermark_pauses") or 0)
-        if wp_cnt > self.watermark_pauses:
-            self.watermark_pauses = wp_cnt
-        active = int(ack.get("active_bs") or ack.get("batch_size") or 0)
-        ack_seq = int(ack.get("ack_seq") if ack.get("ack_seq") is not None else (ack.get("seq") or 0))
-        if active > 0:
-            self.cur_bs = active
-            if self.pending_target is not None and ack_seq >= self.pending_seq:
+            phase = str(parsed.get("phase") or "")
+            if phase and self.last_phase and phase != self.last_phase:
+                self._reset_phase_metrics(clear_oom=True, reset_steps=False)
                 self.pending_target = None
-                self.last_change_ts = time.time()
-        step = int(ack.get("step") or 0)
-        if step > self._last_ack_step:
-            self.gpu_steps += step - self._last_ack_step
-            self._last_ack_step = step
-        elif step < self._last_ack_step:
-            self._last_ack_step = step
-            if step > 0:
-                self.gpu_steps += step
-        if step > self.step_count:
-            self.step_count = step
-        if self.cur_bs > self.proven_safe_bs and self.gpu_steps >= 1:
-            self.proven_safe_bs = self.cur_bs
-        return ack
+                self._pending_is_downshift = False
+            if phase:
+                self.last_phase = phase
+            oom_val = parsed.get("oom_bs")
+            ack_oom_cnt = int(parsed.get("oom_count") or 0)
+            if oom_val and (ack_oom_cnt > self.oom_count or (ack_oom_cnt == 0 and self.oom_cap_bs != int(oom_val))):
+                is_cont = bool(raw_ack.get("contention", False)) or int(lanes_on_card) > 1
+                self.on_oom_stepdown(
+                    int(oom_val),
+                    contention=is_cont,
+                    lanes_on_card=int(lanes_on_card),
+                    free_gb=float(free_gb),
+                    phase=str(parsed.get("oom_phase") or phase),
+                    emit_ctrl=raw_ack.get("batch_size") is None,
+                )
+                if ack_oom_cnt > self.oom_count:
+                    self.oom_count = ack_oom_cnt
+            worker_max = int(parsed.get("max_batch_size") or 0)
+            if worker_max > 0:
+                self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
+            live_bs = int(parsed.get("live_bs") or 0)
+            if bool(parsed.get("live_bs_reported")) or live_bs > 0:
+                self.live_bs_reported = True
+            if live_bs > 0:
+                self.peak_live_bs = max(self.peak_live_bs, live_bs)
+            rem_items = int(parsed.get("remaining_items") or 0)
+            if rem_items > 0:
+                self.last_total_items = max(self.last_total_items, rem_items)
+            act_toks = int(parsed.get("active_tokens") or 0)
+            if act_toks > 0:
+                self.last_active_tokens = act_toks
+                self.peak_active_tokens = max(self.peak_active_tokens, act_toks)
+            tp_cnt = int(parsed.get("token_budget_pauses") or 0)
+            if tp_cnt > self.token_budget_pauses:
+                self.token_budget_pauses = tp_cnt
+            wp_cnt = int(parsed.get("watermark_pauses") or 0)
+            if wp_cnt > self.watermark_pauses:
+                self.watermark_pauses = wp_cnt
+
+            # Schema v2 telemetry: tokens/sec & allocator/DXGI spill counters
+            tps_val = float(parsed.get("tokens_per_sec") or 0.0)
+            if tps_val > 0.0:
+                self.last_tokens_per_sec = tps_val
+            tr_gb = float(parsed.get("torch_reserved_gb") or 0.0)
+            ta_gb = float(parsed.get("torch_allocated_gb") or 0.0)
+            dx_nl = float(parsed.get("dxgi_nonlocal_gb") or 0.0)
+            if "torch_reserved_gb" in raw_ack or tr_gb > 0.0:
+                self.torch_reserved_gb = tr_gb
+            if "torch_allocated_gb" in raw_ack or ta_gb > 0.0:
+                self.torch_allocated_gb = ta_gb
+            if "dxgi_nonlocal_gb" in raw_ack or dx_nl > 0.0:
+                self.dxgi_nonlocal_gb = dx_nl
+
+            active = int(parsed.get("active_bs") or 0)
+            ack_seq = int(parsed.get("ack_seq") or 0)
+            if active > 0:
+                if (
+                    self.pending_target is not None
+                    and ack_seq >= self.pending_seq
+                    and self._pending_is_downshift
+                    and active != self.pending_target
+                ):
+                    msg = (
+                        f"[ALERT][CTRL_IGNORED_DOWNSHIFT] job={self.job_name} "
+                        f"requested=B{self.pending_target} acked=B{active} "
+                        f"(ack_seq={ack_seq} >= pending_seq={self.pending_seq})!"
+                    )
+                    self.last_ctrl_alert = msg
+                    try:
+                        print(runlog.paint(msg, "orange_red"), flush=True)
+                    except Exception:
+                        print(msg, flush=True)
+                self.cur_bs = active
+                if tps_val > 0.0:
+                    self.bs_tps_samples[active] = tps_val
+                if self.pending_target is not None and ack_seq >= self.pending_seq:
+                    self.pending_target = None
+                    self._pending_is_downshift = False
+                    self.last_change_ts = time.time()
+            step = int(parsed.get("step") or 0)
+            if step > self._last_ack_step:
+                self.gpu_steps += step - self._last_ack_step
+                self._last_ack_step = step
+            elif step < self._last_ack_step:
+                self._last_ack_step = step
+                if step > 0:
+                    self.gpu_steps += step
+            if step > self.step_count:
+                self.step_count = step
+            if self.cur_bs > self.proven_safe_bs and self.gpu_steps >= 1:
+                self.proven_safe_bs = self.cur_bs
+            return raw_ack
 
     def record_vram_sample(self, vram_gb: float) -> None:
-        if vram_gb > 0 and self.cur_bs > 0:
-            bs = int(self.cur_bs)
-            val = float(vram_gb)
-            if val >= 0.5 and (self.min_vram_gb <= 0.0 or val < self.min_vram_gb):
-                self.min_vram_gb = val
-            # Never poison OLS VRAM slope with an under-filled phase (e.g. 12 items running under cur_bs=64)
-            if self.peak_live_bs > 0 and self.peak_live_bs < max(1, int(bs * 0.65)):
-                return
-            prev_pk = self.bs_peak_vram.get(bs, 0.0)
-            if val > prev_pk:
-                self.bs_peak_vram[bs] = val
-            self.bs_vram_samples.append((bs, val))
-            if len(self.bs_vram_samples) > 32:
-                self.bs_vram_samples = self.bs_vram_samples[-32:]
+        with self._lock:
+            if vram_gb > 0 and self.cur_bs > 0:
+                bs = int(self.cur_bs)
+                val = float(vram_gb)
+                # Latch min_vram_gb only after genuine GPU execution has started (avoids latching
+                # ~0.6 GiB empty CUDA context before model weights finish loading).
+                if (self.gpu_steps >= 1 or self.step_count >= 1) and val >= 0.5:
+                    if self.min_vram_gb <= 0.0 or val < self.min_vram_gb:
+                        self.min_vram_gb = val
+                # Never poison OLS VRAM slope with an under-filled phase (e.g. 12 items running under cur_bs=64)
+                if self.peak_live_bs > 0 and self.peak_live_bs < max(1, int(bs * 0.65)):
+                    return
+                prev_pk = self.bs_peak_vram.get(bs, 0.0)
+                if val > prev_pk:
+                    self.bs_peak_vram[bs] = val
+                self.bs_vram_samples.append((bs, val))
+                if len(self.bs_vram_samples) > 32:
+                    self.bs_vram_samples = self.bs_vram_samples[-32:]
 
     def peak_vram_samples(self) -> list[tuple[int, float]]:
         """Return deduplicated `(bs, max_vram_gb)` high-water peaks for OLS projection."""
-        peaks: dict[int, float] = dict(self.bs_peak_vram)
-        for bs, val in self.bs_vram_samples:
-            b = int(bs)
-            v = float(val)
-            if v > peaks.get(b, 0.0):
-                peaks[b] = v
-        return sorted(peaks.items())
+        with self._lock:
+            peaks: dict[int, float] = dict(self.bs_peak_vram)
+            for bs, val in self.bs_vram_samples:
+                b = int(bs)
+                v = float(val)
+                if v > peaks.get(b, 0.0):
+                    peaks[b] = v
+            return sorted(peaks.items())
 
     def on_oom_stepdown(
         self,
@@ -802,63 +928,69 @@ class EvalBatchController:
         emit_ctrl: bool = True,
     ) -> int:
         """Record OOM ceiling & context, stepping down to a proven-safe or 1.5x intermediate bs."""
-        fb = max(self.min_bs, int(failed_bs))
-        self.oom_cap_bs = fb if self.oom_cap_bs is None else min(self.oom_cap_bs, fb)
-        self.oom_was_contention = bool(contention or int(lanes_on_card) > 1)
-        self.oom_lanes = max(1, int(lanes_on_card))
-        self.oom_free_gb = float(free_gb)
-        self.oom_phase = str(phase or self.last_phase)
-        self.oom_count += 1
-        if not self.oom_was_contention:
-            self.solo_ooms += 1
-            self.phase_solo_ooms += 1
-        mid = int(round(self.proven_safe_bs * 1.5))
-        if mid > self.proven_safe_bs and mid < fb:
-            target = mid
-        else:
-            target = max(self.min_bs, min(self.proven_safe_bs, max(self.min_bs, fb // 2)))
-        self.cur_bs = target
-        self.pending_target = None
-        if emit_ctrl:
-            self._write_ctrl(target, reason=f"oom_rollback_from_{fb}")
-        self.last_change_ts = time.time()
-        return target
+        with self._lock:
+            fb = max(self.min_bs, int(failed_bs))
+            self.oom_cap_bs = fb if self.oom_cap_bs is None else min(self.oom_cap_bs, fb)
+            self.oom_was_contention = bool(contention or int(lanes_on_card) > 1)
+            self.oom_lanes = max(1, int(lanes_on_card))
+            self.oom_free_gb = float(free_gb)
+            self.oom_phase = str(phase or self.last_phase)
+            self.oom_count += 1
+            if not self.oom_was_contention:
+                self.solo_ooms += 1
+                self.phase_solo_ooms += 1
+            mid = int(round(self.proven_safe_bs * 1.5))
+            if mid > self.proven_safe_bs and mid < fb:
+                target = mid
+            else:
+                target = max(self.min_bs, min(self.proven_safe_bs, max(self.min_bs, fb // 2)))
+            self.cur_bs = target
+            self.pending_target = None
+            self._pending_is_downshift = False
+            if emit_ctrl:
+                self._write_ctrl(target, reason=f"oom_rollback_from_{fb}", allow_downshift=True)
+            self.last_change_ts = time.time()
+            return target
 
     def clear_oom_cap(self) -> None:
-        self.oom_cap_bs = None
-        self.oom_was_contention = False
+        with self._lock:
+            self.oom_cap_bs = None
+            self.oom_was_contention = False
 
     def export_oom_context(self) -> dict[str, Any]:
-        return {
-            "oom_cap_bs": self.oom_cap_bs,
-            "oom_phase": self.oom_phase,
-            "oom_lanes": self.oom_lanes,
-            "oom_free_gb": round(self.oom_free_gb, 2),
-            "oom_count": self.oom_count,
-            "solo_ooms": self.solo_ooms,
-            "oom_was_contention": self.oom_was_contention,
-        }
+        with self._lock:
+            return {
+                "oom_cap_bs": self.oom_cap_bs,
+                "oom_phase": self.oom_phase,
+                "oom_lanes": self.oom_lanes,
+                "oom_free_gb": round(self.oom_free_gb, 2),
+                "oom_count": self.oom_count,
+                "solo_ooms": self.solo_ooms,
+                "oom_was_contention": self.oom_was_contention,
+            }
 
     def restore_oom_context(self, ctx: dict[str, Any] | None) -> None:
         if not isinstance(ctx, dict):
             return
-        cap = ctx.get("oom_cap_bs")
-        if cap is not None and int(cap) > 0:
-            self.oom_cap_bs = int(cap)
-        self.oom_phase = str(ctx.get("oom_phase") or "")
-        self.oom_lanes = max(1, int(ctx.get("oom_lanes") or 1))
-        self.oom_free_gb = float(ctx.get("oom_free_gb") or 0.0)
-        self.oom_count = max(0, int(ctx.get("oom_count") or 0))
-        self.solo_ooms = max(0, int(ctx.get("solo_ooms") or 0))
-        self.oom_was_contention = bool(ctx.get("oom_was_contention", False))
+        with self._lock:
+            cap = ctx.get("oom_cap_bs")
+            if cap is not None and int(cap) > 0:
+                self.oom_cap_bs = int(cap)
+            self.oom_phase = str(ctx.get("oom_phase") or "")
+            self.oom_lanes = max(1, int(ctx.get("oom_lanes") or 1))
+            self.oom_free_gb = float(ctx.get("oom_free_gb") or 0.0)
+            self.oom_count = max(0, int(ctx.get("oom_count") or 0))
+            self.solo_ooms = max(0, int(ctx.get("solo_ooms") or 0))
+            self.oom_was_contention = bool(ctx.get("oom_was_contention", False))
 
     def cleanup(self) -> None:
-        for p in (self.ctrl_path, self.ack_path):
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-            except OSError:
-                pass
+        with self._lock:
+            for p in (self.ctrl_path, self.ack_path):
+                try:
+                    if os.path.exists(p):
+                        os.remove(p)
+                except OSError:
+                    pass
 
 
 def _autoprof_hook_dir() -> str:
@@ -893,7 +1025,10 @@ def task_env(
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
     if not cpu:
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        if os.name == "posix":
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        else:
+            env.setdefault("VR_WDDM_SAFE_VRAM_FRAC", "0.86")
     if eval_bs_ctrl_path:
         ctrl_s = str(eval_bs_ctrl_path)
         ack_s = f"{ctrl_s}.ack"
@@ -1165,9 +1300,18 @@ def run_one(
                 abort_rc.append(124)
                 _kill_proc_tree(proc)
                 break
-        if eval_ctrl is not None:
-            eval_ctrl.poll_ack()
-        time.sleep(0.25)
+        # Note: `eval_ctrl.poll_ack()` is owned exclusively by `manage_dyn_eval_bs()` so
+        # `oom_free_gb` and `lanes_on_card` are never poisoned from this watcher thread.
+        wait_s = 1.0
+        if eff_timeout > 0:
+            wait_s = min(wait_s, max(0.05, eff_timeout - elapsed))
+        if step_timeout_s > 0:
+            wait_s = min(wait_s, max(0.05, float(step_timeout_s) - (now_m - max(last_hb_ts, last_output_ts))))
+        try:
+            proc.wait(timeout=wait_s)
+            break
+        except subprocess.TimeoutExpired:
+            pass
 
     rt.join(timeout=5.0)
     rc = abort_rc[0] if abort_rc else int(proc.returncode if proc.returncode is not None else 1)

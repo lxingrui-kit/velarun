@@ -2,6 +2,7 @@
 
 from velarun.pipeline.checkpoint import (
     PARTIAL_EXT,
+    PartialAppendSession,
     append_partial_records,
     cleanup_partial,
     iter_partial_search_dirs,
@@ -9,7 +10,11 @@ from velarun.pipeline.checkpoint import (
     partial_path_for,
 )
 from velarun.pipeline.engine import Pipeline, PipelineContext, PipelineError, StageResult
-from velarun.pipeline.eval_runner import PartialHeartbeatThread, run_resumable_eval
+from velarun.pipeline.eval_runner import (
+    PartialHeartbeatThread,
+    run_celeris_resumable_eval,
+    run_resumable_eval,
+)
 from velarun.pipeline.gates import Gate, Versus, clause_holds, evaluate_gates, parse_clause
 from velarun.pipeline.prefetch import (
     AssetHandle,
@@ -36,6 +41,7 @@ __all__ = [
     "AsyncStagePrefetcher",
     "Gate",
     "PARTIAL_EXT",
+    "PartialAppendSession",
     "PartialHeartbeatThread",
     "Pipeline",
     "PipelineContext",
@@ -59,5 +65,6 @@ __all__ = [
     "parse_clause",
     "partial_path_for",
     "prewarm_safetensors_pagecache",
+    "run_celeris_resumable_eval",
     "run_resumable_eval",
 ]

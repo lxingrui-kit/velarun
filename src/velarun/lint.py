@@ -5,20 +5,23 @@ Once a codebase imports `velarun` or `celeris`, `vr-lint` enforces 100% genuine 
 every shortcut as P0 (hard failure):
   - `BYPASS_CELERIS_GENERATE` (P0): raw `model.generate(...)` or `getattr(model, "generate")(...)`
   - `UNJUSTIFIED_DOWNGRADE` (P0): `perf_mode="eager"`, `forbid_math_sdpa=False`, `auto_token_budget=False`,
-    `use_paged_cache=False`, `enable_hot_eval_bs=False`, `hot_upshift=False`
+    `use_paged_cache=False`, `enable_hot_eval_bs=False`, `hot_upshift=False` (incl. constant indirection & `**kw`)
   - `LOCKED_EVAL_BS_ONE` (P0): `EvalBatchClient(..., max_batch_size=1)`, `poll_batch(..., cap=1)`,
     `OomBackoffController(..., max_batch_size=1)`, `generate(..., batch_size=1)`, `run(..., init_batch_size=1)`
+  - `SERIAL_SINGLE_ITEM_DECODE` (P0): `for`/`while` calling `.generate([x])` / `.run([x])` with 1 item/slice
+  - `OOM_SWALLOWED_IN_EXCEPT` (P0): broad `except Exception:` in a GPU/eval script that swallows OOM
   - `RAW_AUTOREGRESSIVE_LOOP` (P0): hand-rolled token-by-token `while`/`for` decode loop calling
     `forward_decode` + `argmax`/`multinomial` inside a `celeris`/`velarun` codebase
   - `STATIC_BATCH_LOOP` (P0): fixed-step `for i in range(0, len(...), bs):` in inference files
   - `MISSING_BATCH_CTL_WIRE` (P0): calling `Celeris(...)` / `ContinuousBatchDecoder(...)` in a
     `velarun`-importing file without passing `batch_ctl=`
   - `MISSING_EVAL_BATCH_CLIENT` (P0): eval/stage/runner inference script importing `velarun`/`celeris`
-    without instantiating `EvalBatchClient`
+    without wiring an active `EvalBatchClient` (dead unused instances are rejected!)
   - `BYPASSED_VELARUN_SCHEDULER` (P0): Python launcher or `.sh` script directly invoking an eval/stage
     worker via `subprocess` / shell instead of `velarun.Scheduler` / `vr-par`
   - `BYPASS_STRICT_GUARD` (P0): non-test code invoking `allow_reference_generate`, spoofing
-    `VR_EVAL_BS_CTRL` / `VR_SCHED_PID` / `VR_SCHED_TOKEN`, or patching strict guards
+    `VR_EVAL_BS_*` / `VR_SCHED_*` (via `os.environ[...]`, `update`, `setdefault`, `putenv`), or patching guards
+  - `PREFILL_FULL_VOCAB_LOGITS` (P1): calling `model(input_ids, ...)` without `logits_to_keep=`
   - `UNAUTHORIZED_RESUME_DISABLE` (P0) & `MISSING_ITEM_RESUME` (P1)
 
 Usage:
@@ -33,15 +36,21 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Iterable, Sequence
+from typing import Any, Iterable, Sequence
 
 from velarun.logging import term
 
 _ALLOW_CELERIS_RE = re.compile(r"#\s*(?:celeris|velarun)-allow\s*:\s*(\S.+)")
+_ALLOW_FILE_RE = re.compile(r"#\s*(?:celeris|velarun)-allow-file(?:\[([A-Za-z0-9_,\s-]+)\])?\s*:\s*(\S.+)")
 _ALLOW_NO_RESUME_RE = re.compile(r"#\s*user-approved-no-resume\s*:\s*(\S.+)")
 
 _MODEL_OBJ_NAMES = frozenset({
     "model", "llm", "vlm", "base_model", "hf_model", "causal_lm", "net", "m",
+    "backbone", "qwen", "lm", "policy_model", "ref_model",
+})
+_NON_DECODE_RUN_OWNERS = frozenset({
+    "subprocess", "os", "asyncio", "pytest", "sched", "scheduler",
+    "runner", "pipe", "pipeline", "re", "threading", "pool", "loop", "cli",
 })
 _EVAL_FILENAME_TOKENS = ("eval", "bench", "probe", "infer", "run_", "stage_a", "stage_b", "runner", "arena")
 _LAUNCHER_FILENAME_RE = re.compile(r"(?:^colab_run\.py$|^run_.*\.py$|^launch.*\.py$|_launcher\.py$|_pod\.py$)", re.IGNORECASE)
@@ -54,27 +63,24 @@ _SHELL_DIRECT_WORKER_RE = re.compile(
     re.IGNORECASE,
 )
 _SCHED_MARKERS = ("velarun.scheduler", "vr-par", "Scheduler(", "run_batch(", "EvalBatchPlugin")
-_RESUME_MARKERS = (
+_SCHED_AST_SYMBOLS = frozenset({"Scheduler", "run_batch", "EvalBatchPlugin"})
+_RESUME_AST_SYMBOLS = frozenset({
     "run_resumable_eval",
+    "run_celeris_resumable_eval",
     "load_partial_records",
     "append_partial_records",
+    "PartialAppendSession",
     "ResumableLog",
     "partial_path_for",
-)
-_INFER_MARKERS = (
+})
+_INFER_AST_SYMBOLS = frozenset({
     "Celeris",
     "InferenceEngine",
     "ContinuousBatchDecoder",
-    ".generate(",
     "AutoModelForCausalLM",
     "from_pretrained",
-    "logits_to_keep",
-)
-_JSON_WRITE_MARKERS = (
-    "atomic_write_json",
-    "json.dump(",
-    "json.dumps(",
-)
+    "run_celeris_resumable_eval",
+})
 _SPOOF_ENV_KEYS = frozenset({
     "VR_EVAL_BS_CTRL",
     "VR_EVAL_BS_CTRL_FILE",
@@ -91,9 +97,26 @@ _FORBIDDEN_GUARD_SYMBOLS = (
     "_celeris_orig_generate",
     "install_strict_guards",
 )
+_BENIGN_TRY_OWNERS = frozenset({
+    "os", "sys", "path", "pathlib", "shutil", "json", "time", "re", "math",
+    "logging", "warnings", "gc", "importlib", "subprocess", "tempfile", "glob",
+    "hashlib", "base64", "urllib", "requests", "socket", "threading", "atexit",
+})
+_BENIGN_TRY_CALLS = frozenset({
+    "open", "print", "int", "float", "str", "bool", "len", "dict", "list", "set",
+    "tuple", "getattr", "setattr", "delattr", "hasattr", "isinstance", "issubclass",
+    "next", "iter", "min", "max", "sum", "sorted", "enumerate", "zip", "range",
+    "Path", "remove", "unlink", "rmdir", "makedirs", "mkdir", "stat", "getsize",
+    "exists", "isfile", "isdir", "loads", "load", "dumps", "dump", "close",
+    "flush", "read_text", "write_text", "read_bytes", "write_bytes", "replace",
+    "rmtree", "copy", "copy2", "copyfile", "collect", "sleep", "kill", "killpg",
+    "find_spec", "import_module", "distribution",
+})
 _SKIP_DIRS = frozenset({
     ".git", ".venv", "venv", "__pycache__", "build", "dist", "node_modules", ".pytest_cache",
 })
+
+_UNSET = object()
 
 
 @dataclass(frozen=True)
@@ -114,10 +137,190 @@ def _has_pragma(lines: list[str], lineno: int, pattern: re.Pattern[str], *, whol
     return False
 
 
-def _const_val(node: ast.AST) -> tuple[bool, object]:
+def _has_file_pragma(lines: list[str], rule_code: str) -> bool:
+    """Require explicit file-scoped header pragma `# velarun-allow-file:` / `# celeris-allow-file:` (first 20 lines).
+
+    Also supports a standalone top-of-file comment-only `# celeris-allow:` in the first 5 lines
+    for backward compatibility, while preventing mid-file inline `# celeris-allow:` comments
+    from silently suppressing unrelated file-level checks!
+    """
+    head = lines[:20]
+    for idx, ln in enumerate(head):
+        m = _ALLOW_FILE_RE.search(ln)
+        if m:
+            codes_raw = m.group(1)
+            if not codes_raw:
+                return True
+            allowed = {c.strip() for c in codes_raw.split(",") if c.strip()}
+            if rule_code in allowed or "ALL" in allowed:
+                return True
+        if idx < 5:
+            stripped = ln.strip()
+            if stripped.startswith("#") and _ALLOW_CELERIS_RE.match(stripped):
+                return True
+    return False
+
+
+def _is_spoof_env_key(key: str) -> bool:
+    return key in _SPOOF_ENV_KEYS or key.startswith("VR_SCHED_") or key.startswith("VR_EVAL_BS_")
+
+
+def _const_val(node: ast.AST, env: dict[str, object] | None = None) -> tuple[bool, object]:
     if isinstance(node, ast.Constant):
         return True, node.value
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and isinstance(node.operand, ast.Constant):
+        if isinstance(node.operand.value, (int, float)):
+            return True, -node.operand.value
+    if env is not None and isinstance(node, ast.Name) and node.id in env:
+        val = env[node.id]
+        if val is not _UNSET:
+            return True, val
+    if isinstance(node, ast.Dict):
+        out: dict[str, object] = {}
+        for k_node, v_node in zip(node.keys, node.values):
+            if k_node is None:
+                return False, None
+            ok_k, kv = _const_val(k_node, env)
+            ok_v, vv = _const_val(v_node, env)
+            if not (ok_k and ok_v and isinstance(kv, str)):
+                return False, None
+            out[kv] = vv
+        return True, out
     return False, None
+
+
+def _collect_scope_consts(stmts: Sequence[ast.stmt], parent_env: dict[str, object] | None = None) -> dict[str, object]:
+    """Single-pass intra-procedural constant propagation for simple local/module bindings."""
+    env: dict[str, object] = dict(parent_env) if parent_env else {}
+    assigned_local: set[str] = set()
+
+    def _bind(name: str, val_node: ast.AST | None) -> None:
+        if val_node is None:
+            env[name] = _UNSET
+            assigned_local.add(name)
+            return
+        ok, val = _const_val(val_node, env)
+        if name in assigned_local:
+            if (not ok) or env.get(name) != val:
+                env[name] = _UNSET
+        else:
+            env[name] = val if ok else _UNSET
+            assigned_local.add(name)
+
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    _bind(tgt.id, stmt.value)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            _bind(stmt.target.id, stmt.value)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            _bind(stmt.target.id, None)
+    return env
+
+
+def _iter_effective_keywords(call: ast.Call, env: dict[str, object]) -> list[tuple[str, ast.AST | None, bool, object, int]]:
+    """Return `[(arg_name, value_node_or_none, is_const, const_val, lineno), ...]` including `**const_dict`."""
+    ln_call = getattr(call, "lineno", 1)
+    out: list[tuple[str, ast.AST | None, bool, object, int]] = []
+    for kw in call.keywords:
+        kln = getattr(kw, "lineno", ln_call)
+        if kw.arg is not None:
+            ok, val = _const_val(kw.value, env)
+            out.append((kw.arg, kw.value, ok, val, kln))
+        else:
+            ok_d, dval = _const_val(kw.value, env)
+            if ok_d and isinstance(dval, dict):
+                for dk, dv in dval.items():
+                    out.append((str(dk), None, True, dv, kln))
+    return out
+
+
+def _is_single_item_expr(expr: ast.AST, env: dict[str, object]) -> bool:
+    """Return True if `expr` is a 1-element list/tuple literal `[x]` or 1-element slice `xs[i:i+1]`."""
+    if isinstance(expr, (ast.List, ast.Tuple)) and len(expr.elts) == 1:
+        return not isinstance(expr.elts[0], ast.Starred)
+    if isinstance(expr, ast.Subscript) and isinstance(expr.slice, ast.Slice):
+        sl = expr.slice
+        if sl.step is not None:
+            ok_st, st_v = _const_val(sl.step, env)
+            if not (ok_st and st_v == 1):
+                return False
+        lo = sl.lower
+        hi = sl.upper
+        if lo is None and hi is not None:
+            ok_hi, hi_v = _const_val(hi, env)
+            return bool(ok_hi and hi_v == 1)
+        if lo is not None and hi is not None:
+            ok_lo, lo_v = _const_val(lo, env)
+            ok_hi, hi_v = _const_val(hi, env)
+            if ok_lo and ok_hi and isinstance(lo_v, int) and isinstance(hi_v, int):
+                return (hi_v - lo_v) == 1
+            if isinstance(lo, ast.Name) and isinstance(hi, ast.BinOp) and isinstance(hi.op, ast.Add):
+                left, right = hi.left, hi.right
+                if isinstance(left, ast.Name) and left.id == lo.id:
+                    ok_r, rv = _const_val(right, env)
+                    return bool(ok_r and rv == 1)
+                if isinstance(right, ast.Name) and right.id == lo.id:
+                    ok_l, lv = _const_val(left, env)
+                    return bool(ok_l and lv == 1)
+    return False
+
+
+def _try_body_may_run_gpu(body: Sequence[ast.stmt]) -> bool:
+    """Return True if a `try:` block executes calls beyond pure imports / stdlib file/json housekeeping."""
+    has_non_import = False
+    for stmt in body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom, ast.Pass)):
+            continue
+        has_non_import = True
+    if not has_non_import:
+        return False
+    for stmt in body:
+        for sub in ast.walk(stmt):
+            if isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                owner = _root_attr_name(sub.func.value).lower() if isinstance(sub.func, ast.Attribute) else ""
+                if owner in _BENIGN_TRY_OWNERS or cn in _BENIGN_TRY_CALLS:
+                    continue
+                return True
+    return False
+
+
+def _handler_catches_oom(handler: ast.ExceptHandler) -> bool:
+    """Return True if `handler` catches broad `Exception`/`BaseException`/bare `except:` (which swallows CUDA OOM)."""
+    if handler.type is None:
+        return True
+    if isinstance(handler.type, ast.Name):
+        return handler.type.id in ("Exception", "BaseException")
+    if isinstance(handler.type, ast.Tuple):
+        for elt in handler.type.elts:
+            if isinstance(elt, ast.Name) and elt.id in ("Exception", "BaseException"):
+                return True
+    return False
+
+
+def _handler_reraises_oom(handler: ast.ExceptHandler) -> bool:
+    """Return True if an `except Exception:` block re-raises (either unconditionally or on OOM check)."""
+    has_raise = False
+    has_bare_raise = False
+    mentions_oom = False
+    for sub in ast.walk(handler):
+        if isinstance(sub, ast.Raise):
+            has_raise = True
+            if sub.exc is None:
+                has_bare_raise = True
+        elif isinstance(sub, ast.Name) and sub.id in ("is_cuda_oom", "OutOfMemoryError"):
+            mentions_oom = True
+        elif isinstance(sub, ast.Attribute) and sub.attr in ("is_cuda_oom", "OutOfMemoryError"):
+            mentions_oom = True
+        elif isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            low = sub.value.lower()
+            if "out of memory" in low or "cuda oom" in low:
+                mentions_oom = True
+    if has_bare_raise:
+        return True
+    return bool(has_raise and mentions_oom)
 
 
 def _root_attr_name(node: ast.AST) -> str:
@@ -167,7 +370,10 @@ def lint_shell_source(source: str, *, path: str = "<shell>") -> list[LintFinding
     """Scan shell wrapper scripts for direct GPU worker invocations bypassing `velarun.Scheduler` / `vr-par`."""
     findings: list[LintFinding] = []
     lines = source.splitlines()
-    if any(tok in source for tok in _SCHED_MARKERS):
+    active_code = "\n".join(
+        ln.split("#", 1)[0] for ln in lines if ln.strip() and not ln.strip().startswith("#")
+    )
+    if any(tok in active_code for tok in _SCHED_MARKERS):
         return findings
     for idx, raw in enumerate(lines, start=1):
         stripped = raw.strip()
@@ -193,6 +399,148 @@ def lint_shell_source(source: str, *, path: str = "<shell>") -> list[LintFinding
     return findings
 
 
+def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
+    """Pure-AST detection of inference, JSON writing, resume, scheduler, model vars, and EvalBatchClient usage."""
+    uses_inference = False
+    writes_json = False
+    has_resume = False
+    has_sched_markers = False
+    has_subprocess_exec = False
+    has_subprocess_worker_target = False
+    model_var_names: set[str] = set(_MODEL_OBJ_NAMES)
+    celeris_var_names: set[str] = set()
+    eval_ctl_assigned_vars: set[str] = set()
+    eval_ctl_inline_used = False
+    eval_ctl_call_count = 0
+    eval_ctl_used_vars: set[str] = set()
+    uses_celeris_resumable_helper = False
+
+    parent_map: dict[ast.AST, ast.AST] = {}
+    for par in ast.walk(tree):
+        for ch in ast.iter_child_nodes(par):
+            parent_map[ch] = par
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "velarun.scheduler" or alias.name.startswith("velarun.scheduler."):
+                    has_sched_markers = True
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            if mod == "velarun.scheduler" or mod.startswith("velarun.scheduler."):
+                has_sched_markers = True
+            for alias in node.names:
+                nm = alias.name
+                if nm in _SCHED_AST_SYMBOLS:
+                    has_sched_markers = True
+                if nm in _RESUME_AST_SYMBOLS:
+                    has_resume = True
+                if nm in _INFER_AST_SYMBOLS:
+                    uses_inference = True
+                if nm == "run_celeris_resumable_eval":
+                    uses_celeris_resumable_helper = True
+
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            cn = _call_name(node.value)
+            if cn == "from_pretrained":
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        model_var_names.add(tgt.id.lower())
+            elif cn in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder"):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        celeris_var_names.add(tgt.id.lower())
+            elif cn in ("EvalBatchClient", "EvalBatchWorker"):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        eval_ctl_assigned_vars.add(tgt.id)
+                    elif isinstance(tgt, ast.Attribute):
+                        eval_ctl_assigned_vars.add(tgt.attr)
+
+        elif isinstance(node, ast.With):
+            for item in node.items:
+                if isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) in (
+                    "Celeris", "InferenceEngine", "ContinuousBatchDecoder",
+                ):
+                    if isinstance(item.optional_vars, ast.Name):
+                        celeris_var_names.add(item.optional_vars.id.lower())
+
+        elif isinstance(node, ast.Call):
+            cn = _call_name(node)
+            if cn in _INFER_AST_SYMBOLS or cn == "generate":
+                uses_inference = True
+            if cn in _MODEL_OBJ_NAMES and isinstance(node.func, ast.Name):
+                uses_inference = True
+            if any(kw.arg == "logits_to_keep" for kw in node.keywords):
+                uses_inference = True
+            if cn in _RESUME_AST_SYMBOLS:
+                has_resume = True
+            if cn == "run_celeris_resumable_eval":
+                uses_celeris_resumable_helper = True
+            if cn in _SCHED_AST_SYMBOLS:
+                has_sched_markers = True
+            if cn == "atomic_write_json":
+                writes_json = True
+            elif cn in ("dump", "dumps") and isinstance(node.func, ast.Attribute):
+                if _root_attr_name(node.func.value).lower() == "json":
+                    writes_json = True
+
+            if cn in ("EvalBatchClient", "EvalBatchWorker"):
+                eval_ctl_call_count += 1
+                par = parent_map.get(node)
+                if not isinstance(par, (ast.Assign, ast.AnnAssign, ast.Expr)):
+                    eval_ctl_inline_used = True
+
+            if cn in ("poll_batch", "handle_batch_oom", "record_step") and isinstance(node.func, ast.Attribute):
+                eval_ctl_used_vars.add(_root_attr_name(node.func.value))
+            for kw in node.keywords:
+                if kw.arg == "batch_ctl":
+                    eval_ctl_used_vars.add(_root_attr_name(kw.value))
+            if cn not in ("print", "repr", "str", "type", "id", "isinstance"):
+                for arg in node.args:
+                    if isinstance(arg, ast.Name):
+                        eval_ctl_used_vars.add(arg.id)
+                    elif isinstance(arg, ast.Attribute):
+                        eval_ctl_used_vars.add(arg.attr)
+
+            if cn in ("Popen", "run", "call", "check_call", "check_output", "system"):
+                owner = _root_attr_name(node.func.value).lower() if isinstance(node.func, ast.Attribute) else ""
+                if owner in ("subprocess", "os"):
+                    has_subprocess_exec = True
+                    for sub in ast.walk(node):
+                        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+                            if "vr-par" in sub.value or "velarun.scheduler" in sub.value:
+                                has_sched_markers = True
+                            if _WORKER_TARGET_RE.search(sub.value):
+                                has_subprocess_worker_target = True
+
+        elif isinstance(node, ast.Return) and node.value is not None:
+            if isinstance(node.value, ast.Name):
+                eval_ctl_used_vars.add(node.value.id)
+            elif isinstance(node.value, ast.Attribute):
+                eval_ctl_used_vars.add(node.value.attr)
+
+    has_used_eval_batch_client = (
+        uses_celeris_resumable_helper
+        or eval_ctl_inline_used
+        or bool(eval_ctl_assigned_vars & eval_ctl_used_vars)
+    )
+    has_dead_eval_batch_client = (eval_ctl_call_count > 0) and (not has_used_eval_batch_client)
+
+    return {
+        "uses_inference": uses_inference,
+        "writes_json": writes_json,
+        "has_resume": has_resume,
+        "has_sched_markers": has_sched_markers,
+        "has_subprocess_exec": has_subprocess_exec,
+        "has_subprocess_worker_target": has_subprocess_worker_target,
+        "model_var_names": model_var_names,
+        "celeris_var_names": celeris_var_names,
+        "has_used_eval_batch_client": has_used_eval_batch_client,
+        "has_dead_eval_batch_client": has_dead_eval_batch_client,
+    }
+
+
 def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     """Run strict AST + pragma anti-bypass lint checks on Python source code."""
     findings: list[LintFinding] = []
@@ -215,21 +563,32 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     uses_ecosystem = imports_velarun or imports_celeris
     is_internal = _is_internal_lib_path(p_obj)
     is_test = _is_test_path(p_obj)
-    uses_inference = any(tok in source for tok in _INFER_MARKERS)
 
-    has_eval_batch_client_call = False
-    has_subprocess_exec = False
+    markers = _inspect_ast_markers(tree)
+    uses_inference: bool = bool(markers["uses_inference"])
+    writes_json: bool = bool(markers["writes_json"])
+    has_resume: bool = bool(markers["has_resume"])
+    has_sched_markers: bool = bool(markers["has_sched_markers"])
+    has_subprocess_exec: bool = bool(markers["has_subprocess_exec"])
+    has_subprocess_worker_target: bool = bool(markers["has_subprocess_worker_target"])
+    model_var_names: set[str] = markers["model_var_names"]
+    celeris_var_names: set[str] = markers["celeris_var_names"]
+    has_used_eval_batch_client: bool = bool(markers["has_used_eval_batch_client"])
+    has_dead_eval_batch_client: bool = bool(markers["has_dead_eval_batch_client"])
 
-    for node in ast.walk(tree):
-        # A) Detect spoofing VR_EVAL_BS_CTRL / VR_SCHED_PID / VR_SCHED_TOKEN in os.environ[...] = ...
+    fname = p_obj.name.lower()
+    is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
+
+    def _visit_node(node: ast.AST, env: dict[str, object], in_loop: bool = False, loop_ln: int = 0) -> None:
+        # A) Detect spoofing VR_EVAL_BS_* / VR_SCHED_* in os.environ[...] = ...
         if not is_internal and not is_test and isinstance(node, ast.Subscript):
             if (
                 isinstance(node.ctx, (ast.Store, ast.Del))
                 and isinstance(node.value, ast.Attribute)
                 and node.value.attr == "environ"
             ):
-                ok_k, kval = _const_val(node.slice)
-                if ok_k and str(kval) in _SPOOF_ENV_KEYS:
+                ok_k, kval = _const_val(node.slice, env)
+                if ok_k and _is_spoof_env_key(str(kval)):
                     ln = getattr(node, "lineno", 1)
                     findings.append(
                         LintFinding(
@@ -272,12 +631,60 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         if isinstance(node, ast.Call):
             ln = getattr(node, "lineno", 1)
             cname = _call_name(node)
+            eff_kws = _iter_effective_keywords(node, env)
+
+            # A2) Catch os.environ.update({...}), os.environ.setdefault(...), os.putenv(...) spoofing!
+            if not is_internal and not is_test:
+                if isinstance(node.func, ast.Attribute) and node.func.attr in ("update", "setdefault"):
+                    if isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "environ":
+                        spoofed_keys: list[str] = []
+                        if node.func.attr == "setdefault" and node.args:
+                            ok_sk, skv = _const_val(node.args[0], env)
+                            if ok_sk and _is_spoof_env_key(str(skv)):
+                                spoofed_keys.append(str(skv))
+                        elif node.func.attr == "update":
+                            if node.args:
+                                ok_d, dv = _const_val(node.args[0], env)
+                                if ok_d and isinstance(dv, dict):
+                                    for dk in dv:
+                                        if _is_spoof_env_key(str(dk)):
+                                            spoofed_keys.append(str(dk))
+                            for kw_name, _vnode, _ok, _val, _kln in eff_kws:
+                                if _is_spoof_env_key(kw_name):
+                                    spoofed_keys.append(kw_name)
+                        for sk in sorted(set(spoofed_keys)):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=ln,
+                                    priority="P0",
+                                    code="BYPASS_STRICT_GUARD",
+                                    message=(
+                                        f"Mutation of `{sk}` via `environ.{node.func.attr}(...)` is FORBIDDEN "
+                                        "outside `velarun.Scheduler`; do not spoof Scheduler IPC env vars."
+                                    ),
+                                )
+                            )
+                elif cname == "putenv" and node.args:
+                    owner = _root_attr_name(node.func.value).lower() if isinstance(node.func, ast.Attribute) else ""
+                    if owner in ("", "os"):
+                        ok_pk, pkv = _const_val(node.args[0], env)
+                        if ok_pk and _is_spoof_env_key(str(pkv)):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=ln,
+                                    priority="P0",
+                                    code="BYPASS_STRICT_GUARD",
+                                    message=(
+                                        f"Mutation of `{pkv}` via `os.putenv(...)` is FORBIDDEN outside `velarun.Scheduler`."
+                                    ),
+                                )
+                            )
 
             if cname in ("EvalBatchClient", "EvalBatchWorker"):
-                has_eval_batch_client_call = True
-                # Check positional 3rd arg (max_batch_size) or keyword max_batch_size == 1
                 if len(node.args) >= 3:
-                    ok_p, pval = _const_val(node.args[2])
+                    ok_p, pval = _const_val(node.args[2], env)
                     if ok_p and pval == 1 and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                         findings.append(
                             LintFinding(
@@ -288,14 +695,13 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 message="EvalBatchClient(..., 1) locks max_batch_size=1 and defeats hot upshifting.",
                             )
                         )
-                for kw in node.keywords:
-                    if kw.arg == "max_batch_size":
-                        ok_c, val = _const_val(kw.value)
-                        if ok_c and val == 1 and not _has_pragma(lines, getattr(kw, "lineno", ln), _ALLOW_CELERIS_RE):
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "max_batch_size" and ok_c and val == 1:
+                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
                             findings.append(
                                 LintFinding(
                                     path=path,
-                                    lineno=getattr(kw, "lineno", ln),
+                                    lineno=kln,
                                     priority="P0",
                                     code="LOCKED_EVAL_BS_ONE",
                                     message="EvalBatchClient(max_batch_size=1) is a hollow bypass locking batch size to 1.",
@@ -303,14 +709,13 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             )
 
             if cname == "OomBackoffController":
-                for kw in node.keywords:
-                    if kw.arg == "max_batch_size":
-                        ok_c, val = _const_val(kw.value)
-                        if ok_c and val == 1 and not _has_pragma(lines, getattr(kw, "lineno", ln), _ALLOW_CELERIS_RE):
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "max_batch_size" and ok_c and val == 1:
+                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
                             findings.append(
                                 LintFinding(
                                     path=path,
-                                    lineno=getattr(kw, "lineno", ln),
+                                    lineno=kln,
                                     priority="P0",
                                     code="LOCKED_EVAL_BS_ONE",
                                     message="OomBackoffController(max_batch_size=1) locks batch size to 1.",
@@ -318,29 +723,23 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             )
 
             if cname == "poll_batch":
-                for kw in node.keywords:
-                    if kw.arg == "cap":
-                        ok_c, val = _const_val(kw.value)
-                        if ok_c and val == 1 and not _has_pragma(lines, getattr(kw, "lineno", ln), _ALLOW_CELERIS_RE):
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "cap" and ok_c and val == 1:
+                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
                             findings.append(
                                 LintFinding(
                                     path=path,
-                                    lineno=getattr(kw, "lineno", ln),
+                                    lineno=kln,
                                     priority="P0",
                                     code="LOCKED_EVAL_BS_ONE",
                                     message="`poll_batch(..., cap=1)` artificially clamps dynamic upshift to B=1.",
                                 )
                             )
 
-            if cname in ("Popen", "run", "call", "check_call", "check_output", "system"):
-                owner = _root_attr_name(node.func.value).lower() if isinstance(node.func, ast.Attribute) else ""
-                if owner in ("subprocess", "os"):
-                    has_subprocess_exec = True
-
             # 1) Raw HF `model.generate(...)` or `getattr(model, "generate")(...)` bypassing Celeris
             if isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
                 owner = _root_attr_name(node.func.value).lower()
-                if owner in _MODEL_OBJ_NAMES and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                if owner in model_var_names and owner not in celeris_var_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
                             path=path,
@@ -359,7 +758,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 and node.func.func.id == "getattr"
                 and len(node.func.args) >= 2
             ):
-                ok_g, gval = _const_val(node.func.args[1])
+                ok_g, gval = _const_val(node.func.args[1], env)
                 if ok_g and gval == "generate" and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
@@ -371,6 +770,38 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
+            # 1a) SERIAL_SINGLE_ITEM_DECODE (P0): `for/while` calling `.generate([x])` or `.run([x])` with 1 item!
+            if in_loop and not is_internal and not is_test and isinstance(node.func, ast.Attribute):
+                owner = _root_attr_name(node.func.value).lower()
+                if (
+                    (cname == "generate")
+                    or (cname == "run" and (uses_ecosystem or uses_inference) and owner not in _NON_DECODE_RUN_OWNERS)
+                ):
+                    target_arg: ast.AST | None = node.args[0] if node.args else None
+                    if target_arg is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("prompts", "items"):
+                                target_arg = kw.value
+                                break
+                    if (
+                        target_arg is not None
+                        and _is_single_item_expr(target_arg, env)
+                        and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                        and not _has_pragma(lines, loop_ln, _ALLOW_CELERIS_RE)
+                    ):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P0",
+                                code="SERIAL_SINGLE_ITEM_DECODE",
+                                message=(
+                                    f"Serial B=1 decode inside loop (`{owner}.{cname}([single_item])`) defeats "
+                                    "continuous batching! Pass the full item list into a single `Celeris.generate(items)` call."
+                                ),
+                            )
+                        )
+
             # 1b) Celeris / ContinuousBatchDecoder invoked in a velarun-importing file WITHOUT batch_ctl=
             if (
                 imports_velarun
@@ -378,7 +809,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 and not is_test
                 and cname in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder")
             ):
-                kw_names = {kw.arg for kw in node.keywords if kw.arg is not None}
+                kw_names = {k for k, *_ in eff_kws}
                 if "batch_ctl" not in kw_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
@@ -395,36 +826,57 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
 
             # 1c) Static batch_size=1 / init_batch_size=1 on Celeris / ContinuousBatchDecoder
             if uses_ecosystem and not is_internal and not is_test and cname in ("generate", "run"):
-                for kw in node.keywords:
-                    if kw.arg in ("batch_size", "init_batch_size"):
-                        ok_c, val = _const_val(kw.value)
-                        if ok_c and val == 1 and not _has_pragma(lines, getattr(kw, "lineno", ln), _ALLOW_CELERIS_RE):
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name in ("batch_size", "init_batch_size") and ok_c and val == 1:
+                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
                             findings.append(
                                 LintFinding(
                                     path=path,
-                                    lineno=getattr(kw, "lineno", ln),
+                                    lineno=kln,
                                     priority="P0",
                                     code="LOCKED_EVAL_BS_ONE",
                                     message=(
-                                        f"Hardcoded `{kw.arg}=1` in `{cname}(...)` defeats continuous batching; "
+                                        f"Hardcoded `{kw_name}=1` in `{cname}(...)` defeats continuous batching; "
                                         "drive batch size via `EvalBatchClient` or pass > 1."
                                     ),
                                 )
                             )
 
+            # 1d) PREFILL_FULL_VOCAB_LOGITS (P1): calling `model(input_ids, ...)` without `logits_to_keep=`!
+            if (
+                (is_eval_script or uses_inference)
+                and (uses_ecosystem or imports_ml_gpu)
+                and not is_internal
+                and not is_test
+                and isinstance(node.func, ast.Name)
+                and node.func.id.lower() in model_var_names
+                and node.func.id.lower() not in celeris_var_names
+                and (len(node.args) > 0 or len(node.keywords) > 0)
+            ):
+                kw_names = {k for k, *_ in eff_kws}
+                if "logits_to_keep" not in kw_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                    findings.append(
+                        LintFinding(
+                            path=path,
+                            lineno=ln,
+                            priority="P1",
+                            code="PREFILL_FULL_VOCAB_LOGITS",
+                            message=(
+                                f"Direct `{node.func.id}(...)` forward call without `logits_to_keep=1` materializes "
+                                "full [B, L, V] logits (multi-GiB OOM risk on L4); pass `logits_to_keep=1` or "
+                                "annotate `# celeris-allow: <reason>`."
+                            ),
+                        )
+                    )
+
             # 2) Unjustified Celeris/VelaRun downgrades & unauthorized resume/heartbeat disabling
-            for kw in node.keywords:
-                if kw.arg is None:
-                    continue
-                ok_c, val = _const_val(kw.value)
+            for kw_name, _vnode, ok_c, val, kln in eff_kws:
                 if not ok_c:
                     continue
-                kln = getattr(kw, "lineno", ln)
-
                 if (
-                    (kw.arg == "perf_mode" and val == "eager")
+                    (kw_name == "perf_mode" and val == "eager")
                     or (
-                        kw.arg
+                        kw_name
                         in (
                             "forbid_math_sdpa",
                             "auto_token_budget",
@@ -443,14 +895,14 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 priority="P0",
                                 code="UNJUSTIFIED_DOWNGRADE",
                                 message=(
-                                    f"Hardcoded downgrade `{kw.arg}={val!r}` without `# celeris-allow: <reason>` justification."
+                                    f"Hardcoded downgrade `{kw_name}={val!r}` without `# celeris-allow: <reason>` justification."
                                 ),
                             )
                         )
 
                 if (
-                    (kw.arg in ("item_resume", "partial_heartbeat") and val is False)
-                    or (kw.arg == "no_resume" and val is True)
+                    (kw_name in ("item_resume", "partial_heartbeat") and val is False)
+                    or (kw_name == "no_resume" and val is True)
                 ):
                     if not _has_pragma(lines, kln, _ALLOW_NO_RESUME_RE):
                         findings.append(
@@ -460,13 +912,56 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 priority="P0",
                                 code="UNAUTHORIZED_RESUME_DISABLE",
                                 message=(
-                                    f"Disabling resume/heartbeat (`{kw.arg}={val!r}`) requires explicit user approval "
+                                    f"Disabling resume/heartbeat (`{kw_name}={val!r}`) requires explicit user approval "
                                     "comment `# user-approved-no-resume: <reason>`."
                                 ),
                             )
                         )
 
-        # 3) Hand-written fixed-step static batch loop `for i in range(0, len(xs), bs):` in inference files (P0!)
+        # 2b) OOM_SWALLOWED_IN_EXCEPT (P0): `except Exception:` swallowing CUDA OOM inside GPU/celeris eval script!
+        if (
+            isinstance(node, ast.Try)
+            and (uses_ecosystem or imports_ml_gpu)
+            and (uses_inference or is_eval_script)
+            and not is_internal
+            and not is_test
+            and _try_body_may_run_gpu(node.body)
+        ):
+            has_explicit_oom_handler = any(
+                (isinstance(h.type, ast.Name) and h.type.id == "OutOfMemoryError")
+                or (isinstance(h.type, ast.Attribute) and h.type.attr == "OutOfMemoryError")
+                or (
+                    isinstance(h.type, ast.Tuple)
+                    and any(
+                        (isinstance(e, ast.Name) and e.id == "OutOfMemoryError")
+                        or (isinstance(e, ast.Attribute) and e.attr == "OutOfMemoryError")
+                        for e in h.type.elts
+                    )
+                )
+                for h in node.handlers
+            )
+            if not has_explicit_oom_handler:
+                for handler in node.handlers:
+                    if not _handler_catches_oom(handler):
+                        continue
+                    hln = getattr(handler, "lineno", 1)
+                    if _handler_reraises_oom(handler) or _has_pragma(lines, hln, _ALLOW_CELERIS_RE):
+                        continue
+                    findings.append(
+                        LintFinding(
+                            path=path,
+                            lineno=hln,
+                            priority="P0",
+                            code="OOM_SWALLOWED_IN_EXCEPT",
+                            message=(
+                                "Broad `except Exception:` in GPU/eval script swallows `torch.OutOfMemoryError`, "
+                                "defeating OOM recovery and risking silent partial/empty JSON! Re-raise OOM via "
+                                "`if is_cuda_oom(exc): raise` or annotate `# celeris-allow: <reason>`."
+                            ),
+                        )
+                    )
+
+        # 3) Hand-written fixed-step static batch loop `for i in range(0, len(...), bs):` in inference files (P0!)
         if isinstance(node, ast.For) and uses_inference:
             it = node.iter
             if (
@@ -500,7 +995,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 if isinstance(sub, ast.Call):
                     cn = _call_name(sub)
                     loop_calls.add(cn)
-                    if cn in _MODEL_OBJ_NAMES:
+                    if cn.lower() in model_var_names and cn.lower() not in celeris_var_names:
                         has_model_call = True
             if (("forward_decode" in loop_calls) or has_model_call) and ({"argmax", "multinomial"} & loop_calls):
                 if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -518,18 +1013,31 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
-    # 4) Eval/bench/stage/runner script checks
-    fname = p_obj.name.lower()
-    is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
-    writes_json = any(tok in source for tok in _JSON_WRITE_MARKERS)
-    has_resume = any(tok in source for tok in _RESUME_MARKERS)
+        # Recurse with scoped constant propagation & loop tracking
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            child_env = _collect_scope_consts(node.body, env)
+            for child in ast.iter_child_nodes(node):
+                _visit_node(child, child_env, in_loop=False, loop_ln=0)
+        elif isinstance(node, (ast.For, ast.While)):
+            cur_loop_ln = getattr(node, "lineno", loop_ln)
+            for child in ast.iter_child_nodes(node):
+                _visit_node(child, env, in_loop=True, loop_ln=cur_loop_ln)
+        else:
+            for child in ast.iter_child_nodes(node):
+                _visit_node(child, env, in_loop=in_loop, loop_ln=loop_ln)
 
+    mod_env = _collect_scope_consts(tree.body)
+    for stmt in tree.body:
+        _visit_node(stmt, mod_env, in_loop=False, loop_ln=0)
+
+    # 4) Eval/bench/stage/runner script checks (pure AST markers + file-scoped pragmas!)
     if (
         is_eval_script
         and uses_inference
         and writes_json
         and not has_resume
         and not _has_pragma(lines, 1, _ALLOW_NO_RESUME_RE, whole_file=True)
+        and not _has_file_pragma(lines, "MISSING_ITEM_RESUME")
     ):
         findings.append(
             LintFinding(
@@ -553,7 +1061,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         and not imports_velarun
         and not is_internal
         and not is_test
-        and not _has_pragma(lines, 1, _ALLOW_CELERIS_RE, whole_file=True)
+        and not _has_file_pragma(lines, "MISSING_VELARUN_INTEGRATION")
     ):
         findings.append(
             LintFinding(
@@ -569,16 +1077,21 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             )
         )
 
-    # 5) Eval/stage script using velarun/celeris inference MUST instantiate EvalBatchClient
+    # 5) Eval/stage script using velarun/celeris inference MUST instantiate AND use EvalBatchClient
     if (
         is_eval_script
         and uses_ecosystem
         and uses_inference
         and not is_internal
         and not is_test
-        and not has_eval_batch_client_call
-        and not _has_pragma(lines, 1, _ALLOW_CELERIS_RE, whole_file=True)
+        and not has_used_eval_batch_client
+        and not _has_file_pragma(lines, "MISSING_EVAL_BATCH_CLIENT")
     ):
+        dead_hint = (
+            " (found unused/dead `EvalBatchClient(...)` variable never passed to `batch_ctl=` or `.poll_batch()`!)"
+            if has_dead_eval_batch_client
+            else ""
+        )
         findings.append(
             LintFinding(
                 path=path,
@@ -586,8 +1099,8 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 priority="P0",
                 code="MISSING_EVAL_BATCH_CLIENT",
                 message=(
-                    "Eval/stage inference script imports `velarun`/`celeris` without instantiating `EvalBatchClient`; "
-                    "wire `EvalBatchClient` + `velarun.Scheduler(EvalBatchPlugin)` for live hot-upshift."
+                    "Eval/stage inference script imports `velarun`/`celeris` without wiring `EvalBatchClient`"
+                    f"{dead_hint}; wire `EvalBatchClient` + `velarun.Scheduler(EvalBatchPlugin)` for live hot-upshift."
                 ),
             )
         )
@@ -596,11 +1109,11 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     if (
         _LAUNCHER_FILENAME_RE.search(fname)
         and has_subprocess_exec
-        and _WORKER_TARGET_RE.search(source)
-        and not any(tok in source for tok in _SCHED_MARKERS)
+        and has_subprocess_worker_target
+        and not has_sched_markers
         and not is_internal
         and not is_test
-        and not _has_pragma(lines, 1, _ALLOW_CELERIS_RE, whole_file=True)
+        and not _has_file_pragma(lines, "BYPASSED_VELARUN_SCHEDULER")
     ):
         findings.append(
             LintFinding(

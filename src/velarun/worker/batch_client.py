@@ -11,10 +11,12 @@ import hmac
 import json
 import os
 import re
+import sys
 import time
 import traceback
 from typing import Any
 
+from velarun.worker import ipc_schema
 from velarun.worker.io import atomic_write_json
 
 EVAL_BS_CTRL_ENV = "VR_EVAL_BS_CTRL"
@@ -22,8 +24,11 @@ EVAL_BS_ACK_ENV = "VR_EVAL_BS_ACK"
 SCHED_PID_ENV = "VR_SCHED_PID"
 SCHED_TOKEN_ENV = "VR_SCHED_TOKEN"
 SCHED_HANDSHAKE_ENV = "VR_SCHED_HANDSHAKE"
+WARM_EVAL_BS_ENV = "VR_WARM_EVAL_BS"
 LEGACY_EVAL_BS_CTRL_ENVS = ("VR_EVAL_BS_CTRL_FILE",)
 LEGACY_EVAL_BS_ACK_ENVS = ("VR_EVAL_BS_ACK_FILE",)
+
+_WARM_EVAL_BS_CONSUMED: bool = False
 
 
 class VelarunBypassError(RuntimeError):
@@ -281,6 +286,29 @@ class EvalBatchClient:
                 context=f"EvalBatchClient({self.tag})",
             )
             self._handshake_verified = True
+            if os.name == "nt":
+                try:
+                    from velarun.worker.torch_guard import enforce_wddm_vram_guard
+
+                    enforce_wddm_vram_guard()
+                except Exception:
+                    pass
+
+        # Honor warm-start BS handoff from Scheduler on the FIRST client in this process
+        global _WARM_EVAL_BS_CONSUMED
+        if not _WARM_EVAL_BS_CONSUMED:
+            raw_warm = os.environ.get(WARM_EVAL_BS_ENV, "").strip()
+            if raw_warm:
+                try:
+                    warm_bs = int(raw_warm)
+                except ValueError:
+                    warm_bs = 0
+                if warm_bs > self.batch_size:
+                    if self.max_batch_size > 0:
+                        warm_bs = min(warm_bs, self.max_batch_size)
+                    warm_bs = max(self.min_batch_size, warm_bs)
+                    self.batch_size = warm_bs
+                _WARM_EVAL_BS_CONSUMED = True
 
         self._client_id = f"{os.getpid()}:{time.monotonic_ns()}"
         self.oom_ceiling: int | None = None
@@ -289,11 +317,13 @@ class EvalBatchClient:
         self.last_phase = ""
         self.last_seq = 0
         self._last_legacy_bs: int | None = None
+        self._ctrl_stat_sig: tuple[int, int, int] | None = None
+        self._ctrl_cached_doc: dict[str, Any] | None = None
         # Baseline `last_seq` to any pre-existing command already in `ctrl_path` (e.g. scheduler `init`
         # or a prior task's upshift inside a persistent `ResidentChainRunner`) so a fresh client always
         # starts at its own `initial_batch_size` and only adopts commands issued AFTER it was created.
         if self.ctrl_path:
-            init_doc = _read_json_safe(self.ctrl_path)
+            init_doc = self._read_ctrl_cached(force=True)
             if isinstance(init_doc, dict):
                 raw_init_seq = init_doc.get("seq")
                 if raw_init_seq is not None:
@@ -316,7 +346,7 @@ class EvalBatchClient:
         self._last_oom_step = -1
         self._acked_initial = False
         self._acked_step1 = False
-        self._peak_bs_seen: int = self.initial_batch_size
+        self._peak_bs_seen: int = self.batch_size
         self._oom_bs_trail: list[int] = []
         self._spiral_alerted_bs: int | None = None
         self.alerts_emitted: list[str] = []
@@ -326,36 +356,89 @@ class EvalBatchClient:
         self._last_active_tokens: int = 0
         self._last_token_budget_pauses: int = 0
         self._last_watermark_pauses: int = 0
+        self._last_tokens_per_sec: float = 0.0
+        self._last_phase_prompt_len: int = 0
+        self._last_cap: int = 0
+        self._last_oom_was_capped: bool = False
         self._last_ack_mono: float = 0.0
         self._last_acked_step: int = -1
         self._ack_throttle_s: float = 2.0
+
+    def _read_ctrl_cached(self, *, force: bool = False) -> dict[str, Any] | None:
+        """Read `ctrl_path` JSON only when `(st_mtime_ns, st_size, st_ino)` changed (zero open/parse when idle)."""
+        if not self.ctrl_path:
+            return None
+        try:
+            st = os.stat(self.ctrl_path)
+            sig = (int(st.st_mtime_ns), int(st.st_size), int(getattr(st, "st_ino", 0)))
+        except OSError:
+            self._ctrl_stat_sig = None
+            self._ctrl_cached_doc = None
+            return None
+        if (not force) and self._ctrl_stat_sig is not None and sig == self._ctrl_stat_sig:
+            return self._ctrl_cached_doc
+        doc = _read_json_safe(self.ctrl_path)
+        if isinstance(doc, dict):
+            self._ctrl_stat_sig = sig
+            self._ctrl_cached_doc = doc
+            return doc
+        return None
+
+    @staticmethod
+    def _sample_allocator_telemetry() -> tuple[float, float, float]:
+        """O(1), zero-CUDA-sync allocator and Windows DXGI non-local VRAM telemetry."""
+        torch_res_gb = 0.0
+        torch_alloc_gb = 0.0
+        dxgi_nl_gb = 0.0
+        torch_mod = sys.modules.get("torch")
+        cuda_active = False
+        if torch_mod is not None:
+            try:
+                cuda_mod = getattr(torch_mod, "cuda", None)
+                if cuda_mod is not None and cuda_mod.is_available() and cuda_mod.is_initialized():
+                    cuda_active = True
+                    torch_res_gb = round(float(cuda_mod.memory_reserved()) / float(1024 ** 3), 3)
+                    torch_alloc_gb = round(float(cuda_mod.memory_allocated()) / float(1024 ** 3), 3)
+            except Exception:
+                pass
+        if os.name == "nt" and cuda_active:
+            try:
+                from velarun.scheduler._nvml import dxgi_query_process_vram
+
+                info = dxgi_query_process_vram()
+                if info is not None:
+                    dxgi_nl_gb = float(info[2])
+            except Exception:
+                pass
+        return torch_res_gb, torch_alloc_gb, dxgi_nl_gb
 
     def _write_ack(self, step: int, *, phase: str = "") -> None:
         if not self.ack_path:
             return
         oom_val = int(self.oom_ceiling) if self.oom_ceiling is not None else None
-        payload = {
-            "client_id": self._client_id,
-            "batch_size": int(self.batch_size),
-            "active_bs": int(self.batch_size),
-            "initial_batch_size": int(self.initial_batch_size),
-            "max_batch_size": int(self.max_batch_size),
-            "oom_ceiling": oom_val,
-            "oom_bs": oom_val,
-            "oom_count": int(self.oom_count),
-            "oom_phase": str(self.last_oom_phase or ""),
-            "seq": int(self.last_seq),
-            "ack_seq": int(self.last_seq),
-            "step": int(step),
-            "phase": str(phase or ""),
-            "live_bs": int(getattr(self, "_last_live_bs", 0)),
-            "live_bs_reported": bool(getattr(self, "_live_bs_reported", False)),
-            "remaining_items": int(getattr(self, "_last_remaining_items", 0)),
-            "active_tokens": int(getattr(self, "_last_active_tokens", 0)),
-            "token_budget_pauses": int(getattr(self, "_last_token_budget_pauses", 0)),
-            "watermark_pauses": int(getattr(self, "_last_watermark_pauses", 0)),
-            "ts": round(time.time(), 2),
-        }
+        torch_res_gb, torch_alloc_gb, dxgi_nl_gb = self._sample_allocator_telemetry()
+        payload = ipc_schema.build_ack_msg(
+            client_id=self._client_id,
+            active_bs=int(self.batch_size),
+            initial_batch_size=int(self.initial_batch_size),
+            max_batch_size=int(self.max_batch_size),
+            oom_bs=oom_val,
+            oom_count=int(self.oom_count),
+            oom_phase=str(self.last_oom_phase or ""),
+            ack_seq=int(self.last_seq),
+            step=int(step),
+            phase=str(phase or ""),
+            live_bs=int(getattr(self, "_last_live_bs", 0)),
+            live_bs_reported=bool(getattr(self, "_live_bs_reported", False)),
+            remaining_items=int(getattr(self, "_last_remaining_items", 0)),
+            active_tokens=int(getattr(self, "_last_active_tokens", 0)),
+            token_budget_pauses=int(getattr(self, "_last_token_budget_pauses", 0)),
+            watermark_pauses=int(getattr(self, "_last_watermark_pauses", 0)),
+            tokens_per_sec=float(getattr(self, "_last_tokens_per_sec", 0.0)),
+            torch_reserved_gb=torch_res_gb,
+            torch_allocated_gb=torch_alloc_gb,
+            dxgi_nonlocal_gb=dxgi_nl_gb,
+        )
         try:
             atomic_write_json(self.ack_path, payload, indent=2)
             self._last_ack_mono = time.monotonic()
@@ -374,6 +457,9 @@ class EvalBatchClient:
         active_tokens: int = 0,
         token_budget_pauses: int = 0,
         watermark_pauses: int = 0,
+        prompt_len_hint: int = 0,
+        tokens_per_sec: float = 0.0,
+        force: bool = False,
     ) -> int:
         """Read scheduler batch-size command at batch boundary and emit ack when state advances."""
         if int(cap or 0) == 1:
@@ -390,16 +476,21 @@ class EvalBatchClient:
             self._handshake_verified = True
         step_i = max(0, int(step))
         phase_s = str(phase or "")
+        cap_i = max(0, int(cap or 0))
+        self._last_cap = cap_i
         live_i = max(0, int(live_bs)) if live_bs is not None else 0
         rem_i = max(0, int(remaining_items or 0))
         tok_i = max(0, int(active_tokens or 0))
         tp_i = max(0, int(token_budget_pauses or 0))
         wp_i = max(0, int(watermark_pauses or 0))
+        new_plen = max(0, int(prompt_len_hint or 0))
+        tps_f = max(0.0, float(tokens_per_sec or 0.0))
         prev_live = int(getattr(self, "_last_live_bs", 0))
         prev_rem = int(getattr(self, "_last_remaining_items", 0))
         prev_tok = int(getattr(self, "_last_active_tokens", 0))
         prev_tp = int(getattr(self, "_last_token_budget_pauses", 0))
         prev_wp = int(getattr(self, "_last_watermark_pauses", 0))
+        prev_plen = int(getattr(self, "_last_phase_prompt_len", 0))
         changed = False
         seq_adv = False
         phase_unlocked = False
@@ -413,6 +504,7 @@ class EvalBatchClient:
             self._live_bs_reported = False
             self._last_acked_step = -1
             self._acked_step1 = False
+            self._last_tokens_per_sec = 0.0
         elif step_i < int(getattr(self, "_last_acked_step", -1)):
             # Same-phase wave restart (step counter reset back to 0..k)
             self._last_acked_step = -1
@@ -424,6 +516,8 @@ class EvalBatchClient:
         self._last_active_tokens = max(prev_tok, tok_i) if tok_i > 0 else prev_tok
         self._last_token_budget_pauses = max(prev_tp, tp_i)
         self._last_watermark_pauses = max(prev_wp, wp_i)
+        if tps_f > 0.0:
+            self._last_tokens_per_sec = tps_f
         high_prio_demand = (
             (self._last_live_bs > prev_live)
             or (self._last_remaining_items > prev_rem)
@@ -439,38 +533,87 @@ class EvalBatchClient:
             self.last_phase = phase_s
         if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
             self._consecutive_ooms = 0
-        if phase_s and self.last_oom_phase and phase_s != self.last_oom_phase:
+
+        # Phase-transition OOM unlock & prompt-length-aware batch scaling (fixes B3 OOM cascade)
+        was_oom_phase = bool(phase_s and self.last_oom_phase and phase_s != self.last_oom_phase)
+        if was_oom_phase:
             self.oom_ceiling = None
             self.last_oom_phase = ""
             self._consecutive_ooms = 0
             self._safe_prev_bs = None
             self._oom_bs_trail.clear()
             self._spiral_alerted_bs = None
-            target_restore = self.initial_batch_size
-            if self.max_batch_size > 0:
-                target_restore = min(target_restore, self.max_batch_size)
-            if self.batch_size < target_restore:
-                old_bs = self.batch_size
-                self.batch_size = target_restore
-                changed = True
-                print(f"{self.tag} B{old_bs} → B{target_restore}  (phase={phase_s} reset)", flush=True)
-            self._peak_bs_seen = self.batch_size
             phase_unlocked = True
 
+        if phase_changed or was_oom_phase:
+            upper_init = self.initial_batch_size
+            if self.max_batch_size > 0:
+                upper_init = min(upper_init, self.max_batch_size)
+            if new_plen > 0 and prev_plen > 0 and new_plen > prev_plen:
+                # Longer prompts in the new phase -> scale proportionally downward, never upward!
+                scaled = int(self.batch_size * prev_plen / new_plen)
+                target_bs_p = max(self.min_batch_size, min(upper_init, scaled))
+                if target_bs_p < self.batch_size:
+                    old_bs = self.batch_size
+                    self.batch_size = target_bs_p
+                    changed = True
+                    print(
+                        f"{self.tag} B{old_bs} → B{target_bs_p}  "
+                        f"(phase={phase_s} plen {prev_plen}→{new_plen})",
+                        flush=True,
+                    )
+            elif was_oom_phase:
+                if new_plen > 0 and prev_plen > 0 and new_plen <= prev_plen:
+                    # Shorter or equal prompts -> safe to restore up to initial_batch_size
+                    if self.batch_size < upper_init:
+                        old_bs = self.batch_size
+                        self.batch_size = upper_init
+                        changed = True
+                        print(f"{self.tag} B{old_bs} → B{upper_init}  (phase={phase_s} reset)", flush=True)
+                elif self._last_oom_was_capped or (
+                    self.batch_size <= self.min_batch_size and upper_init > self.min_batch_size
+                ):
+                    # Escaping a capped/B1 heavy phase (e.g. white-box cap=2 -> B1) back to normal eval
+                    if self.batch_size < upper_init:
+                        old_bs = self.batch_size
+                        self.batch_size = upper_init
+                        changed = True
+                        print(f"{self.tag} B{old_bs} → B{upper_init}  (phase={phase_s} reset)", flush=True)
+                else:
+                    # Unknown new prompt length after uncapped OOM: keep min(cur_bs, initial_bs) so we
+                    # never blindly jump ABOVE an OOM-clamped BS into a potentially longer phase!
+                    kept_bs = max(self.min_batch_size, min(self.batch_size, upper_init))
+                    if kept_bs != self.batch_size:
+                        old_bs = self.batch_size
+                        self.batch_size = kept_bs
+                        changed = True
+                        print(f"{self.tag} B{old_bs} → B{kept_bs}  (phase={phase_s} clamp)", flush=True)
+            if was_oom_phase:
+                self._last_oom_was_capped = False
+                self._peak_bs_seen = self.batch_size
+
+        if new_plen > 0:
+            self._last_phase_prompt_len = new_plen
+        elif phase_changed:
+            self._last_phase_prompt_len = 0
+
         if self.ctrl_path:
-            doc = _read_json_safe(self.ctrl_path)
-            if isinstance(doc, dict) and ("batch_size" in doc or "target_bs" in doc):
-                raw_seq = doc.get("seq")
+            doc = self._read_ctrl_cached(force=bool(force or not self._acked_initial))
+            parsed_ctrl = ipc_schema.parse_ctrl_msg(doc) if isinstance(doc, dict) else None
+            if parsed_ctrl is not None:
+                raw_seq = parsed_ctrl.get("seq")
                 seq = int(raw_seq or 0) if raw_seq is not None else None
-                raw_val = doc.get("batch_size") if doc.get("batch_size") is not None else doc.get("target_bs")
-                raw_bs = max(self.min_batch_size, int(raw_val or self.batch_size))
+                raw_bs = max(self.min_batch_size, int(parsed_ctrl.get("batch_size") or self.batch_size))
                 is_new_cmd = (seq > self.last_seq) if seq is not None else (raw_bs != self._last_legacy_bs)
                 if is_new_cmd:
                     seq_adv = True
                     target_bs = raw_bs
                     if self.max_batch_size > 0:
                         target_bs = min(target_bs, self.max_batch_size)
-                    allow_reprobe = bool(doc.get("allow_reprobe"))
+                    allow_reprobe = bool(parsed_ctrl.get("allow_reprobe", False))
+                    allow_downshift = bool(parsed_ctrl.get("allow_downshift", True))
+                    reason_s = str(parsed_ctrl.get("reason") or "")
+                    force_downshift = reason_s.startswith(("phase_reset", "oom_", "pressure_", "wddm_"))
                     if allow_reprobe and self.oom_ceiling is not None and target_bs >= self.oom_ceiling:
                         self.oom_ceiling = None
                     if self.oom_ceiling is not None and target_bs >= self.oom_ceiling:
@@ -482,6 +625,15 @@ class EvalBatchClient:
                         self._peak_bs_seen = max(self._peak_bs_seen, self.batch_size)
                         changed = True
                         print(f"{self.tag} B{old_bs} → B{target_bs}", flush=True)
+                    elif target_bs < self.batch_size and (allow_downshift or force_downshift):
+                        old_bs = self.batch_size
+                        new_bs = max(self.min_batch_size, target_bs)
+                        if new_bs < old_bs:
+                            self.batch_size = new_bs
+                            if self._safe_prev_bs is not None and self._safe_prev_bs > new_bs:
+                                self._safe_prev_bs = new_bs
+                            changed = True
+                            print(f"{self.tag} B{old_bs} → B{new_bs} (downshift)", flush=True)
                     if seq is not None:
                         self.last_seq = seq
                     else:
@@ -573,6 +725,11 @@ class EvalBatchClient:
         self._last_oom_step = step_i
         self.oom_count += 1
         self.last_oom_phase = str(phase or "")
+        self._last_oom_was_capped = bool(
+            (act_bs > 0 and act_bs < int(self.batch_size))
+            or (self._last_cap > 0 and self._last_cap < self.initial_batch_size)
+        )
+        self._ctrl_stat_sig = None
         self.oom_ceiling = failed_bs if self.oom_ceiling is None else min(self.oom_ceiling, failed_bs)
         self.batch_size = fallback_bs
         self._peak_bs_seen = max(self._peak_bs_seen, failed_bs)

@@ -499,6 +499,7 @@ class EvalBatchPlugin(DefaultTaskPlugin):
         *,
         eval_rungs: tuple[int, ...] | None = None,
         eval_scripts: tuple[str, ...] = (),
+        scripts: tuple[str, ...] = (),
         hot_upshift: bool = True,
         roofline_knee: float = 64.0,
         **kwargs,
@@ -512,7 +513,7 @@ class EvalBatchPlugin(DefaultTaskPlugin):
                 "Live dynamic evaluation batch upshifting must remain enabled."
             )
         self.eval_rungs = tuple(sorted({int(x) for x in (eval_rungs or self.DEFAULT_EVAL_RUNGS) if int(x) > 0}, reverse=True))
-        self.eval_scripts = frozenset(eval_scripts)
+        self.eval_scripts = frozenset(tuple(eval_scripts or ()) + tuple(scripts or ()))
         self.hot_upshift = True
         self.roofline_knee = float(roofline_knee)
 

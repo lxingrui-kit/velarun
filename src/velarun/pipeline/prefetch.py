@@ -61,10 +61,12 @@ def prewarm_safetensors_pagecache(
     max_bytes: int | None = None,
     chunk_bytes: int = 4 << 20,
 ) -> int:
-    """Sequentially stream `.safetensors` shards into the OS Page Cache (zero retained Python RAM).
+    """Warm `.safetensors` shards into the OS Page Cache (cgroup-safe, zero heap churn).
 
-    Call from a background prefetch thread so the upcoming `AutoModelForCausalLM.from_pretrained()`
-    hits hot kernel page cache instead of cold NVMe / cloud-volume I/O (2x-4x faster model load).
+    Uses cgroup-aware `host_avail_ram_gb()` (skipping prewarm if < 4.0 GiB available so
+    containers are never OOM-killed), `os.posix_fadvise(..., POSIX_FADV_WILLNEED)` on Linux
+    (zero heap allocation / zero userspace copy), and a single reusable `bytearray` +
+    `readinto()` buffer fallback on platforms without `posix_fadvise` (e.g. Windows).
     Returns total bytes warmed.
     """
     from pathlib import Path
@@ -78,28 +80,54 @@ def prewarm_safetensors_pagecache(
     warmed = 0
     limit = int(max_bytes) if (max_bytes is not None and int(max_bytes) > 0) else None
     if limit is None:
+        avail_gb: float | None = None
         try:
-            with open("/proc/meminfo", encoding="utf-8") as mf:
-                for line in mf:
-                    if line.startswith("MemAvailable:"):
-                        avail_b = int(line.split()[1]) * 1024
-                        # Never consume more than 40% of currently available RAM for background prewarm
-                        limit = max(256 << 20, int(avail_b * 0.40))
-                        break
-        except OSError:
-            pass
+            from velarun.scheduler.gpu import host_avail_ram_gb
+
+            avail_gb = host_avail_ram_gb()
+        except Exception:
+            avail_gb = None
+        if avail_gb is not None:
+            if avail_gb < 4.0:
+                return 0
+            limit = max(256 << 20, int(avail_gb * float(1024**3) * 0.35))
+
+    has_fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED")
     step = max(65536, int(chunk_bytes))
+    reusable_buf: bytearray | None = None
+    reusable_mv: memoryview | None = None
+
     for fp in shards:
         try:
+            fsize = int(fp.stat().st_size)
+        except OSError:
+            continue
+        if fsize <= 0:
+            continue
+        to_warm = fsize if limit is None else min(fsize, limit - warmed)
+        if to_warm <= 0:
+            return warmed
+        try:
             with open(fp, "rb") as fh:
-                while True:
-                    to_read = step if limit is None else min(step, limit - warmed)
-                    if to_read <= 0:
-                        return warmed
-                    buf = fh.read(to_read)
-                    if not buf:
+                if has_fadvise:
+                    try:
+                        os.posix_fadvise(fh.fileno(), 0, to_warm, os.POSIX_FADV_WILLNEED)
+                        warmed += to_warm
+                        continue
+                    except OSError:
+                        pass
+                if reusable_buf is None:
+                    reusable_buf = bytearray(step)
+                    reusable_mv = memoryview(reusable_buf)
+                assert reusable_mv is not None
+                rem = to_warm
+                while rem > 0:
+                    want = min(step, rem)
+                    n = fh.readinto(reusable_mv[:want])
+                    if not n:
                         break
-                    warmed += len(buf)
+                    warmed += int(n)
+                    rem -= int(n)
         except OSError:
             continue
     return warmed
@@ -125,12 +153,13 @@ class AssetSpec:
 @dataclass
 class _AssetRecord:
     spec: AssetSpec
-    state: Literal["idle", "loading", "ready", "evicted", "error"] = "idle"
+    state: Literal["idle", "loading", "ready", "evicted", "error", "deferred"] = "idle"
     value: Any = None
     error: str | None = None
     prep_s: float = 0.0
     active_pins: int = 0
     remaining_uses: int = 0
+    foreground: bool = False
     future: Future[Any] | None = None
 
 
@@ -279,22 +308,32 @@ class AsyncAssetPool:
                 self._prefetch_order.append(key)
             self._schedule_prefetches_locked()
 
+    def _wake_deferred_locked(self) -> None:
+        for r in self._records.values():
+            if r.state == "deferred":
+                r.state = "idle"
+
     def drop_future_use(self, key: str, count: int = 1) -> bool:
         """Drop cancelled/skipped future uses; evicts immediately if pins==0 and remaining==0."""
-        evicted = False
+        detached: tuple[AssetSpec, Any] | None = None
         with self._cv:
             rec = self._records.get(key)
             if rec is None:
                 return False
             rec.remaining_uses = max(0, rec.remaining_uses - max(0, int(count)))
             if rec.active_pins == 0 and rec.remaining_uses == 0:
-                evicted = self._evict_locked(rec)
-                if evicted:
-                    self._schedule_prefetches_locked()
-                    self._cv.notify_all()
-        return evicted
+                detached = self._detach_for_eviction_locked(rec)
+        if detached is not None:
+            self._run_eviction_unlocked(*detached)
+            with self._cv:
+                self._wake_deferred_locked()
+                self._schedule_prefetches_locked()
+                self._cv.notify_all()
+            return True
+        return False
 
     def _has_budget_for_locked(self, spec: AssetSpec) -> tuple[bool, str]:
+        """Fast lock-safe local disk check (remote HTTP model size checks run outside lock in worker)."""
         free_gb = float(self._free_disk_gb_fn(spec.disk_probe_dir))
         # Reserve `est_disk_gb` for all currently in-flight concurrent downloads so we never overcommit disk!
         in_flight_gb = sum(
@@ -306,10 +345,6 @@ class AsyncAssetPool:
         needed_gb = float(spec.min_free_disk_gb) + float(spec.est_disk_gb)
         if needed_gb > 0.0 and effective_free_gb < needed_gb:
             return False, f"disk({effective_free_gb:.1f}G<{needed_gb:.1f}G)"
-        if spec.kind == "model" and spec.model_id and self._can_prefetch_model_fn is not None:
-            ok, reason, _ = self._can_prefetch_model_fn(spec.model_id)
-            if not ok:
-                return False, reason
         return True, "ok"
 
     def _load_asset_value(self, spec: AssetSpec) -> Any:
@@ -351,6 +386,7 @@ class AsyncAssetPool:
             and spec.kind == "model"
             and isinstance(val, str)
             and os.path.isdir(val)
+            and hasattr(os, "posix_fadvise")
         ):
             prewarm_safetensors_pagecache(val)
         return val
@@ -361,22 +397,55 @@ class AsyncAssetPool:
             if rec is None:
                 return None
             spec = rec.spec
+            should_probe_budget = (
+                spec.kind == "model"
+                and bool(spec.model_id)
+                and self._can_prefetch_model_fn is not None
+                and (not rec.foreground)
+                and rec.active_pins == 0
+            )
+
+        # Run potentially blocking HTTP `can_prefetch_model_fn` completely OUTSIDE `self._lock`!
+        if should_probe_budget and self._can_prefetch_model_fn is not None and spec.model_id:
+            try:
+                ok_budget, _reason, _ = self._can_prefetch_model_fn(spec.model_id)
+            except Exception:
+                ok_budget = True
+            if not ok_budget:
+                with self._cv:
+                    # If a consumer arrived and pinned this asset while we probed, proceed with loading!
+                    if rec.active_pins == 0 and not rec.foreground:
+                        rec.state = "deferred"
+                        rec.future = None
+                        self._schedule_prefetches_locked()
+                        self._cv.notify_all()
+                        return None
+
         t0 = time.monotonic()
         try:
             val = self._load_asset_value(spec)
             dt = max(0.0, time.monotonic() - t0)
+            detached: tuple[AssetSpec, Any] | None = None
             with self._cv:
                 rec.value = val
                 rec.prep_s = dt
                 rec.error = None
                 rec.state = "ready"
+                rec.foreground = False
                 rec.future = None
-                # If all future references were cancelled while downloading, evict right away!
+                # If all future references were cancelled while downloading, detach for immediate eviction!
                 if rec.active_pins == 0 and rec.remaining_uses == 0:
-                    self._evict_locked(rec)
-                # Always wake queued models/assets once a worker slot or model download slot frees up!
-                self._schedule_prefetches_locked()
-                self._cv.notify_all()
+                    detached = self._detach_for_eviction_locked(rec)
+                else:
+                    # Always wake queued models/assets once a worker slot or model download slot frees up!
+                    self._schedule_prefetches_locked()
+                    self._cv.notify_all()
+            if detached is not None:
+                self._run_eviction_unlocked(*detached)
+                with self._cv:
+                    self._wake_deferred_locked()
+                    self._schedule_prefetches_locked()
+                    self._cv.notify_all()
             try:
                 from velarun.logging import runlog as _rl
 
@@ -391,6 +460,7 @@ class AsyncAssetPool:
                 rec.error = err_msg
                 rec.prep_s = dt
                 rec.state = "error"
+                rec.foreground = False
                 rec.future = None
                 self._schedule_prefetches_locked()
                 self._cv.notify_all()
@@ -416,7 +486,7 @@ class AsyncAssetPool:
             rec = self._records.get(key)
             if rec is None or rec.remaining_uses <= 0:
                 continue
-            if rec.state in ("ready", "loading", "error"):
+            if rec.state in ("ready", "loading", "error", "deferred"):
                 continue
             if rec.spec.kind == "model" and models_in_flight >= self._max_concurrent_models:
                 # Never let a future stage's multi-GB model contend for bandwidth with the active model!
@@ -424,10 +494,11 @@ class AsyncAssetPool:
             ok, _reason = self._has_budget_for_locked(rec.spec)
             if not ok:
                 # Blocked on disk/RAM right now; will automatically wake up as soon as an earlier
-                # asset's RAII handle exits and triggers `_evict_locked()`!
+                # asset's RAII handle exits and triggers eviction!
                 continue
             pool = self._ensure_pool_locked()
             rec.state = "loading"
+            rec.foreground = False
             rec.error = None
             rec.future = pool.submit(self._worker_load, key)
             in_flight += 1
@@ -436,13 +507,18 @@ class AsyncAssetPool:
             started += 1
         return started
 
-    def _evict_locked(self, rec: _AssetRecord) -> bool:
+    def _detach_for_eviction_locked(self, rec: _AssetRecord) -> tuple[AssetSpec, Any] | None:
         if rec.state != "ready":
-            return False
+            return None
         val = rec.value
         spec = rec.spec
         rec.value = None
         rec.state = "evicted"
+        self._evicted_keys.append(spec.key)
+        return spec, val
+
+    @staticmethod
+    def _run_eviction_unlocked(spec: AssetSpec, val: Any) -> None:
         try:
             if spec.evict_fn is not None:
                 spec.evict_fn(val)
@@ -460,10 +536,16 @@ class AsyncAssetPool:
                 _try_cuda_empty_cache()
         except Exception:
             pass
-        self._evicted_keys.append(spec.key)
+
+    def _evict_locked(self, rec: _AssetRecord) -> bool:
+        detached = self._detach_for_eviction_locked(rec)
+        if detached is None:
+            return False
+        self._run_eviction_unlocked(*detached)
         return True
 
     def _release_pin(self, key: str) -> None:
+        detached: tuple[AssetSpec, Any] | None = None
         with self._cv:
             rec = self._records.get(key)
             if rec is None:
@@ -471,7 +553,12 @@ class AsyncAssetPool:
             rec.active_pins = max(0, rec.active_pins - 1)
             rec.remaining_uses = max(0, rec.remaining_uses - 1)
             if rec.active_pins == 0 and rec.remaining_uses == 0:
-                self._evict_locked(rec)
+                detached = self._detach_for_eviction_locked(rec)
+        if detached is not None:
+            # Run potentially slow evict_fn / rmtree / gc.collect OUTSIDE `self._lock`!
+            self._run_eviction_unlocked(*detached)
+            with self._cv:
+                self._wake_deferred_locked()
                 # Instantly unblock any space-constrained upcoming model/bench prefetch!
                 self._schedule_prefetches_locked()
                 self._cv.notify_all()
@@ -491,10 +578,11 @@ class AsyncAssetPool:
                 raise KeyError(f"Unknown asset key: {key!r}")
             # Pin immediately so concurrent eviction cannot touch it while we wait or use it
             rec.active_pins += 1
+            rec.foreground = True
             if rec.remaining_uses < rec.active_pins:
                 rec.remaining_uses = rec.active_pins
             was_prefetched = rec.state in ("ready", "loading")
-            if rec.state in ("idle", "evicted", "error"):
+            if rec.state in ("idle", "evicted", "error", "deferred"):
                 # Kick off load now (foreground fallback if budget previously blocked background prefetch)
                 pool = self._ensure_pool_locked()
                 rec.state = "loading"
@@ -508,6 +596,19 @@ class AsyncAssetPool:
                     rec.active_pins = max(0, rec.active_pins - 1)
                     raise TimeoutError(f"Timed out waiting for asset {key!r}")
                 self._cv.wait(timeout=rem)
+
+            # Edge case: worker deferred right before foreground pin took effect -> immediately relaunch
+            if rec.state == "deferred":
+                pool = self._ensure_pool_locked()
+                rec.state = "loading"
+                rec.error = None
+                rec.future = pool.submit(self._worker_load, key)
+                while rec.state == "loading":
+                    rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+                    if deadline is not None and rem <= 0.0:
+                        rec.active_pins = max(0, rec.active_pins - 1)
+                        raise TimeoutError(f"Timed out waiting for asset {key!r}")
+                    self._cv.wait(timeout=rem)
 
             if rec.state == "error":
                 err_msg = rec.error or "unknown error"
@@ -591,12 +692,15 @@ class AsyncAssetPool:
                 "total_prep_s": round(self._total_prep_s, 2),
                 "total_folded_s": round(self._total_folded_s, 2),
                 "total_wait_s": round(self._total_wait_s, 2),
+                "evicted": len(self._evicted_keys),
+                "overlapped": bool(self.enabled and self._total_folded_s > 0.0),
                 "resident_keys": resident,
                 "loading_keys": loading,
                 "evicted_keys": list(self._evicted_keys),
             }
 
     def close(self) -> None:
+        to_evict: list[tuple[AssetSpec, Any]] = []
         with self._cv:
             self._closed = True
             pool = self._pool
@@ -606,8 +710,12 @@ class AsyncAssetPool:
                     rec.future.cancel()
                     rec.future = None
                 if rec.state == "ready":
-                    self._evict_locked(rec)
+                    detached = self._detach_for_eviction_locked(rec)
+                    if detached is not None:
+                        to_evict.append(detached)
             self._cv.notify_all()
+        for spec, val in to_evict:
+            self._run_eviction_unlocked(spec, val)
         if pool is not None:
             pool.shutdown(wait=False, cancel_futures=True)
 

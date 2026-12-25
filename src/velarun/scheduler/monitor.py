@@ -154,6 +154,9 @@ class Monitor:
         self.avail_ram_gb: float | None = None
         self.load1: float = 0.0
         self.n_cpu: int = 1
+        self._last_sample_mono: float = 0.0
+        self._last_snap_sig: str = ""
+        self._last_snap_write_mono: float = 0.0
 
         # Running jobs registered by engine: {name: {gpu, started, vram_est, live_peak, ctrl, ...}}
         self._active: dict[str, dict[str, Any]] = {}
@@ -175,6 +178,16 @@ class Monitor:
     def active_jobs(self) -> dict[str, dict[str, Any]]:
         with self._lock:
             return {k: dict(v) for k, v in self._active.items()}
+
+    def snapshot(self) -> tuple[dict[int, float], dict[int, float], float | None, float]:
+        """Return latest `(used_gb, util_pct, avail_ram_gb, age_s)` thread-safely."""
+        with self._lock:
+            age_s = (
+                max(0.0, time.monotonic() - self._last_sample_mono)
+                if self._last_sample_mono > 0.0
+                else float("inf")
+            )
+            return dict(self.used_gb), dict(self.util_pct), self.avail_ram_gb, age_s
 
     def sample_once(self) -> None:
         metrics = self._gpu_metrics_probe() if self._gpu_metrics_probe else {}
@@ -204,6 +217,7 @@ class Monitor:
             self.avail_ram_gb = ram
             self.load1 = l1
             self.n_cpu = ncpu
+            self._last_sample_mono = time.monotonic()
             self._sync_live_vram_watermarks_locked(used, apps, util=util, mem_util=mem_u, power_w=pwr)
             snap_jobs = {
                 name: {
@@ -303,14 +317,24 @@ class Monitor:
         disk: float,
     ) -> None:
         assert self.active_snapshot_path is not None
-        payload = {
-            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        body = {
             "gpu_used_gb": used,
             "gpu_util_pct": util,
             "avail_ram_gb": ram,
             "disk_free_gb": disk,
             "active_jobs": jobs,
             "running": jobs,
+        }
+        now_m = time.monotonic()
+        try:
+            sig = json.dumps(body, ensure_ascii=False, sort_keys=True)
+        except Exception:
+            sig = ""
+        if sig and sig == self._last_snap_sig and (now_m - self._last_snap_write_mono) < 10.0:
+            return
+        payload = {
+            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            **body,
         }
         try:
             d = os.path.dirname(os.path.abspath(self.active_snapshot_path))
@@ -320,6 +344,8 @@ class Monitor:
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(payload, fh, ensure_ascii=False, indent=1)
             os.replace(tmp, self.active_snapshot_path)
+            self._last_snap_sig = sig
+            self._last_snap_write_mono = now_m
         except OSError:
             pass
 

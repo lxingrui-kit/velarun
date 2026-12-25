@@ -15,7 +15,7 @@ Coordinates:
 from __future__ import annotations
 
 import argparse
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait as futures_wait
 from dataclasses import dataclass, field
 import json
 import math
@@ -410,7 +410,7 @@ def run_batch(
     eff_reserve = (
         float(reserve_gb)
         if float(reserve_gb) > 0
-        else dynamic_vram_reserve_gb(min(card_totals.values()))
+        else dynamic_vram_reserve_gb(min(card_totals.values()), platform_floor=True)
     )
     budget_by_card = {
         g: max(1.0, min(tot * float(budget_ratio), tot - eff_reserve))
@@ -713,6 +713,8 @@ def run_batch(
         nonlocal running_cpu_jobs
         ctrl: EvalBatchController | None = None
         hot_st: HotEvalState | None = None
+        launch_cmd = var.cmd
+        warm_bs_override: int | None = None
         is_hot = (
             enable_hot_eval_bs
             and (not job.cpu)
@@ -721,11 +723,15 @@ def run_batch(
             and bool(plug.is_hot_eval_bs(var.cmd, attrs_map.get(job.name)))
         )
         if is_hot and runner is None:
-            init_bs = var.eval_bs or var.micro_bs or 1
+            base_bs = var.eval_bs or var.micro_bs or 1
+            init_bs = base_bs
             if var.profile_key in warm_eval_safe:
                 init_bs = max(init_bs, warm_eval_safe[var.profile_key])
             if var.profile_key in warm_oom_caps and warm_oom_caps[var.profile_key] <= init_bs:
                 init_bs = max(1, warm_oom_caps[var.profile_key] - 1)
+            if init_bs != base_bs:
+                launch_cmd = EvalBatchPlugin.rewrite_eval_bs(var.cmd, init_bs)
+                warm_bs_override = init_bs
             ctrl = EvalBatchController(job.name, init_bs, ctrl_dir=log_dir, max_bs=max_eval_bs)
             if var.profile_key in warm_oom_caps:
                 ctrl.oom_cap_bs = warm_oom_caps[var.profile_key]
@@ -776,6 +782,8 @@ def run_batch(
         )
         if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
+        if warm_bs_override is not None:
+            env["VR_WARM_EVAL_BS"] = str(int(warm_bs_override))
 
         def _on_hb(jname: str, hb: dict) -> None:
             new_phase = str(hb.get("phase") or "")
@@ -802,12 +810,12 @@ def run_batch(
                 monitor.update_job(jname, graph_mode=m_clean)
 
         if runner is not None:
-            fut = pool.submit(runner, job.name, var.cmd, log_dir, timeout_s)
+            fut = pool.submit(runner, job.name, launch_cmd, log_dir, timeout_s)
         else:
             fut = pool.submit(
                 run_one,
                 job.name,
-                var.cmd,
+                launch_cmd,
                 log_dir,
                 timeout_s,
                 env=env,
@@ -1183,9 +1191,34 @@ def run_batch(
                         skipped_set.add(nm)
                         st["skipped"].append(nm)
 
+            # Helper to fetch live GPU used/util/RAM at most once per main-loop iteration,
+            # reusing Monitor's background snapshot when fresh instead of double-querying.
+            iter_snapshot_loaded = False
+            iter_live_used: dict[int, float] = {}
+            iter_live_util: dict[int, float] = {}
+            iter_avail_ram: float | None = None
+            snap_fresh_s = max(float(sample_s), 1.5)
+
+            def _ensure_iter_telemetry() -> tuple[dict[int, float], dict[int, float], float | None]:
+                nonlocal iter_snapshot_loaded, iter_live_used, iter_live_util, iter_avail_ram
+                if iter_snapshot_loaded:
+                    return iter_live_used, iter_live_util, iter_avail_ram
+                iter_snapshot_loaded = True
+                if sample_s > 0:
+                    s_used, s_util, s_ram, s_age = monitor.snapshot()
+                    if s_age <= snap_fresh_s:
+                        iter_live_used = s_used
+                        iter_live_util = s_util
+                        iter_avail_ram = s_ram
+                        return iter_live_used, iter_live_util, iter_avail_ram
+                iter_live_used = _used_fn() if _used_fn is not None else {}
+                iter_live_util = {}
+                iter_avail_ram = _ram_fn() if _ram_fn is not None else None
+                return iter_live_used, iter_live_util, iter_avail_ram
+
             # 5. Manage live hot-eval-bs upshift for active eval jobs
             if inflight and enable_hot_eval_bs:
-                live_used = _used_fn() if _used_fn is not None else {}
+                live_used, live_util, _ = _ensure_iter_telemetry()
                 pend_shareable_vram = [
                     float(by_name[n].vram_gb)
                     for n in pending
@@ -1201,11 +1234,11 @@ def run_batch(
                     if ctrl is None or hst is None or dev < 0:
                         continue
                     # Only reserve VRAM for a pending peer if a peer can actually co-schedule onto this card.
-                    # When max_per_card <= running_cnt (e.g. max_per_card=1) or the active job is exclusive,
-                    # reserving pending VRAM wastes up to 25-35% of the GPU and artificially caps hot_ctrl!
+                    # Default max_per_card=0 means unlimited (effective 16); max_per_card=1 means single-lane.
                     job_obj = meta.get("job")
+                    eff_mpc = int(max_per_card) if int(max_per_card) > 0 else 16
                     card_can_cosched = (
-                        int(max_per_card) > running_cnt.get(dev, 1)
+                        eff_mpc > running_cnt.get(dev, 1)
                         and not bool(getattr(job_obj, "exclusive", False))
                     )
                     peer_min_gb = min_shareable_peer_gb if card_can_cosched else None
@@ -1240,6 +1273,8 @@ def run_batch(
                         card_used_gb=cur_u,
                         card_total_gb=card_totals.get(dev, float(total_vram_gb)),
                         reserve_gb=eff_reserve,
+                        budget_gb=budget_by_card.get(dev),
+                        gpu_util_pct=live_util.get(dev),
                         running_on_card=running_cnt.get(dev, 1),
                         unalloc_other_gb=unalloc_other,
                         allow_multilane=allow_multilane_upshift,
@@ -1294,8 +1329,7 @@ def run_batch(
                 # 6b. Admit GPU jobs via multi-dimensional vector bin-packing
                 gpu_ready = [nm for nm in ready_names if not by_name[nm].cpu]
                 if gpu_ready:
-                    live_used = _used_fn() if _used_fn is not None else {}
-                    avail_ram = _ram_fn() if _ram_fn is not None else None
+                    live_used, _live_util, avail_ram = _ensure_iter_telemetry()
                     ram_res = (
                         float(ram_reserve_gb)
                         if float(ram_reserve_gb) > 0
@@ -1441,7 +1475,11 @@ def run_batch(
                 last_hb_log = time.monotonic()
 
             if pending or inflight:
-                time.sleep(max(0.01, float(admit_retry_s)))
+                wait_s = max(0.01, float(admit_retry_s))
+                if inflight:
+                    futures_wait(list(inflight), timeout=wait_s, return_when=FIRST_COMPLETED)
+                else:
+                    time.sleep(wait_s)
     finally:
         monitor.stop()
         pool.shutdown(wait=True)

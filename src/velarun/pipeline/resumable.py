@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import json
 import os
-from typing import Any
+from typing import Any, Iterable
+
+from velarun.pipeline.checkpoint import PartialAppendSession
 
 
 class ResumableLog:
@@ -11,6 +13,7 @@ class ResumableLog:
 
     Designed for long-running resumable evaluation pipelines:
     - Each row appended to `jsonl_path` carries `signature` under `sig_field`.
+    - Uses `PartialAppendSession` for a persistent open handle + coalesced `os.fsync()`.
     - If `signature` changes (new checkpoint, modified prompt/hyperparams), stale
       JSONL/summary artifacts are discarded instead of mixing incompatible records.
     - If `jsonl_path` is missing but `summary_path` contains `"records"` matching
@@ -25,15 +28,59 @@ class ResumableLog:
         signature: str,
         id_field: str = "qid",
         sig_field: str = "ckpt",
+        fsync_interval_s: float = 5.0,
+        fsync_batch_n: int = 32,
     ) -> None:
         self.jsonl_path = os.path.abspath(jsonl_path)
         self.summary_path = os.path.abspath(summary_path) if summary_path else None
         self.signature = str(signature)
         self.id_field = id_field
         self.sig_field = sig_field
+        self._fsync_interval_s = float(fsync_interval_s)
+        self._fsync_batch_n = int(fsync_batch_n)
         self._fh = None
+        self._session: PartialAppendSession | None = None
+
+    def _get_session(self, *, fsync: bool = True) -> PartialAppendSession:
+        if self._session is None or self._session._closed:
+            self._session = PartialAppendSession(
+                self.jsonl_path,
+                config_sig=self.signature,
+                sig_field=self.sig_field,
+                write_header=False,
+                fsync=fsync,
+                fsync_interval_s=self._fsync_interval_s,
+                fsync_batch_n=self._fsync_batch_n,
+                exact_path=True,
+            )
+        return self._session
+
+    def flush_sync(self) -> None:
+        """Flush and fsync any buffered JSONL records."""
+        if self._session is not None:
+            self._session.flush_sync()
+
+    def close(self) -> None:
+        """Flush, fsync, and release the underlying JSONL file handle."""
+        sess = self._session
+        self._session = None
+        if sess is not None:
+            sess.close()
+
+    def __enter__(self) -> "ResumableLog":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _read_jsonl(self) -> dict[str, dict[str, Any]]:
+        self.flush_sync()
         done: dict[str, dict[str, Any]] = {}
         try:
             with open(self.jsonl_path, encoding="utf-8") as f:
@@ -52,6 +99,7 @@ class ResumableLog:
         return done
 
     def _remove_stale(self) -> None:
+        self.close()
         for p in (self.jsonl_path, self.summary_path):
             if p and os.path.exists(p):
                 try:
@@ -114,14 +162,23 @@ class ResumableLog:
 
     def append(self, record: dict[str, Any], *, flush: bool = True) -> dict[str, Any]:
         """Append a completed record to `jsonl_path`, stamping `sig_field`."""
-        os.makedirs(os.path.dirname(self.jsonl_path) or ".", exist_ok=True)
         rec = dict(record)
         rec[self.sig_field] = self.signature
-        with open(self.jsonl_path, "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            if flush:
-                f.flush()
+        sess = self._get_session(fsync=bool(flush))
+        sess.append(rec)
         return rec
+
+    def append_batch(self, records: Iterable[dict[str, Any]], *, flush: bool = True) -> list[dict[str, Any]]:
+        """Append a batch of completed records to `jsonl_path` under a single lock/flush."""
+        out: list[dict[str, Any]] = []
+        for record in records:
+            rec = dict(record)
+            rec[self.sig_field] = self.signature
+            out.append(rec)
+        if out:
+            sess = self._get_session(fsync=bool(flush))
+            sess.append_batch(out)
+        return out
 
     def save_summary(
         self,
@@ -129,9 +186,10 @@ class ResumableLog:
         *,
         include_records: bool = False,
     ) -> str:
-        """Atomically write summary JSON (requiring `self.summary_path`)."""
+        """Atomically write summary JSON (requiring `self.summary_path`) and close JSONL handle."""
         if not self.summary_path:
             raise ValueError("summary_path was not set on ResumableLog")
+        self.close()
         os.makedirs(os.path.dirname(self.summary_path) or ".", exist_ok=True)
         payload = dict(summary)
         payload.setdefault("sig", self.signature)

@@ -13,15 +13,19 @@ Eliminates boilerplate so every eval script gets:
 """
 from __future__ import annotations
 
+import gc
+import inspect
 import json
 import os
 from pathlib import Path
+import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
 
 from velarun.logging import term
 from velarun.pipeline.checkpoint import (
+    PartialAppendSession,
     append_partial_records,
     cleanup_partial,
     iter_partial_search_dirs,
@@ -32,6 +36,16 @@ from velarun.worker.io import atomic_write_json
 
 
 _LAST_RESUMABLE_HB_TS: float = 0.0
+
+
+def _try_clear_cuda() -> None:
+    gc.collect()
+    try:
+        from velarun.worker.torch_guard import clear_cuda
+
+        clear_cuda()
+    except Exception:
+        pass
 
 
 def _emit_resumable_step_hb(phase: str, done_n: int, total_n: int, t0: float, resumed_n: int) -> None:
@@ -67,12 +81,11 @@ def _default_partial_push(sidecar_path: Path) -> bool:
     except Exception:
         pass
 
-    # Fallback: push via DualTrackSync if a store or git push is explicitly configured
-    has_target = bool(
-        (os.environ.get("VR_STORE_DIR") or "").strip()
-        or (os.environ.get("VR_GIT_PUSH_PARTIAL") or "").strip() == "1"
-    )
-    if not has_target:
+    # Fallback: push via DualTrackSync with EXPLICIT git/store flags so VR_STORE_DIR never
+    # triggers accidental 5-min git add/commit/push, and only upload this specific sidecar!
+    want_store = bool((os.environ.get("VR_STORE_DIR") or "").strip())
+    want_git = (os.environ.get("VR_GIT_PUSH_PARTIAL") or "").strip() == "1"
+    if not (want_store or want_git):
         return False
     try:
         from velarun.storage.sync import DualTrackSync, SyncConfig
@@ -80,8 +93,12 @@ def _default_partial_push(sidecar_path: Path) -> bool:
         sync = DualTrackSync(SyncConfig())
         rc = sync.cmd_push_partial(
             dirs=[str(sidecar_path.parent)],
+            files=[str(sidecar_path)],
             run_id=os.environ.get("VR_RUN_ID") or "partial-hb",
             stage="partial-heartbeat",
+            git=want_git,
+            store=want_store,
+            force=False,
         )
         return rc == 0
     except Exception:
@@ -97,12 +114,14 @@ class PartialHeartbeatThread:
         *,
         interval_s: float | None = None,
         push_fn: Callable[[Path], Any] | None = None,
+        flush_sync_fn: Callable[[], Any] | None = None,
     ) -> None:
         self.sidecar = Path(partial_path_for(target_json_path))
         env_iv = os.environ.get("VR_PARTIAL_HEARTBEAT_S")
         default_iv = float(env_iv) if (env_iv and env_iv.strip()) else 300.0
         self.interval_s = max(0.05, float(default_iv if interval_s is None else interval_s))
         self._push_fn = push_fn or _default_partial_push
+        self._flush_sync_fn = flush_sync_fn
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_sig: tuple[int, int] | None = None
@@ -116,7 +135,12 @@ class PartialHeartbeatThread:
             return None
 
     def flush_now(self, *, force: bool = False) -> bool:
-        """Push sidecar immediately if it exists and changed since last push."""
+        """Fsync any buffered writes and push sidecar immediately if changed since last push."""
+        if self._flush_sync_fn is not None:
+            try:
+                self._flush_sync_fn()
+            except Exception:
+                pass
         sig = self._file_sig()
         if sig is None:
             return False
@@ -174,26 +198,31 @@ def _record_resume_metric(payload: dict[str, Any]) -> None:
         pass
 
 
-def _load_completed_json_records(
+def _load_completed_json_state(
     target_json_path: str | os.PathLike[str],
     *,
     config_sig: str,
+    n_expected: int,
     id_field: str = "id",
     valid_keys: set[str] | None = None,
     extra_dirs: Sequence[str | os.PathLike[str]] = (),
     results_root: str | os.PathLike[str] | None = None,
     partial_root: str | os.PathLike[str] | None = None,
     sub_name: str = "",
-) -> dict[str, dict[str, Any]]:
-    """Recover records from already-completed `<target>.json` summaries matching `config_sig`.
+    is_complete_fn: Callable[[dict[str, Any]], bool] | None = None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
+    """Recover records OR a completed compact summary from existing `<target>.json` matching `config_sig`.
 
-    Fixes the blind spot where `cleanup_partial()` deletes `<target>.partial.jsonl` after an arm
-    completes, causing a subsequent restart in the same (or restored) directory to re-run already
-    finished arms from scratch.
+    Fixes two real restart blind spots:
+      1. After `cleanup_partial()` deletes `<target>.partial.jsonl`, records inside `<target>.json`
+         are recovered so finished arms are never re-run.
+      2. If a custom `finalize_fn` omitted `"records"`, a matching `config_sig` summary with
+         `n_done >= n_expected` (or `completed=True` / `is_complete_fn(doc)`) is recognized as
+         complete and returned directly instead of re-executing the finished arm!
     """
     fname = os.path.basename(str(target_json_path))
     if not fname:
-        return {}
+        return {}, None
     dirs = iter_partial_search_dirs(
         target_json_path,
         extra_dirs=extra_dirs,
@@ -202,6 +231,7 @@ def _load_completed_json_records(
         sub_name=sub_name,
     )
     recovered: dict[str, dict[str, Any]] = {}
+    compact_complete: dict[str, Any] | None = None
     for d in reversed(dirs):
         cand = os.path.join(d, fname)
         if not os.path.isfile(cand):
@@ -217,16 +247,52 @@ def _load_completed_json_records(
         if config_sig and doc_sig != str(config_sig):
             continue
         recs = doc.get("records")
-        if not isinstance(recs, list):
-            continue
-        for rec in recs:
-            if not isinstance(rec, dict) or id_field not in rec:
-                continue
-            k = str(rec[id_field])
-            if valid_keys is not None and k not in valid_keys:
-                continue
-            recovered[k] = dict(rec)
-    return recovered
+        if isinstance(recs, list):
+            for rec in recs:
+                if not isinstance(rec, dict) or id_field not in rec:
+                    continue
+                k = str(rec[id_field])
+                if valid_keys is not None and k not in valid_keys:
+                    continue
+                recovered[k] = dict(rec)
+        elif not doc.get("incomplete"):
+            try:
+                doc_done = int(doc.get("n_done") or 0)
+            except (TypeError, ValueError):
+                doc_done = 0
+            if (
+                (n_expected > 0 and doc_done >= n_expected)
+                or doc.get("completed") is True
+                or (is_complete_fn is not None and bool(is_complete_fn(doc)))
+            ):
+                compact_complete = doc
+    return recovered, compact_complete
+
+
+def _load_completed_json_records(
+    target_json_path: str | os.PathLike[str],
+    *,
+    config_sig: str,
+    id_field: str = "id",
+    valid_keys: set[str] | None = None,
+    extra_dirs: Sequence[str | os.PathLike[str]] = (),
+    results_root: str | os.PathLike[str] | None = None,
+    partial_root: str | os.PathLike[str] | None = None,
+    sub_name: str = "",
+) -> dict[str, dict[str, Any]]:
+    """Backwards-compatible wrapper returning recovered `"records"` from completed `<target>.json`."""
+    recs, _ = _load_completed_json_state(
+        target_json_path,
+        config_sig=config_sig,
+        n_expected=len(valid_keys) if valid_keys is not None else 0,
+        id_field=id_field,
+        valid_keys=valid_keys,
+        extra_dirs=extra_dirs,
+        results_root=results_root,
+        partial_root=partial_root,
+        sub_name=sub_name,
+    )
+    return recs
 
 
 def run_resumable_eval(
@@ -249,6 +315,10 @@ def run_resumable_eval(
     heartbeat_push_fn: Callable[[Path], Any] | None = None,
     clean_console: bool = True,
     phase: str = "eval",
+    allow_partial_finalize: bool = False,
+    is_complete_fn: Callable[[dict[str, Any]], bool] | None = None,
+    fsync_interval_s: float = 5.0,
+    fsync_batch_n: int = 256,
 ) -> dict[str, Any]:
     """Run an evaluation with default-on local item resume + background partial heartbeat push.
 
@@ -291,16 +361,19 @@ def run_resumable_eval(
     valid_keys = {k for k, _ in keyed_items}
 
     done_map: dict[str, dict[str, Any]] = {}
+    compact_complete: dict[str, Any] | None = None
     if item_resume:
-        completed_prev = _load_completed_json_records(
+        completed_prev, compact_complete = _load_completed_json_state(
             target_json_path,
             config_sig=config_sig,
+            n_expected=len(all_items),
             id_field=id_field,
             valid_keys=valid_keys,
             extra_dirs=extra_dirs,
             results_root=results_root,
             partial_root=partial_root,
             sub_name=sub_name,
+            is_complete_fn=is_complete_fn,
         )
         if completed_prev:
             done_map.update(completed_prev)
@@ -316,6 +389,27 @@ def run_resumable_eval(
         )
         assert isinstance(loaded, dict)
         done_map.update(loaded)
+
+        # Custom finalize_fn omitted `"records"`, yet summary matches config_sig & n_done >= len(all_items)!
+        if compact_complete is not None and not done_map and len(all_items) > 0:
+            term.ok(
+                "resume",
+                f"phase={phase} already complete via compact summary ({len(all_items)}/{len(all_items)}, sig={config_sig}) — skipping",
+            )
+            _record_resume_metric(
+                {
+                    "phase": phase,
+                    "item_resume": True,
+                    "partial_heartbeat": bool(partial_heartbeat),
+                    "disable_reason": reason_clean,
+                    "total_items": len(all_items),
+                    "resumed_items": len(all_items),
+                    "completed_items": len(all_items),
+                    "heartbeat_pushes": 0,
+                }
+            )
+            return compact_complete
+
         if done_map:
             if len(done_map) >= len(all_items):
                 term.ok(
@@ -331,27 +425,76 @@ def run_resumable_eval(
     hb_pushes = 0
     _t_eval_start = time.monotonic()
     _last_hb_emit = [0.0]
+    _emit_lock = threading.Lock()
 
     if pending_items and total_count > 0:
         _emit_resumable_step_hb(phase, resumed_count, total_count, _t_eval_start, resumed_count)
         _last_hb_emit[0] = time.monotonic()
 
+    partial_sess: PartialAppendSession | None = None
+    if item_resume and pending_items:
+        partial_sess = PartialAppendSession(
+            target_json_path,
+            config_sig=config_sig,
+            fsync=True,
+            fsync_interval_s=fsync_interval_s,
+            fsync_batch_n=fsync_batch_n,
+        )
+
+    def _emit_batch(records: Sequence[dict[str, Any]]) -> None:
+        if not records:
+            return
+        validated: list[tuple[str, dict[str, Any]]] = []
+        for rec in records:
+            if id_field not in rec:
+                raise KeyError(f"Emitted record missing id_field={id_field!r}: {rec!r}")
+            validated.append((str(rec[id_field]), dict(rec)))
+        if item_resume:
+            if partial_sess is not None:
+                partial_sess.append_batch([r for _, r in validated])
+            else:
+                append_partial_records(target_json_path, [r for _, r in validated], config_sig=config_sig, fsync=True)
+        with _emit_lock:
+            for k, r in validated:
+                done_map[k] = r
+            cur_done = len(done_map)
+            now_m = time.monotonic()
+            should_hb = total_count > 0 and (
+                cur_done == total_count
+                or cur_done == resumed_count + len(validated)
+                or (now_m - _last_hb_emit[0]) >= 5.0
+            )
+            if should_hb:
+                _last_hb_emit[0] = now_m
+        if should_hb:
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
+
     def _emit_record(rec: dict[str, Any]) -> None:
         if id_field not in rec:
             raise KeyError(f"Emitted record missing id_field={id_field!r}: {rec!r}")
         k = str(rec[id_field])
-        done_map[k] = dict(rec)
+        rec_copy = dict(rec)
         if item_resume:
-            append_partial_records(target_json_path, [rec], config_sig=config_sig, fsync=True)
-        cur_done = len(done_map)
-        now_m = time.monotonic()
-        if total_count > 0 and (
-            cur_done == total_count
-            or cur_done == resumed_count + 1
-            or (now_m - _last_hb_emit[0]) >= 5.0
-        ):
+            if partial_sess is not None:
+                partial_sess.append(rec_copy)
+            else:
+                append_partial_records(target_json_path, [rec_copy], config_sig=config_sig, fsync=True)
+        with _emit_lock:
+            done_map[k] = rec_copy
+            cur_done = len(done_map)
+            now_m = time.monotonic()
+            should_hb = total_count > 0 and (
+                cur_done == total_count
+                or cur_done == resumed_count + 1
+                or (now_m - _last_hb_emit[0]) >= 5.0
+            )
+            if should_hb:
+                _last_hb_emit[0] = now_m
+        if should_hb:
             _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
-            _last_hb_emit[0] = now_m
+
+    # Expose batch emit helper on callback without altering 2-arg `run_fn(pending, emit_record)` signature
+    _emit_record.emit_batch = _emit_batch  # type: ignore[attr-defined]
 
     hb: PartialHeartbeatThread | None = None
     if partial_heartbeat and item_resume and pending_items:
@@ -359,6 +502,7 @@ def run_resumable_eval(
             target_json_path,
             interval_s=heartbeat_interval_s,
             push_fn=heartbeat_push_fn,
+            flush_sync_fn=(partial_sess.flush_sync if partial_sess is not None else None),
         )
         hb.start()
 
@@ -366,6 +510,9 @@ def run_resumable_eval(
         if pending_items:
             run_fn(pending_items, _emit_record)
     finally:
+        # Flush, fsync & close persistent partial handle BEFORE final heartbeat push & cleanup_partial()
+        if partial_sess is not None:
+            partial_sess.close()
         if hb is not None:
             hb.stop(final_flush=True)
             hb_pushes = hb.push_count
@@ -387,8 +534,13 @@ def run_resumable_eval(
                 f"phase={phase} finished with {', '.join(disabled_parts)} (reason={reason_clean!r})",
             )
 
+    # Release fragmented residual VRAM before finalize_fn (prevents finalize telemetry/judge OOM!)
     if finalize_fn is not None:
+        _try_clear_cuda()
         summary = finalize_fn(done_map)
+        if isinstance(summary, dict):
+            summary.setdefault("config_sig", config_sig)
+            summary.setdefault("n_done", len(done_map))
     else:
         ordered_records = [done_map[k] for k, _ in keyed_items if k in done_map]
         summary = {
@@ -399,7 +551,156 @@ def run_resumable_eval(
             "records": ordered_records,
         }
 
+    is_incomplete = len(done_map) < len(all_items)
+    if is_incomplete and not allow_partial_finalize:
+        n_miss = len(all_items) - len(done_map)
+        print(
+            f"[WARN][INCOMPLETE_FINALIZE] phase={phase} finalized with {len(done_map)}/{len(all_items)} items "
+            f"(missing={n_miss}); keeping partial checkpoint intact.",
+            flush=True,
+        )
+        if isinstance(summary, dict):
+            summary.setdefault("incomplete", True)
+            summary.setdefault("n_missing", n_miss)
+
     atomic_write_json(str(target_json_path), summary)
-    if item_resume and len(done_map) >= len(all_items):
+    if item_resume and (not is_incomplete):
         cleanup_partial(target_json_path)
     return summary
+
+
+def run_celeris_resumable_eval(
+    items: Sequence[Any],
+    target_json_path: str | os.PathLike[str],
+    *,
+    model: Any,
+    tokenizer: Any | None = None,
+    prompt_fn: Callable[[Any], Any],
+    score_fn: Callable[..., dict[str, Any]],
+    config_sig: str,
+    id_field: str = "id",
+    id_fn: Callable[[Any], str] | None = None,
+    phase: str = "eval",
+    initial_batch_size: int = 8,
+    min_batch_size: int = 1,
+    max_batch_size: int = 0,
+    max_new_tokens: int = 256,
+    decode_kwargs: dict[str, Any] | None = None,
+    celeris_kwargs: dict[str, Any] | None = None,
+    finalize_fn: Callable[[dict[str, dict[str, Any]]], dict[str, Any]] | None = None,
+    nogo_monitor: Any | None = None,
+    nogo_metric_key: str = "correct",
+    nogo_metrics_fn: Callable[[dict[str, dict[str, Any]]], tuple[dict[str, Any], int | None]] | None = None,
+    check_deadline: bool = True,
+    engine: Any | None = None,
+    batch_ctl: Any | None = None,
+    skip_special_tokens: bool = True,
+    **resumable_kwargs: Any,
+) -> dict[str, Any]:
+    """Canonical one-stop helper unifying `run_resumable_eval` + `EvalBatchClient` + `Celeris`.
+
+    Eliminates multi-step manual boilerplate so eval scripts cannot forget `batch_ctl=`,
+    `config_sig`, `PartialHeartbeatThread`, `ArmNoGoMonitor`, or `check_session_deadline`.
+
+    `score_fn` may accept either `(item, output)` (where `output` is decoded `str` if `tokenizer`
+    is provided, else the `FinishedSlot`) or `(item, text, slot)` (3 positional arguments).
+    """
+    from velarun.worker.batch_client import EvalBatchClient
+    from velarun.worker.runtime import DEADLINE_EXIT_CODE, check_session_deadline
+
+    all_items = list(items)
+    total_n = len(all_items)
+
+    # Determine whether score_fn accepts 3 args `(item, text, slot)` or 2 args `(item, output)`
+    wants_three = False
+    try:
+        sig = inspect.signature(score_fn)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        wants_three = has_varargs or len(pos_params) >= 3
+    except (TypeError, ValueError):
+        wants_three = False
+
+    nogo_records: dict[str, dict[str, Any]] = {}
+    deadline_hit = {"stop": False}
+
+    def _run_pending(pending_items: list[Any], emit_record: Callable[[dict[str, Any]], None]) -> None:
+        ctl = batch_ctl
+        if ctl is None:
+            ctl = EvalBatchClient(
+                initial_batch_size,
+                min_batch_size=min_batch_size,
+                max_batch_size=max_batch_size,
+                tag=f"[{phase}]",
+            )
+        prompts = [prompt_fn(it) for it in pending_items]
+
+        def _on_finish(slot: Any) -> None:
+            idx = int(getattr(slot, "item_key", 0))
+            item = pending_items[idx]
+            gen_ids = getattr(slot, "gen_ids", None)
+            if tokenizer is not None and gen_ids is not None:
+                text = tokenizer.decode(gen_ids, skip_special_tokens=skip_special_tokens)
+            else:
+                text = str(getattr(slot, "text", ""))
+            if wants_three:
+                rec = dict(score_fn(item, text, slot))
+            else:
+                rec = dict(score_fn(item, text if tokenizer is not None else slot))
+            if id_field not in rec:
+                rec[id_field] = (
+                    str(id_fn(item)) if id_fn is not None else _default_item_id(item, idx, id_field)
+                )
+            emit_record(rec)
+            k_id = str(rec[id_field])
+            nogo_records[k_id] = rec
+
+            if nogo_monitor is not None:
+                n_done_cur = len(nogo_records)
+                if nogo_metrics_fn is not None:
+                    metrics_d, k_hits = nogo_metrics_fn(nogo_records)
+                else:
+                    k_hits = sum(
+                        1
+                        for r in nogo_records.values()
+                        if bool(r.get(nogo_metric_key, r.get("ok", r.get("passed", False))))
+                    )
+                    metrics_d = {nogo_metric_key: float(k_hits) / float(max(1, n_done_cur))}
+                nogo_monitor.observe(done=n_done_cur, metrics=metrics_d, k=k_hits, total=total_n)
+
+            if check_deadline and check_session_deadline(phase=phase, done=len(nogo_records), total=total_n):
+                deadline_hit["stop"] = True
+                sys.exit(DEADLINE_EXIT_CODE)
+
+        gen_kw = dict(decode_kwargs or {})
+        gen_kw.setdefault("max_new_tokens", int(max_new_tokens))
+        gen_kw.setdefault("phase", phase)
+        gen_kw["on_finish"] = _on_finish
+
+        if engine is not None:
+            engine.generate(prompts, **gen_kw)
+        else:
+            from celeris import Celeris  # type: ignore[import-not-found]
+
+            ckw = dict(celeris_kwargs or {})
+            if tokenizer is not None:
+                ckw.setdefault("tokenizer", tokenizer)
+            ckw["batch_ctl"] = ctl
+            with Celeris(model, **ckw) as eng:
+                eng.generate(prompts, **gen_kw)
+
+    return run_resumable_eval(
+        all_items,
+        target_json_path,
+        _run_pending,
+        config_sig=config_sig,
+        id_field=id_field,
+        id_fn=id_fn,
+        finalize_fn=finalize_fn,
+        phase=phase,
+        **resumable_kwargs,
+    )

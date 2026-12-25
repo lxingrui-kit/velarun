@@ -135,6 +135,7 @@ class ResidentChainRunner:
         prefetch_workers: int = 2,
         max_concurrent_models: int = 1,
         prewarm_pagecache: bool = False,
+        prune_completed_models: bool = False,
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
         isolate_errors: bool = True,
@@ -151,6 +152,7 @@ class ResidentChainRunner:
         self.prefetch_workers = max(1, int(prefetch_workers))
         self.max_concurrent_models = max(1, int(max_concurrent_models))
         self.prewarm_pagecache = bool(prewarm_pagecache)
+        self.prune_completed_models = bool(prune_completed_models)
         self.model_resolver = model_resolver
         self.can_prefetch_model_fn = can_prefetch_model_fn
         self.isolate_errors = bool(isolate_errors)
@@ -202,20 +204,47 @@ class ResidentChainRunner:
             can_prefetch_model_fn=self.can_prefetch_model_fn,
             enabled=self.prefetch_enabled,
         )
-        stage_specs = [
-            StagePrefetchSpec(
-                stage_id=t.name,
-                model_id=t.model_id if self.prefetch_enabled else None,
-                dataset_fn=t.dataset_fn,
-                dataset_key=t.dataset_key,
-                assets=dict(t.assets),
-                min_free_disk_gb=t.min_free_disk_gb,
-                disk_probe_dir=t.disk_probe_dir,
-                prewarm_pagecache=self.prewarm_pagecache,
-                model_download_kwargs=dict(t.model_download_kwargs),
+        last_idx_by_model: dict[str, int] = {}
+        for pos, t in enumerate(pending):
+            last_idx_by_model[t.model_id] = pos
+
+        def _make_model_pruner(done_model_id: str, last_pos: int) -> Callable[[Any], None]:
+            future_models = sorted({pending[j].model_id for j in range(last_pos + 1, len(pending))})
+
+            def _prune(_val: Any) -> None:
+                try:
+                    from velarun.models.download import prune_unused_hf_models
+
+                    prune_unused_hf_models(
+                        keep_models=future_models,
+                        current_model="",
+                        min_free_gb=0.0,
+                        tag=f"{self.log_prefix}[prune:{done_model_id}]",
+                    )
+                except Exception:
+                    pass
+
+            return _prune
+
+        stage_specs = []
+        for t in pending:
+            evict_fns: dict[str, Callable[[Any], None]] = {}
+            if self.prune_completed_models and self.prefetch_enabled and t.model_id:
+                evict_fns["model"] = _make_model_pruner(t.model_id, last_idx_by_model[t.model_id])
+            stage_specs.append(
+                StagePrefetchSpec(
+                    stage_id=t.name,
+                    model_id=t.model_id if self.prefetch_enabled else None,
+                    dataset_fn=t.dataset_fn,
+                    dataset_key=t.dataset_key,
+                    assets=dict(t.assets),
+                    evict_fns=evict_fns,
+                    min_free_disk_gb=t.min_free_disk_gb,
+                    disk_probe_dir=t.disk_probe_dir,
+                    prewarm_pagecache=self.prewarm_pagecache,
+                    model_download_kwargs=dict(t.model_download_kwargs),
+                )
             )
-            for t in pending
-        ]
         prefetcher.plan_stages(stage_specs)
 
         cur_ctx: ResidentModelContext | None = None
@@ -241,6 +270,9 @@ class ResidentChainRunner:
                     self.on_task_start(task, idx, len(pending))
 
                 pf_res = None
+                did_hot_switch = False
+                task_failed = False
+                next_task = pending[idx] if idx < len(pending) else None
                 try:
                     pf_res = prefetcher.get(task.name, raise_on_error=False)
                     if pf_res is not None and pf_res.error:
@@ -281,6 +313,7 @@ class ResidentChainRunner:
                             flush=True,
                         )
                     else:
+                        did_hot_switch = True
                         hot_switches += 1
                         print(
                             f"{self.log_prefix} HOT-SWITCH -> {task.name} on resident model={cur_ctx.model_id} "
@@ -298,7 +331,7 @@ class ResidentChainRunner:
                         "model_id": task.model_id,
                         "status": "ok",
                         "elapsed_s": round(task_dt, 2),
-                        "hot_switched": bool(cur_ctx is not None and model_loads > 0 and hot_switches > 0),
+                        "hot_switched": bool(did_hot_switch),
                     })
                     if self.on_task_complete is not None:
                         self.on_task_complete(task, task_dt)
@@ -309,6 +342,7 @@ class ResidentChainRunner:
                 except (KeyboardInterrupt, SystemExit):
                     raise
                 except Exception as exc:
+                    task_failed = True
                     tb_s = traceback.format_exc()
                     failed[task.name] = f"{type(exc).__name__}: {exc}"
                     task_telemetry.append({
@@ -331,7 +365,9 @@ class ResidentChainRunner:
                         cur_ctx.current_assets.clear()
                     if pf_res is not None:
                         pf_res.release()
-                    if self.clear_cuda_between_tasks:
+                    # Avoid empty_cache() allocator teardown on healthy same-model hot-switches!
+                    switching_model = next_task is None or next_task.model_id != task.model_id
+                    if self.clear_cuda_between_tasks and (task_failed or switching_model):
                         clear_cuda()
         finally:
             pf_stats = prefetcher.stats()

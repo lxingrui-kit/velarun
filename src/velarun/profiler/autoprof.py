@@ -254,7 +254,7 @@ def _pct_summary_local(vals: list[float]) -> dict[str, float]:
 
 
 def _query_visible_gpu_telemetry() -> dict[str, float] | None:
-    """Query live hardware telemetry for this process's visible GPU via one lightweight `nvidia-smi` call."""
+    """Query live hardware telemetry for this process's visible GPU (zero-fork NVML first, `nvidia-smi` fallback)."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
     target_idx: int | None = 0
     if cvd is not None:
@@ -266,6 +266,19 @@ def _query_visible_gpu_telemetry() -> dict[str, float] | None:
             target_idx = int(first)
         else:
             target_idx = None
+
+    # Fast path: in-process ctypes NVML (<0.5ms, zero subprocess fork!)
+    try:
+        from velarun.scheduler._nvml import nvml_gpu_metrics  # type: ignore[import-not-found]
+
+        nv = nvml_gpu_metrics()
+        if isinstance(nv, dict) and nv:
+            if target_idx is not None and target_idx in nv:
+                return dict(nv[target_idx])
+            return dict(next(iter(nv.values())))
+    except Exception:
+        pass
+
     try:
         out = subprocess.run(
             [
@@ -344,6 +357,67 @@ def scan_job_log_signals(log_path: str) -> dict[str, Any]:
     return out
 
 
+_CELERIS_ADDITIVE_COUNTERS = frozenset({
+    "captures",
+    "graph_replays",
+    "eager_steps",
+    "bucket_padded_steps",
+    "parity_checks_passed",
+    "parity_checks_failed",
+    "soft_preempts",
+    "watermark_pauses",
+    "token_budget_pauses",
+    "token_budget_adjustments",
+    "spec_draft_steps",
+    "spec_accepted_tokens",
+    "radix_prefix_hits",
+    "radix_prefix_lookups",
+    "hybrid_prefix_hits",
+})
+_CELERIS_LIST_FIELDS = ("downgrades", "alerts", "missing_fast_kernels")
+
+
+def _merge_celeris_metrics(prev: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Accumulate multi-call Celeris telemetry counters instead of clobbering earlier arms/tasks."""
+    merged = dict(prev)
+    for k, v in new.items():
+        if k in _CELERIS_ADDITIVE_COUNTERS or k in _CELERIS_LIST_FIELDS or k == "calls":
+            continue
+        if k == "max_active_tokens":
+            try:
+                merged[k] = max(int(prev.get(k) or 0), int(v or 0))
+            except (TypeError, ValueError):
+                merged[k] = v
+        elif k == "math_sdpa_fallback":
+            merged[k] = bool(prev.get(k)) or bool(v)
+        else:
+            merged[k] = v
+    for k in _CELERIS_ADDITIVE_COUNTERS:
+        if k in prev or k in new:
+            try:
+                merged[k] = int(prev.get(k) or 0) + int(new.get(k) or 0)
+            except (TypeError, ValueError):
+                merged[k] = new.get(k, prev.get(k))
+    for k in _CELERIS_LIST_FIELDS:
+        if k in prev or k in new:
+            combined: list[Any] = []
+            seen_items: set[str] = set()
+            for src in (prev.get(k) or (), new.get(k) or ()):
+                if isinstance(src, (list, tuple)):
+                    for it in src:
+                        s_it = str(it)
+                        if k == "missing_fast_kernels":
+                            if s_it not in seen_items:
+                                seen_items.add(s_it)
+                                combined.append(it)
+                        else:
+                            if len(combined) < 64:
+                                combined.append(it)
+            merged[k] = combined
+    merged["calls"] = int(prev.get("calls") or 1) + 1
+    return merged
+
+
 class AutoProfSampler:
     """Background low-frequency main-thread call-stack sampler with built-in GPU telemetry."""
 
@@ -388,12 +462,13 @@ class AutoProfSampler:
         self._counters: Counter[str] = Counter()
         self._metrics: dict[str, Any] = {}
         self._path_cache: dict[str, str | None] = {}
+        self._code_cache: dict[Any, tuple[str | None, str]] = {}
         self._gpu_vram_gb: list[float] = []
         self._gpu_util_pct: list[float] = []
         self._gpu_mem_util_pct: list[float] = []
         self._gpu_power_w: list[float] = []
         self._gpu_total_gb: float = 0.0
-        self._recent_buckets: deque[tuple[float, str]] = deque(maxlen=2000)
+        self._recent_buckets: deque[tuple[float, str, str]] = deque(maxlen=2000)
         self._recent_gpu_util: deque[tuple[float, float]] = deque(maxlen=120)
         self._py_overhead_alert_ts: float = 0.0
         self._py_overhead_alert_cooldown_s: float = 180.0
@@ -404,8 +479,15 @@ class AutoProfSampler:
             self._counters[str(name)] += int(delta)
 
     def set_metric(self, name: str, value: Any) -> None:
+        key = str(name)
         with self._lock:
-            self._metrics[str(name)] = value
+            prev = self._metrics.get(key)
+            if key == "celeris" and isinstance(prev, dict) and isinstance(value, dict):
+                self._metrics[key] = _merge_celeris_metrics(prev, value)
+            elif isinstance(value, dict):
+                self._metrics[key] = dict(value)
+            else:
+                self._metrics[key] = value
 
     def _rel_repo_path(self, raw_filename: str) -> str | None:
         if raw_filename in self._path_cache:
@@ -437,33 +519,45 @@ class AutoProfSampler:
 
         cur = frame
         depth = 0
+        code_cache = self._code_cache
         while cur is not None and depth < 128:
             code = cur.f_code
-            fname = code.co_filename
-            fn_name = code.co_name
-            lineno = cur.f_lineno
-            mod_name = str(cur.f_globals.get("__name__", "")) if cur.f_globals else ""
+            cached = code_cache.get(code)
+            if cached is None:
+                fname = code.co_filename
+                fn_name = code.co_name
+                rel = self._rel_repo_path(fname)
+                if rel is not None:
+                    cached = (f"{rel}:{fn_name}", "")
+                else:
+                    mod_name = str(cur.f_globals.get("__name__", "")) if cur.f_globals else ""
+                    cached = (None, _classify_external_bucket(fname, fn_name, mod_name))
+                if len(code_cache) >= 4096:
+                    code_cache.clear()
+                code_cache[code] = cached
 
-            rel = self._rel_repo_path(fname)
-            if rel is not None:
-                fkey = f"{rel}:{fn_name}"
+            fkey_cached, ext_bucket = cached
+            if fkey_cached is not None:
                 if innermost_proj is None:
-                    innermost_proj = (fkey, int(lineno))
-                seen_proj_funcs.add(fkey)
-            elif leaf_bucket is None:
-                cand = _classify_external_bucket(fname, fn_name, mod_name)
-                if cand != "pure_python":
-                    leaf_bucket = cand
+                    innermost_proj = (fkey_cached, int(cur.f_lineno))
+                seen_proj_funcs.add(fkey_cached)
+            elif leaf_bucket is None and ext_bucket != "pure_python":
+                leaf_bucket = ext_bucket
 
             cur = cur.f_back
             depth += 1
 
         bucket = leaf_bucket or "pure_python"
+        culprit_ref = (
+            f"{innermost_proj[0]}:L{innermost_proj[1]}"
+            if innermost_proj is not None
+            else f"<external>:{bucket}"
+        )
         now_s = time.time()
         with self._lock:
             self._samples += 1
             self._buckets[bucket] += 1
-            self._recent_buckets.append((now_s, bucket))
+            self._recent_buckets.append((now_s, bucket, culprit_ref))
             if innermost_proj is not None:
                 fkey, ln = innermost_proj
                 self._self_func[fkey] += 1
@@ -621,13 +715,21 @@ class AutoProfSampler:
         win_py_pct: float | None = None
         win_samples = 0
         win_gpu_util: float | None = None
+        win_culprit: str | None = None
         with self._lock:
             cutoff_b = now - 90.0
-            recent_b = [b for ts, b in self._recent_buckets if ts >= cutoff_b]
-            if len(recent_b) >= max(30, min_samples // 2):
-                win_samples = len(recent_b)
-                py_cnt = sum(1 for b in recent_b if b in ("pure_python", "numpy_cpu", "cpu_ser"))
-                win_py_pct = 100.0 * float(py_cnt) / float(win_samples)
+            recent_rows = [row for row in self._recent_buckets if row[0] >= cutoff_b]
+            if len(recent_rows) >= max(30, min_samples // 2):
+                win_samples = len(recent_rows)
+                py_rows = [row for row in recent_rows if row[1] in ("pure_python", "numpy_cpu", "cpu_ser")]
+                win_py_pct = 100.0 * float(len(py_rows)) / float(win_samples)
+                culprit_counts: Counter[str] = Counter()
+                for row in py_rows:
+                    cref = row[2] if len(row) >= 3 else ""
+                    if cref and cref not in ("<external>:torch_ops", "<external>:io_wait"):
+                        culprit_counts[cref] += 1
+                if culprit_counts:
+                    win_culprit = culprit_counts.most_common(1)[0][0]
             cutoff_g = now - 60.0
             recent_g = [u for ts, u in self._recent_gpu_util if ts >= cutoff_g]
             if len(recent_g) >= 3:
@@ -659,19 +761,22 @@ class AutoProfSampler:
         if self._py_overhead_alert_ts > 0.0 and (now - self._py_overhead_alert_ts) < self._py_overhead_alert_cooldown_s:
             return None
 
-        top_funcs = snap.get("top_funcs") or []
-        py_cand = next(
-            (
-                f
-                for f in top_funcs
-                if str(f.get("func") or "") not in ("<external>:torch_ops", "<external>:io_wait")
-                and str(f.get("via") or "pure_python") in ("pure_python", "numpy_cpu", "cpu_ser")
-            ),
-            None,
-        )
-        if py_cand is None:
-            return None
-        culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?"))
+        if win_culprit is not None:
+            culprit = _short_func_label(win_culprit)
+        else:
+            top_funcs = snap.get("top_funcs") or []
+            py_cand = next(
+                (
+                    f
+                    for f in top_funcs
+                    if str(f.get("func") or "") not in ("<external>:torch_ops", "<external>:io_wait")
+                    and str(f.get("via") or "pure_python") in ("pure_python", "numpy_cpu", "cpu_ser")
+                ),
+                None,
+            )
+            if py_cand is None:
+                return None
+            culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?"))
         if _looks_startup_load(culprit):
             return None
 
@@ -1028,6 +1133,7 @@ def build_perf_tickets(
                 in (
                     "DOMINANT_HOTSPOT",
                     "PYTHON_CPU_BOTTLENECK",
+                    "GPU_UNDERUTILIZED",
                     "OOM_THRASHING",
                     "RESUME_OR_HEARTBEAT_DISABLED",
                     "FORCED_EAGER_MODE",
@@ -1090,6 +1196,52 @@ def build_perf_tickets(
                 "suggested_action": str(an.get("suggested_action") or default_action),
                 "guardrails": list(_DEFAULT_GUARDRAILS),
             })
+
+        # Direct GPU-Underutilized guard inside build_perf_tickets() (closes Gate-8 blind spot where
+        # gpu_util_pct.mean < 50% over >= 120s even when py_pct < 30% or vram_frac >= 0.70!)
+        job_ticket_codes = {t["code"] for t in tickets if t.get("job") == job}
+        gpu_tel = j.get("gpu_telemetry")
+        if is_gpu and elapsed_s >= 120.0 and isinstance(gpu_tel, dict) and "GPU_UNDERUTILIZED" not in job_ticket_codes:
+            gpu_u = gpu_tel.get("gpu_util_pct") or {}
+            if gpu_u and "mean" in gpu_u:
+                gpu_mean = float(gpu_u["mean"])
+                top0_ref = str(((j.get("top_funcs") or [{}])[0]).get("hot_line") or job)
+                io_pct = float(buckets.get("io_wait", 0.0))
+                has_startup = any(str(an.get("kind") or "") == "STARTUP_LOAD_DOMINATED" for an in (j.get("anomalies") or ()))
+                dl_io_dom = io_pct >= 40.0 and _looks_startup_load(top0_ref)
+                if gpu_mean < 50.0 and not has_startup and not dl_io_dom:
+                    mem_u = gpu_tel.get("mem_util_pct") or {}
+                    vram_u = gpu_tel.get("vram_used_gb") or {}
+                    vram_tot = float(gpu_tel.get("vram_total_gb") or 0.0)
+                    mem_mean = float(mem_u.get("mean", 0.0)) if mem_u else 0.0
+                    vram_max = float(vram_u.get("max", 0.0)) if vram_u else 0.0
+                    vram_frac = (vram_max / vram_tot) if vram_tot > 0 else 0.0
+                    est_idle = round(elapsed_s * max(0.0, 1.0 - gpu_mean / 100.0), 1)
+                    tickets.append({
+                        "id": f"{job}:GPU_UNDERUTILIZED",
+                        "priority": "P1",
+                        "code": "GPU_UNDERUTILIZED",
+                        "job": job,
+                        "impact_pct": round(100.0 - gpu_mean, 1),
+                        "est_s": est_idle,
+                        "source_refs": [top0_ref] if top0_ref else [],
+                        "summary": (
+                            f"GPU underutilized: gpu_util={gpu_mean:.1f}%, mem_bw={mem_mean:.1f}%, "
+                            f"vram_max={vram_max:.1f}/{vram_tot:.1f}GB ({vram_frac * 100:.0f}%) over {elapsed_s / 60.0:.1f}m"
+                        ),
+                        "evidence": {
+                            "kind": "GPU_UNDERUTILIZED",
+                            "gpu_util_mean_pct": round(gpu_mean, 1),
+                            "mem_bw_mean_pct": round(mem_mean, 1),
+                            "vram_max_gb": round(vram_max, 2),
+                            "vram_total_gb": round(vram_tot, 1),
+                        },
+                        "suggested_action": (
+                            "Eliminate serial B=1 prefill fallbacks / graph recaptures or increase batch size "
+                            "(Celeris ContinuousBatchDecoder + batched prefill + CUDA Graph reuse) to saturate GPU."
+                        ),
+                        "guardrails": list(_DEFAULT_GUARDRAILS),
+                    })
 
     prio_rank = {"P0": 0, "P1": 1, "P2": 2}
     tickets.sort(key=lambda t: (prio_rank.get(str(t["priority"]), 9), -float(t.get("est_s") or 0.0)))
@@ -1240,7 +1392,10 @@ def summarize_run_profiles(
                         an["severity"] = "INFO"
 
             if elapsed_s >= 120.0 and (gpu_u or vram_u):
-                if gpu_u and gpu_mean < 45.0 and mem_mean < 25.0 and vram_frac < 0.70:
+                io_wait_pct = float(buckets_pct.get("io_wait", 0.0))
+                has_startup_an = any(str(an.get("kind") or "") == "STARTUP_LOAD_DOMINATED" for an in anomalies)
+                dl_dominated = io_wait_pct >= 40.0 and _looks_startup_load(str(top0_ref))
+                if gpu_u and gpu_mean < 50.0 and not has_startup_an and not dl_dominated:
                     anomalies.append({
                         "kind": "GPU_UNDERUTILIZED",
                         "severity": "HIGH",

@@ -170,10 +170,15 @@ class BackgroundUploader:
 
         self._stop = threading.Event()
         self._lock = threading.Lock()
+        self._q_cond = threading.Condition()
         self._stats = {"done": 0, "failed": 0, "bytes": 0.0, "started": time.time()}
         self._inflight = 0
         self._inflight_lock = threading.Lock()
         self._uploaded_file_sig: dict[str, tuple[int, int]] = {}
+
+    def _notify_workers(self) -> None:
+        with self._q_cond:
+            self._q_cond.notify_all()
 
     @staticmethod
     def _parse_attempt(name: str) -> tuple[int, str]:
@@ -251,11 +256,20 @@ class BackgroundUploader:
                         )
             if not files:
                 return True, 0.0
-            mb = sum(os.path.getsize(os.path.join(self.root, f)) for f in files) / 1e6
+            try:
+                mb = sum(os.path.getsize(os.path.join(self.root, f)) for f in files) / 1e6
+            except FileNotFoundError:
+                files = [f for f in files if os.path.isfile(os.path.join(self.root, f))]
+                if not files:
+                    return True, 0.0
+                mb = sum(os.path.getsize(os.path.join(self.root, f)) for f in files) / 1e6
             if not self.dry:
-                failed = self.sync.upload_files(
-                    client, bucket, files, self.run_id, latest=True, force=True, jobs=1
-                )
+                try:
+                    failed = self.sync.upload_files(
+                        client, bucket, files, self.run_id, latest=True, force=True, jobs=1
+                    )
+                except FileNotFoundError:
+                    return True, 0.0
                 if failed:
                     raise RuntimeError(f"上传失败 {failed} 个文件：{task.get('tag') or d}")
             return True, mb
@@ -290,6 +304,8 @@ class BackgroundUploader:
             try:
                 st = os.stat(path)
                 sig = (int(st.st_size), int(st.st_mtime_ns))
+            except FileNotFoundError:
+                return True, 0.0
             except OSError:
                 return True, 0.0
             force = bool(task.get("force", self.force_reupload))
@@ -299,10 +315,17 @@ class BackgroundUploader:
                         return True, 0.0
             mb = sig[0] / 1e6
             if not self.dry:
-                failed = self.sync.upload_files(
-                    client, bucket, [rel], self.run_id, latest=True, force=force, jobs=1
-                )
+                try:
+                    failed = self.sync.upload_files(
+                        client, bucket, [rel], self.run_id, latest=True, force=force, jobs=1
+                    )
+                except FileNotFoundError:
+                    # Benign race: worker removed finished .partial.jsonl mid-upload
+                    return True, 0.0
                 if failed:
+                    if not os.path.exists(path):
+                        # Sidecar vanished during upload_files (e.g. cleanup_partial)
+                        return True, 0.0
                     raise RuntimeError(f"上传失败 {rel}")
             with self._lock:
                 self._uploaded_file_sig[rel] = sig
@@ -327,7 +350,12 @@ class BackgroundUploader:
             if claimed is None:
                 if self._stop.is_set() and (not self.drain_on_stop or pending(self.qdir) == 0):
                     return
-                time.sleep(0.5)
+                wait_s = 0.25 if self._stop.is_set() else 2.0
+                with self._q_cond:
+                    if not self._stop.is_set():
+                        self._q_cond.wait(timeout=wait_s)
+                    else:
+                        self._q_cond.wait(timeout=wait_s)
                 continue
             work, attempt = claimed
             with self._inflight_lock:
@@ -369,7 +397,7 @@ class BackgroundUploader:
 
     def _scan_results(
         self,
-        seen: dict[str, int],
+        seen: dict[str, tuple[int, int]],
         *,
         flush_all: bool = False,
         counts: dict[str, int] | None = None,
@@ -414,24 +442,28 @@ class BackgroundUploader:
                         continue
                     p = os.path.join(dirpath, name)
                     try:
-                        size = os.path.getsize(p)
+                        st = os.stat(p)
+                        size = int(st.st_size)
+                        sig = (size, int(st.st_mtime_ns))
                     except OSError:
                         continue
                     rel = os.path.relpath(p, self.root).replace("\\", "/")
-                    if seen.get(rel) == size:
+                    prev_sig = seen.get(rel)
+                    if prev_sig == sig:
                         continue
-                    if seen.get(rel) is not None and size == 0:
+                    if prev_sig is not None and size == 0:
                         continue
                     is_partial = name.endswith(".partial.jsonl")
+                    prev_size = prev_sig[0] if isinstance(prev_sig, tuple) else (int(prev_sig) if prev_sig is not None else None)
                     if (
                         not flush_all
                         and not is_partial
                         and name.endswith(".jsonl")
-                        and seen.get(rel) is not None
-                        and size - seen[rel] < JSONL_STEP
+                        and prev_size is not None
+                        and size - prev_size < JSONL_STEP
                     ):
                         continue
-                    seen[rel] = size
+                    seen[rel] = sig
                     task: dict[str, Any] = {"kind": "file", "rel": rel}
                     if is_partial:
                         task["silent"] = True
@@ -443,13 +475,16 @@ class BackgroundUploader:
                         noisy += 1
                     if name.endswith(".json") and os.path.exists(p + ".jsonl"):
                         try:
-                            tail_sz = os.path.getsize(p + ".jsonl")
+                            tst = os.stat(p + ".jsonl")
+                            tail_sig = (int(tst.st_size), int(tst.st_mtime_ns))
                         except OSError:
                             continue
-                        seen[rel + ".jsonl"] = tail_sz
+                        seen[rel + ".jsonl"] = tail_sig
                         enqueue({"kind": "file", "rel": rel + ".jsonl"}, qdir=self.qdir)
                         n += 1
                         noisy += 1
+        if n > 0:
+            self._notify_workers()
         if counts is not None:
             counts["noisy"] = noisy
             counts["silent"] = silent_n
@@ -503,6 +538,7 @@ class BackgroundUploader:
 
     def stop(self) -> None:
         self._stop.set()
+        self._notify_workers()
 
     def run(self) -> int:
         os.makedirs(self.state_dir, exist_ok=True)
@@ -516,7 +552,7 @@ class BackgroundUploader:
             bucket = self.sync.store_bucket()
             client = self.sync.client()
 
-        seen: dict[str, int] = {}
+        seen: dict[str, tuple[int, int]] = {}
         self._requeue_stale()
         threads = [
             threading.Thread(target=self._worker, args=(client, bucket), daemon=True)

@@ -38,6 +38,129 @@ _REPO_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED: bool = False
 _ACTIVE_SDPA_ALLOW_MATH_FALLBACK: bool = False
+_DXGI_BASELINE_NONLOCAL_GB: float | None = None
+_WDDM_GUARD_APPLIED: dict[int, float] = {}
+
+
+def enforce_wddm_vram_guard(
+    device: Any = 0,
+    max_frac: float = 0.86,
+    reserve_gb: float = 0.8,
+    *,
+    force: bool = False,
+) -> float | None:
+    """Cap PyTorch per-process CUDA memory fraction on Windows WDDM before PCIe shared-RAM spill.
+
+    On Windows WDDM, exceeding physical dedicated VRAM silently spills tensors over PCIe into
+    Shared System RAM (10x-40x slowdown or TDR reset) instead of raising `OutOfMemoryError`.
+    Setting `torch.cuda.set_per_process_memory_fraction(...)` forces a clean recoverable CUDA OOM
+    so `EvalBatchClient.handle_batch_oom()` can step down safely.
+
+    No-op on POSIX unless `force=True`. Respects `VR_WDDM_VRAM_FRAC` / `VR_WDDM_SAFE_VRAM_FRAC`
+    (set to `"0"` or `"off"` to opt out). Returns the applied fraction or `None`.
+    """
+    if os.name != "nt" and not force:
+        return None
+    env_raw = (
+        os.environ.get("VR_WDDM_VRAM_FRAC", "").strip()
+        or os.environ.get("VR_WDDM_SAFE_VRAM_FRAC", "").strip()
+    )
+    eff_frac = float(max_frac)
+    if env_raw:
+        if env_raw.lower() in ("0", "off", "false", "none", "disable"):
+            return None
+        try:
+            env_f = float(env_raw)
+            if 0.1 <= env_f <= 1.0 and abs(float(max_frac) - 0.86) < 1e-6:
+                eff_frac = env_f
+        except ValueError:
+            pass
+
+    torch = _import_torch()
+    if torch is None or not torch.cuda.is_available():
+        return None
+
+    dev_idx = 0
+    if isinstance(device, int):
+        dev_idx = int(device)
+    elif hasattr(device, "type"):
+        if str(getattr(device, "type", "")).lower() != "cuda":
+            return None
+        idx_attr = getattr(device, "index", None)
+        dev_idx = int(idx_attr) if idx_attr is not None else int(torch.cuda.current_device())
+    elif isinstance(device, str):
+        s = device.strip().lower()
+        if not s.startswith("cuda"):
+            return None
+        if ":" in s:
+            try:
+                dev_idx = int(s.split(":", 1)[1])
+            except ValueError:
+                dev_idx = int(torch.cuda.current_device())
+        else:
+            dev_idx = int(torch.cuda.current_device())
+
+    try:
+        props = torch.cuda.get_device_properties(dev_idx)
+        total_gb = float(props.total_memory) / float(1024 ** 3)
+    except Exception:
+        total_gb = 0.0
+
+    frac_from_reserve = (
+        max(0.25, (total_gb - max(0.0, float(reserve_gb))) / total_gb)
+        if total_gb > 0.0
+        else eff_frac
+    )
+    chosen = round(max(0.25, min(0.98, min(eff_frac, frac_from_reserve))), 4)
+    try:
+        torch.cuda.set_per_process_memory_fraction(chosen, dev_idx)
+        _WDDM_GUARD_APPLIED[dev_idx] = chosen
+        return chosen
+    except Exception:
+        return None
+
+
+def check_wddm_spill(
+    *,
+    baseline_nonlocal_gb: float | None = None,
+    spill_threshold_gb: float = 0.25,
+) -> dict[str, Any]:
+    """Query Windows DXGI WDDM dedicated vs shared (non-local) process VRAM in ~8 us."""
+    global _DXGI_BASELINE_NONLOCAL_GB
+    from velarun.scheduler._nvml import dxgi_query_process_vram
+
+    info = dxgi_query_process_vram()
+    if info is None:
+        return {
+            "available": False,
+            "spilled": False,
+            "local_gb": 0.0,
+            "budget_gb": 0.0,
+            "nonlocal_gb": 0.0,
+            "nonlocal_delta_gb": 0.0,
+            "baseline_nonlocal_gb": 0.0,
+        }
+    local_gb, budget_gb, nonlocal_gb = info
+    if baseline_nonlocal_gb is not None:
+        base = float(baseline_nonlocal_gb)
+    else:
+        if _DXGI_BASELINE_NONLOCAL_GB is None or nonlocal_gb < _DXGI_BASELINE_NONLOCAL_GB:
+            _DXGI_BASELINE_NONLOCAL_GB = nonlocal_gb
+        base = float(_DXGI_BASELINE_NONLOCAL_GB)
+    delta_gb = max(0.0, round(nonlocal_gb - base, 4))
+    thresh = max(0.0, float(spill_threshold_gb))
+    spilled = (delta_gb > thresh) or (
+        budget_gb > 0.0 and local_gb > budget_gb * 0.98 and nonlocal_gb > thresh
+    )
+    return {
+        "available": True,
+        "spilled": bool(spilled),
+        "local_gb": local_gb,
+        "budget_gb": budget_gb,
+        "nonlocal_gb": nonlocal_gb,
+        "nonlocal_delta_gb": delta_gb,
+        "baseline_nonlocal_gb": round(base, 4),
+    }
 
 
 class FlashAttentionEvictedError(RuntimeError):
@@ -320,6 +443,8 @@ def load_frozen_base_model(
     tok.padding_side = "left"
 
     dev = torch.device(device)
+    if dev.type == "cuda" and os.name == "nt":
+        enforce_wddm_vram_guard(dev)
     dtype = (
         torch.bfloat16
         if (dev.type == "cuda" and torch.cuda.is_bf16_supported())

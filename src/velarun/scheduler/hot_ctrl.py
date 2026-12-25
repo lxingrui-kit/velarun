@@ -15,7 +15,8 @@ headroom is ample, with:
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 import os
 import time
 from typing import Any
@@ -30,6 +31,7 @@ class HotEvalState:
 
     stable_since_ts: float = 0.0
     window_peak_gb: float = 0.0
+    peak_samples: deque[tuple[float, float]] = field(default_factory=deque)
     last_upshift_ts: float = 0.0
     upshifts: int = 0
     saturated: bool = False
@@ -38,6 +40,13 @@ class HotEvalState:
     last_client_gen: int = 0
     last_oom_count: int = 0
     cooldown_reprobes: int = 0
+    last_pause_total: int = 0
+    last_pause_ts: float = 0.0
+    pause_baseline_seen: bool = False
+    wddm_nonlocal_base_gb: float = -1.0
+    wddm_spill_frozen: bool = False
+    wddm_alerted_bs: int = 0
+    last_wddm_alert: str = ""
     leak_bs: int = 0
     leak_live_bs: int = 0
     leak_streak: int = 0
@@ -48,6 +57,34 @@ class HotEvalState:
     leak_warmup_armed: bool = False
     leak_alerted_bs: int = 0
     last_leak_alert: str = ""
+
+
+def _reset_window_peak(state: HotEvalState, ts: float, used_gb: float) -> None:
+    state.peak_samples.clear()
+    u = float(used_gb)
+    state.peak_samples.append((float(ts), u))
+    state.window_peak_gb = u
+
+
+def _update_sliding_window_peak(
+    state: HotEvalState,
+    ts: float,
+    used_gb: float,
+    *,
+    window_s: float = 30.0,
+) -> float:
+    """Update 30s+ sliding-window VRAM high-water mark, keeping `state.window_peak_gb` synced."""
+    t_now = float(ts)
+    u = float(used_gb)
+    if not state.peak_samples and state.window_peak_gb > 0.0 and state.stable_since_ts > 0.0:
+        state.peak_samples.append((float(state.stable_since_ts), float(state.window_peak_gb)))
+    horizon = max(float(window_s), 30.0)
+    while state.peak_samples and (t_now - state.peak_samples[0][0]) > horizon:
+        state.peak_samples.popleft()
+    state.peak_samples.append((t_now, u))
+    peak = max(v for _, v in state.peak_samples)
+    state.window_peak_gb = peak
+    return peak
 
 
 def stabilization_window_s(
@@ -73,9 +110,28 @@ def _throughput_saturated(
     *,
     regression_ratio: float = 0.95,
     min_gain_ratio: float | None = None,
+    gpu_util_pct: float | None = None,
 ) -> bool:
-    """Return True if the last upshift regressed item throughput (or missed optional `min_gain_ratio`)."""
+    """Return True if the last upshift regressed throughput.
+
+    Prefers token throughput (`bs_tps_samples`) when reported; otherwise falls back to
+    `bs_spd_samples`, requiring `gpu_util_pct >= 85%` (when available) so heterogeneous
+    prompt/generation lengths on an under-utilized GPU never falsely lock out upshifting.
+    """
+    bs_tps = getattr(ctrl, "bs_tps_samples", None)
+    if isinstance(bs_tps, dict) and len(bs_tps) >= 2:
+        ordered_tps = sorted(bs_tps.items())
+        prev_bs, prev_tps = ordered_tps[-2]
+        cur_bs, cur_tps = ordered_tps[-1]
+        if cur_bs > prev_bs and prev_tps > 0 and cur_tps > 0:
+            if min_gain_ratio is not None:
+                gain = (cur_tps - prev_tps) / prev_tps
+                return gain < float(min_gain_ratio)
+            return cur_tps < prev_tps * float(regression_ratio)
+
     if len(ctrl.bs_spd_samples) < 2:
+        return False
+    if gpu_util_pct is not None and float(gpu_util_pct) < 85.0:
         return False
     ordered = sorted(ctrl.bs_spd_samples.items())
     prev_bs, prev_spd = ordered[-2]
@@ -202,6 +258,9 @@ def manage_dyn_eval_bs(
     card_used_gb: float,
     card_total_gb: float,
     reserve_gb: float,
+    budget_gb: float | None = None,
+    gpu_util_pct: float | None = None,
+    is_windows: bool | None = None,
     running_on_card: int = 1,
     unalloc_other_gb: float = 0.0,
     allow_multilane: bool = False,
@@ -219,13 +278,17 @@ def manage_dyn_eval_bs(
     vram_leak_warmup_s: float = 25.0,
     on_alert: Any | None = None,
 ) -> int | None:
-    """Evaluate whether an active job should upshift its eval batch size right now.
+    """Evaluate whether an active job should upshift (or spill-downshift) its eval batch size right now.
 
     Returns the newly requested `target_bs`, or `None` if no change was issued.
     """
     t = time.time() if now is None else float(now)
-    budget_gb = max(0.0, float(card_total_gb) - float(reserve_gb))
-    raw_free_gb = max(0.0, budget_gb - float(card_used_gb))
+    eff_budget_gb = (
+        max(0.0, float(budget_gb))
+        if budget_gb is not None
+        else max(0.0, float(card_total_gb) - float(reserve_gb))
+    )
+    raw_free_gb = max(0.0, eff_budget_gb - float(card_used_gb))
     ctrl.poll_ack(lanes_on_card=running_on_card, free_gb=raw_free_gb)
 
     cur_client_gen = int(getattr(ctrl, "client_gen", 0) or 0)
@@ -233,14 +296,19 @@ def manage_dyn_eval_bs(
     if client_changed:
         state.last_client_gen = cur_client_gen
 
-    # Reset stale saturation locks on phase/client transitions or after OOM stepdowns (prevents bs=1 lock-in!)
+    # Reset stale saturation/spill/pause locks on phase/client transitions (prevents bs=1 lock-in!)
     phase_changed = bool(ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase)
     if phase_changed or client_changed:
         state.saturated = False
         state.oom_frozen = False
+        state.wddm_spill_frozen = False
+        state.wddm_alerted_bs = 0
         state.cooldown_reprobes = 0
+        state.last_pause_total = 0
+        state.last_pause_ts = 0.0
+        state.pause_baseline_seen = False
         state.stable_since_ts = t
-        state.window_peak_gb = float(card_used_gb)
+        _reset_window_peak(state, t, float(card_used_gb))
         state.leak_bs = ctrl.cur_bs
         state.leak_live_bs = int(getattr(ctrl, "peak_live_bs", 0) or 0)
         state.leak_streak = 0
@@ -251,6 +319,7 @@ def manage_dyn_eval_bs(
         state.leak_warmup_armed = True
         state.leak_alerted_bs = 0
         if client_changed:
+            state.wddm_nonlocal_base_gb = -1.0
             state.last_oom_count = ctrl.oom_count
             state.last_phase = ctrl.last_phase
             return None
@@ -262,7 +331,12 @@ def manage_dyn_eval_bs(
         if want_phase_reset and ctrl.cur_bs > ctrl.initial_bs:
             safe_bs = max(ctrl.initial_bs, ctrl.cur_bs // 2)
             if safe_bs < ctrl.cur_bs:
-                ctrl.request_bs(safe_bs, reason=f"phase_reset_{ctrl.last_phase}", allow_reprobe=True)
+                ctrl.request_bs(
+                    safe_bs,
+                    reason=f"phase_reset_{ctrl.last_phase}",
+                    allow_reprobe=True,
+                    allow_downshift=True,
+                )
                 state.last_phase = ctrl.last_phase
                 return safe_bs
     if ctrl.last_phase:
@@ -271,10 +345,65 @@ def manage_dyn_eval_bs(
     if oom_just_happened:
         state.saturated = False
         state.stable_since_ts = t
-        state.window_peak_gb = float(card_used_gb)
+        _reset_window_peak(state, t, float(card_used_gb))
         state.last_oom_count = ctrl.oom_count
         state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
         state.leak_warmup_armed = True
+
+    # Windows WDDM shared-RAM spill guard: detect allocator > 88% physical VRAM or DXGI non-local
+    # jump > 0.25 GiB above baseline, alert, freeze upshifting, and issue immediate downshift!
+    eff_is_win = (os.name == "nt") if is_windows is None else bool(is_windows)
+    if eff_is_win:
+        torch_res_gb = float(getattr(ctrl, "torch_reserved_gb", 0.0) or 0.0)
+        dxgi_nl_gb = float(getattr(ctrl, "dxgi_nonlocal_gb", 0.0) or 0.0)
+        if dxgi_nl_gb > 0.0:
+            if state.wddm_nonlocal_base_gb < 0.0 or dxgi_nl_gb < state.wddm_nonlocal_base_gb:
+                state.wddm_nonlocal_base_gb = dxgi_nl_gb
+        nl_jump_gb = (
+            max(0.0, dxgi_nl_gb - state.wddm_nonlocal_base_gb)
+            if (dxgi_nl_gb > 0.0 and state.wddm_nonlocal_base_gb >= 0.0)
+            else 0.0
+        )
+        wddm_spilled = (
+            (card_total_gb > 0.0 and torch_res_gb > float(card_total_gb) * 0.88)
+            or (nl_jump_gb > 0.25)
+        )
+        if wddm_spilled:
+            state.wddm_spill_frozen = True
+            if state.wddm_alerted_bs != int(ctrl.cur_bs):
+                state.wddm_alerted_bs = int(ctrl.cur_bs)
+                msg = (
+                    f"[ALERT][WDDM_SHARED_MEM_SPILL] job={ctrl.job_name} bs={ctrl.cur_bs} "
+                    f"torch_reserved={torch_res_gb:.2f}/{card_total_gb:.1f}GiB "
+                    f"dxgi_nonlocal={dxgi_nl_gb:.2f}GiB (+{nl_jump_gb:.2f}GiB)! "
+                    f"Freezing upshift and issuing proactive downshift to prevent PCIe shared-RAM thrash."
+                )
+                state.last_wddm_alert = msg
+                if on_alert is not None:
+                    try:
+                        on_alert(ctrl.job_name, "WDDM_SHARED_MEM_SPILL", msg)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        from velarun.logging import runlog as _rl
+
+                        print(_rl.paint(msg, "orange_red"), flush=True)
+                    except Exception:
+                        print(msg, flush=True)
+            if ctrl.cur_bs > ctrl.min_bs and ctrl.pending_target is None:
+                down_bs = max(ctrl.min_bs, ctrl.cur_bs // 2)
+                if down_bs < ctrl.cur_bs:
+                    applied_down = ctrl.request_bs(
+                        down_bs,
+                        reason="wddm_spill_downshift",
+                        allow_reprobe=False,
+                        allow_downshift=True,
+                    )
+                    state.stable_since_ts = t
+                    _reset_window_peak(state, t, float(card_used_gb))
+                    return applied_down
+            return None
 
     # Real-time monotonic VRAM leak detector at constant steady-state batch size:
     # Eliminates false positives during cold prefill, CUDA Graph capture, upshift ramp-up, and OOM recovery
@@ -350,9 +479,23 @@ def manage_dyn_eval_bs(
         state.leak_last_gb = cur_used_f
         state.leak_last_step = cur_gpu_steps
 
-    # Anchor headroom to the observed window peak to block empty_cache() valley mirages.
-    eff_used_for_unlock = max(float(card_used_gb), float(state.window_peak_gb))
-    anchored_free_gb = max(0.0, budget_gb - eff_used_for_unlock)
+    # Track sliding-window VRAM high-water mark (30s+ horizon) to block empty_cache() valley mirages
+    # without permanently locking out upshifts after a one-off outlier prompt completes.
+    prev_window_peak = float(state.window_peak_gb)
+    if state.stable_since_ts > 0.0:
+        cur_window_peak = _update_sliding_window_peak(state, t, float(card_used_gb), window_s=max(30.0, float(min_window_s)))
+    else:
+        cur_window_peak = max(float(card_used_gb), prev_window_peak)
+
+    # Anchor headroom to the observed sliding-window peak to block empty_cache() valley mirages.
+    eff_used_for_unlock = max(float(card_used_gb), cur_window_peak)
+    anchored_free_gb = max(0.0, eff_budget_gb - eff_used_for_unlock)
+
+    # Track live pause increases once a baseline has been seen
+    cur_pauses = int(getattr(ctrl, "token_budget_pauses", 0) or 0) + int(getattr(ctrl, "watermark_pauses", 0) or 0)
+    if state.pause_baseline_seen and cur_pauses > state.last_pause_total:
+        state.last_pause_total = cur_pauses
+        state.last_pause_ts = t
 
     # Full reprobe unlock: peer exit, phase change, free-VRAM recovery, or sustained-headroom cooldown reprobe
     allow_reprobe = False
@@ -369,15 +512,15 @@ def manage_dyn_eval_bs(
             ctrl.clear_oom_cap()
             state.oom_frozen = False
             allow_reprobe = True
-        elif ctrl.solo_ooms < 2 and anchored_free_gb >= (ctrl.oom_free_gb + 0.10 * budget_gb):
+        elif ctrl.solo_ooms < 2 and anchored_free_gb >= (ctrl.oom_free_gb + 0.10 * eff_budget_gb):
             allow_reprobe = True
         elif (
             state.cooldown_reprobes < 3
-            and anchored_free_gb >= 0.35 * budget_gb
-            and anchored_free_gb >= (ctrl.oom_free_gb + 0.15 * budget_gb)
+            and anchored_free_gb >= 0.35 * eff_budget_gb
+            and anchored_free_gb >= (ctrl.oom_free_gb + 0.15 * eff_budget_gb)
             and (t - max(float(ctrl.last_change_ts), float(state.last_upshift_ts))) >= 60.0
         ):
-            # Escapes outlier-OOM lock-in at tiny B (e.g. bs=1 with >35% VRAM free for >=60s) via gentle 2x climb!
+            # Escapes outlier-OOM lock-in at tiny B (e.g. bs=1 with >35% VRAM free for >=60s) via gentle climb!
             state.oom_frozen = False
             allow_reprobe = True
             cautious_reprobe = True
@@ -389,12 +532,20 @@ def manage_dyn_eval_bs(
     if live_bs_reported and cur_live_i <= 0:
         return None
 
+    if state.wddm_spill_frozen:
+        return None
+
     if running_on_card > 1 and not allow_multilane:
         return None
 
     if state.saturated:
         return None
-    if _throughput_saturated(ctrl, regression_ratio=regression_ratio, min_gain_ratio=min_gain_ratio):
+    if _throughput_saturated(
+        ctrl,
+        regression_ratio=regression_ratio,
+        min_gain_ratio=min_gain_ratio,
+        gpu_util_pct=gpu_util_pct,
+    ):
         state.saturated = True
         return None
 
@@ -408,13 +559,13 @@ def manage_dyn_eval_bs(
     # One-sided peak-rise stabilization with high-headroom jitter tolerance
     if state.stable_since_ts <= 0.0:
         state.stable_since_ts = t
-        state.window_peak_gb = float(card_used_gb)
+        _reset_window_peak(state, t, float(card_used_gb))
         return None
 
     # Guard against transient empty_cache() valleys at phase/wave boundaries:
-    # anchor headroom & VRAM projection to the observed window peak, never a momentary dip.
-    eff_used_gb = max(float(card_used_gb), float(state.window_peak_gb))
-    peak_free_gb = max(0.0, budget_gb - eff_used_gb - max(0.0, float(unalloc_other_gb)))
+    # anchor headroom & VRAM projection to the sliding-window peak, never a momentary dip.
+    eff_used_gb = max(float(card_used_gb), cur_window_peak)
+    peak_free_gb = max(0.0, eff_budget_gb - eff_used_gb - max(0.0, float(unalloc_other_gb)))
     free_gb = min(free_gb, peak_free_gb)
     if free_gb <= 1.0:
         return None
@@ -425,32 +576,54 @@ def manage_dyn_eval_bs(
     if not allow_reprobe and ctrl.oom_cap_bs is not None:
         if state.oom_frozen:
             return None
-        if budget_gb > 0.0:
-            used_frac = eff_used_gb / budget_gb
+        if eff_budget_gb > 0.0:
+            used_frac = eff_used_gb / eff_budget_gb
             if (phase_ooms >= 2 and used_frac >= 0.78) or (phase_ooms >= 1 and used_frac >= 0.88):
                 state.oom_frozen = True
                 return None
 
     eff_tol_gb = max(float(peak_rise_eps_gb), free_gb * 0.055)
-    if float(card_used_gb) > state.window_peak_gb + eff_tol_gb:
-        state.window_peak_gb = float(card_used_gb)
+    if float(card_used_gb) > prev_window_peak + eff_tol_gb:
         state.stable_since_ts = t
         return None
+
+    free_frac = free_gb / max(1.0, float(card_total_gb))
+    eff_min_window_s = float(min_window_s)
+    if (
+        state.upshifts == 0
+        and ctrl.oom_count == 0
+        and free_frac >= 0.45
+        and abs(float(min_window_s) - 18.0) < 1e-6
+    ):
+        # Fast-start cold upshift window on ample headroom (cuts first ramp-up wait 18s -> 8s)
+        eff_min_window_s = 8.0
 
     win_s = stabilization_window_s(
         free_gb,
         card_total_gb,
-        min_window_s=min_window_s,
+        min_window_s=eff_min_window_s,
         max_window_s=max_window_s,
     )
     if (t - state.stable_since_ts) < win_s:
         return None
 
-    # Anti-runaway demand-saturation & token-budget/watermark gate: NEVER upshift cur_bs if the
-    # worker is already paused by Celeris token-budget/VRAM-watermark admission, has not filled
-    # >=70% of cur_bs, or already covers every item in the current phase!
-    if int(getattr(ctrl, "token_budget_pauses", 0) or 0) > 0 or int(getattr(ctrl, "watermark_pauses", 0) or 0) > 0:
-        return None
+    # Anti-runaway delta-window pause gate & demand-saturation gate:
+    # Block upshift while token-budget/watermark pauses are actively increasing (within last max(win_s, 30s)),
+    # then self-heal automatically once 30s pass with zero new pauses.
+    pause_gate_window_s = max(float(win_s), 30.0)
+    if cur_pauses > 0:
+        if not state.pause_baseline_seen:
+            state.pause_baseline_seen = True
+            state.last_pause_total = cur_pauses
+            state.last_pause_ts = t
+            return None
+        if cur_pauses > state.last_pause_total:
+            state.last_pause_total = cur_pauses
+            state.last_pause_ts = t
+            return None
+        if (t - state.last_pause_ts) < pause_gate_window_s:
+            return None
+
     peak_live = int(getattr(ctrl, "peak_live_bs", 0) or 0)
     total_demand = int(getattr(ctrl, "last_total_items", 0) or 0)
     if total_demand > 0 and ctrl.cur_bs >= total_demand:
@@ -471,9 +644,17 @@ def manage_dyn_eval_bs(
         total_gb=card_total_gb,
     )
     if cautious_reprobe and cands:
-        # Cap cooldown reprobe jumps conservatively to <= 2x cur_bs so recovery climbs smoothly without re-OOMing
+        # Cap cooldown reprobe conservatively: bisect untried [cur_bs, oom_cap_bs) first and
+        # never jump strictly above known oom_cap_bs on a cooldown reprobe!
         gentle_cap = max(ctrl.cur_bs + 1, ctrl.cur_bs * 2)
-        cands = [c for c in cands if c <= gentle_cap] or [gentle_cap]
+        if ctrl.oom_cap_bs is not None:
+            gap = int(ctrl.oom_cap_bs) - int(ctrl.cur_bs)
+            if gap > max(1, int(ctrl.cur_bs) // 8):
+                bisect_mid = (int(ctrl.cur_bs) + int(ctrl.oom_cap_bs)) // 2
+                gentle_cap = min(gentle_cap, max(ctrl.cur_bs + 1, bisect_mid))
+            else:
+                gentle_cap = min(gentle_cap, int(ctrl.oom_cap_bs))
+        cands = [c for c in cands if c <= gentle_cap] or ([gentle_cap] if gentle_cap > ctrl.cur_bs else [])
     if not cands:
         return None
 
@@ -500,7 +681,7 @@ def manage_dyn_eval_bs(
         state.cooldown_reprobes += 1
     state.last_upshift_ts = t
     state.stable_since_ts = t
-    state.window_peak_gb = float(card_used_gb)
+    _reset_window_peak(state, t, float(card_used_gb))
     state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
     state.leak_warmup_armed = True
     if on_upshift is not None:

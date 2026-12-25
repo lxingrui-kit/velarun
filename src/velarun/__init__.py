@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.22"
+__version__ = "0.2.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -70,6 +70,7 @@ from velarun.pipeline import (
     AsyncAssetPool,
     AsyncStagePrefetcher,
     Gate,
+    PartialAppendSession,
     PartialHeartbeatThread,
     Pipeline,
     PipelineContext,
@@ -92,6 +93,7 @@ from velarun.pipeline import (
     parse_clause,
     partial_path_for,
     prewarm_safetensors_pagecache,
+    run_celeris_resumable_eval,
     run_resumable_eval,
 )
 from velarun.preflight import (
@@ -243,6 +245,7 @@ __all__ = [
     "Notifier",
     "OomLogDeduplicator",
     "PARTIAL_EXT",
+    "PartialAppendSession",
     "PartialHeartbeatThread",
     "Pipeline",
     "PipelineContext",
@@ -323,6 +326,7 @@ __all__ = [
     "render_perf_ticket_md",
     "reset_console_color",
     "run_batch",
+    "run_celeris_resumable_eval",
     "run_resumable_eval",
     "runlog",
     "scan",
