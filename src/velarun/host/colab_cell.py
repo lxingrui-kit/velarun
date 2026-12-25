@@ -177,8 +177,16 @@ def render_colab_cell(
     reap_pattern: str = "",
     skip_resume_exts: Sequence[str] = (".log", ".md", ".pt"),
     skip_resume_names: Sequence[str] = (),
+    inline: bool = False,
+    velarun_git_url: str = "git+https://github.com/lxingrui-kit/velarun.git",
 ) -> str:
-    """Render the single canonical, regression-proof Colab notebook cell."""
+    """Render the canonical, regression-proof Colab notebook cell.
+
+    By default (`inline=False`), renders a ~50-line slim bootstrap cell that downloads/extracts
+    the Drive bundle and delegates all runtime orchestration, GPU orphan reaping, Drive sync,
+    AST preflight, and `killpg`/auto-`unassign` handling to `velarun.host.colab_runner`.
+    Pass `inline=True` for a fully self-contained legacy single-cell script.
+    """
     proj = project.strip()
     prefix = (run_prefix or f"{proj.lower()}-").strip()
     if not prefix.endswith("-"):
@@ -189,7 +197,6 @@ def render_colab_cell(
     pip_pkgs = [
         "flash-linear-attention",
         "liger-kernel",
-        "hf-transfer",
         "datasets",
         "huggingface_hub",
         *scanned_pip,
@@ -203,9 +210,98 @@ def render_colab_cell(
             seen.add(pkg)
             pip_dedup.append(pkg)
 
-    extra_args_literal = json.dumps([str(x) for x in extra_cli_args])
-    skip_exts_literal = repr(tuple(str(x).lower() for x in skip_resume_exts))
-    skip_names_literal = repr(tuple(str(x) for x in skip_resume_names))
+    extra_args_list = [str(x) for x in extra_cli_args]
+    extra_args_literal = json.dumps(extra_args_list)
+    skip_exts_tuple = tuple(str(x).lower() for x in skip_resume_exts)
+    skip_names_tuple = tuple(str(x) for x in skip_resume_names)
+    skip_exts_literal = repr(skip_exts_tuple)
+    skip_names_literal = repr(skip_names_tuple)
+
+    if not inline:
+        cfg_lines = [
+            f"    project={proj!r},",
+            f"    bundle_name={bundle_name!r},",
+            f"    entry_relpath={entry_relpath!r},",
+            "    model_id=MODEL_ID,",
+            "    suites=SUITES,",
+            f"    run_prefix={prefix!r},",
+            "    force_new_run=FORCE_NEW_RUN,",
+            "    heartbeat_sec=HEARTBEAT_UPLOAD_SEC,",
+            "    work_root=WORK_ROOT,",
+            "    oauth=OAUTH,",
+            f"    pip_pkgs={pip_dedup!r},",
+        ]
+        if extra_setup_py.strip():
+            cfg_lines.append(f"    extra_setup_py={extra_setup_py.strip()!r},")
+        if extra_args_list:
+            cfg_lines.append(f"    extra_cli_args={extra_args_list!r},")
+        if reap_pattern.strip():
+            cfg_lines.append(f"    reap_pattern={reap_pat!r},")
+        if skip_exts_tuple != (".log", ".md", ".pt"):
+            cfg_lines.append(f"    skip_resume_exts={skip_exts_literal},")
+        if skip_names_tuple:
+            cfg_lines.append(f"    skip_resume_names={skip_names_literal},")
+        cfg_body = "\n".join(cfg_lines)
+        return f'''# ======================== 顶部可调参数 ========================
+SUITES = {suites!r}
+MODEL_ID = {model_id!r}
+FORCE_NEW_RUN = {bool(force_new_run)!r}
+HEARTBEAT_UPLOAD_SEC = {int(heartbeat_sec)}
+# ============================================================
+
+import importlib, os, subprocess, sys, tarfile
+from pathlib import Path
+import requests
+
+WORK_ROOT = Path("/content/{proj.lower()}_work")
+WORK_ROOT.mkdir(parents=True, exist_ok=True)
+OAUTH = {{
+    "client_id": {oauth_client_id!r},
+    "client_secret": {oauth_client_secret!r},
+    "refresh_token": {oauth_refresh_token!r},
+}}
+
+def _fetch_bundle(proj: str, bname: str, dst: Path) -> None:
+    rt = requests.post("https://oauth2.googleapis.com/token", data={{**OAUTH, "grant_type": "refresh_token"}}, timeout=30)
+    rt.raise_for_status()
+    hdr = {{"Authorization": f"Bearer {{rt.json()['access_token']}}"}}
+    def _find(pid: str, name: str, mime: str | None = None):
+        esc = name.replace("'", "\\\\'")
+        q = f"'{{pid}}' in parents and trashed = false and name = '{{esc}}'" + (f" and mimeType = '{{mime}}'" if mime else "")
+        r = requests.get("https://www.googleapis.com/drive/v3/files", headers=hdr, params={{"q": q, "fields": "files(id)", "orderBy": "modifiedTime desc", "pageSize": 5}}, timeout=30)
+        r.raise_for_status()
+        return r.json().get("files", [])
+    p = _find("root", proj, "application/vnd.google-apps.folder")
+    b = _find(p[0]["id"], "_bundles", "application/vnd.google-apps.folder") if p else []
+    hits = _find(b[0]["id"], bname) if b else []
+    assert hits, f"Missing {{proj}}/_bundles/{{bname}} on Drive!"
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    with requests.get(f"https://www.googleapis.com/drive/v3/files/{{hits[0]['id']}}?alt=media", headers=hdr, stream=True, timeout=120) as r:
+        r.raise_for_status()
+        with open(tmp, "wb") as f:
+            for chunk in r.iter_content(1 << 20):
+                if chunk: f.write(chunk)
+    os.replace(tmp, dst)
+    with tarfile.open(dst, "r:gz") as tf:
+        tf.extractall(WORK_ROOT, filter="data")
+    print(f"[Drive] Downloaded & extracted {{bname}} ({{dst.stat().st_size/1024:.1f}} KiB)", flush=True)
+
+_fetch_bundle({proj!r}, {bundle_name!r}, WORK_ROOT / {bundle_name!r})
+_vr_src = str(WORK_ROOT / "velarun" / "src")
+if os.path.isfile(WORK_ROOT / "velarun" / "src" / "velarun" / "host" / "colab_runner.py"):
+    sys.path[:] = [_vr_src] + [p for p in sys.path if p != _vr_src]
+else:
+    sys.path[:] = [p for p in sys.path if p != _vr_src]
+    subprocess.run([sys.executable, "-m", "pip", "install", "-q", {velarun_git_url!r}], check=True)
+for _m in [k for k in sys.modules if k == "velarun" or k.startswith("velarun.")]:
+    del sys.modules[_m]
+importlib.invalidate_caches()
+from velarun.host.colab_runner import run_colab_launcher
+run_colab_launcher(
+{cfg_body}
+)
+'''
+
     extra_setup_block = ""
     if extra_setup_py.strip():
         extra_setup_block = f"subprocess.run([sys.executable, '-c', {extra_setup_py.strip()!r}], check=True)\n"
@@ -223,7 +319,8 @@ from pathlib import Path
 import requests
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
 # 0) 启动前强制清理上次点停止可能残留的孤儿 GPU 进程（名称匹配 + nvidia-smi 显存占用 PID 双保险）
 subprocess.run(["pkill", "-9", "-f", {reap_pat!r}], check=False)
@@ -786,6 +883,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--scan-dir", default="", help="Auto-scan project dir AST for required third-party pip packages")
     ap.add_argument("--extra-setup-py", default="")
     ap.add_argument("--rclone-conf", default=DEFAULT_RCLONE_CONF)
+    ap.add_argument("--inline", action="store_true", help="Emit legacy self-contained single-cell script instead of slim stub")
     ap.add_argument("--out", default="", help="Optional output file path (prints to stdout if omitted)")
     args = ap.parse_args(argv)
 
@@ -805,6 +903,7 @@ def main(argv: list[str] | None = None) -> int:
         oauth_client_id=oauth["client_id"],
         oauth_client_secret=oauth["client_secret"],
         oauth_refresh_token=oauth["refresh_token"],
+        inline=bool(args.inline),
     )
     if args.out:
         Path(args.out).write_text(cell, encoding="utf-8")

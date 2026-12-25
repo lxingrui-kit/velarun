@@ -282,12 +282,35 @@ class EvalBatchClient:
             )
             self._handshake_verified = True
 
+        self._client_id = f"{os.getpid()}:{time.monotonic_ns()}"
         self.oom_ceiling: int | None = None
         self.oom_count = 0
         self.last_oom_phase = ""
         self.last_phase = ""
         self.last_seq = 0
         self._last_legacy_bs: int | None = None
+        # Baseline `last_seq` to any pre-existing command already in `ctrl_path` (e.g. scheduler `init`
+        # or a prior task's upshift inside a persistent `ResidentChainRunner`) so a fresh client always
+        # starts at its own `initial_batch_size` and only adopts commands issued AFTER it was created.
+        if self.ctrl_path:
+            init_doc = _read_json_safe(self.ctrl_path)
+            if isinstance(init_doc, dict):
+                raw_init_seq = init_doc.get("seq")
+                if raw_init_seq is not None:
+                    try:
+                        self.last_seq = max(0, int(raw_init_seq))
+                    except (TypeError, ValueError):
+                        pass
+                raw_init_val = (
+                    init_doc.get("batch_size")
+                    if init_doc.get("batch_size") is not None
+                    else init_doc.get("target_bs")
+                )
+                if raw_init_val is not None:
+                    try:
+                        self._last_legacy_bs = int(raw_init_val)
+                    except (TypeError, ValueError):
+                        pass
         self._safe_prev_bs: int | None = None
         self._consecutive_ooms = 0
         self._last_oom_step = -1
@@ -298,11 +321,13 @@ class EvalBatchClient:
         self._spiral_alerted_bs: int | None = None
         self.alerts_emitted: list[str] = []
         self._last_live_bs: int = 0
+        self._live_bs_reported: bool = False
         self._last_remaining_items: int = 0
         self._last_active_tokens: int = 0
         self._last_token_budget_pauses: int = 0
         self._last_watermark_pauses: int = 0
         self._last_ack_mono: float = 0.0
+        self._last_acked_step: int = -1
         self._ack_throttle_s: float = 2.0
 
     def _write_ack(self, step: int, *, phase: str = "") -> None:
@@ -310,6 +335,7 @@ class EvalBatchClient:
             return
         oom_val = int(self.oom_ceiling) if self.oom_ceiling is not None else None
         payload = {
+            "client_id": self._client_id,
             "batch_size": int(self.batch_size),
             "active_bs": int(self.batch_size),
             "initial_batch_size": int(self.initial_batch_size),
@@ -323,6 +349,7 @@ class EvalBatchClient:
             "step": int(step),
             "phase": str(phase or ""),
             "live_bs": int(getattr(self, "_last_live_bs", 0)),
+            "live_bs_reported": bool(getattr(self, "_live_bs_reported", False)),
             "remaining_items": int(getattr(self, "_last_remaining_items", 0)),
             "active_tokens": int(getattr(self, "_last_active_tokens", 0)),
             "token_budget_pauses": int(getattr(self, "_last_token_budget_pauses", 0)),
@@ -332,6 +359,7 @@ class EvalBatchClient:
         try:
             atomic_write_json(self.ack_path, payload, indent=2)
             self._last_ack_mono = time.monotonic()
+            self._last_acked_step = int(step)
         except OSError:
             pass
 
@@ -341,7 +369,7 @@ class EvalBatchClient:
         *,
         phase: str = "",
         cap: int = 0,
-        live_bs: int = 0,
+        live_bs: int | None = None,
         remaining_items: int = 0,
         active_tokens: int = 0,
         token_budget_pauses: int = 0,
@@ -362,7 +390,7 @@ class EvalBatchClient:
             self._handshake_verified = True
         step_i = max(0, int(step))
         phase_s = str(phase or "")
-        live_i = max(0, int(live_bs or 0))
+        live_i = max(0, int(live_bs)) if live_bs is not None else 0
         rem_i = max(0, int(remaining_items or 0))
         tok_i = max(0, int(active_tokens or 0))
         tp_i = max(0, int(token_budget_pauses or 0))
@@ -382,6 +410,15 @@ class EvalBatchClient:
             prev_tok = 0
             prev_tp = 0
             prev_wp = 0
+            self._live_bs_reported = False
+            self._last_acked_step = -1
+            self._acked_step1 = False
+        elif step_i < int(getattr(self, "_last_acked_step", -1)):
+            # Same-phase wave restart (step counter reset back to 0..k)
+            self._last_acked_step = -1
+            self._acked_step1 = False
+        if live_bs is not None:
+            self._live_bs_reported = True
         self._last_live_bs = max(prev_live, live_i) if live_i > 0 else prev_live
         self._last_remaining_items = rem_i if rem_i > 0 else prev_rem
         self._last_active_tokens = max(prev_tok, tok_i) if tok_i > 0 else prev_tok
@@ -396,6 +433,7 @@ class EvalBatchClient:
         low_prio_demand = (
             (self._last_remaining_items != prev_rem)
             or (self._last_active_tokens != prev_tok)
+            or (step_i > int(getattr(self, "_last_acked_step", -1)))
         )
         if phase_s:
             self.last_phase = phase_s

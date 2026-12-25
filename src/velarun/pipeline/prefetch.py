@@ -77,6 +77,17 @@ def prewarm_safetensors_pagecache(
         return 0
     warmed = 0
     limit = int(max_bytes) if (max_bytes is not None and int(max_bytes) > 0) else None
+    if limit is None:
+        try:
+            with open("/proc/meminfo", encoding="utf-8") as mf:
+                for line in mf:
+                    if line.startswith("MemAvailable:"):
+                        avail_b = int(line.split()[1]) * 1024
+                        # Never consume more than 40% of currently available RAM for background prewarm
+                        limit = max(256 << 20, int(avail_b * 0.40))
+                        break
+        except OSError:
+            pass
     step = max(65536, int(chunk_bytes))
     for fp in shards:
         try:
@@ -185,6 +196,7 @@ class AsyncAssetPool:
         *,
         max_workers: int = 3,
         lookahead: int = 4,
+        max_concurrent_models: int = 1,
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
         free_disk_gb_fn: Callable[[str | None], float] | None = None,
@@ -193,6 +205,7 @@ class AsyncAssetPool:
         self.enabled = bool(enabled) and (os.environ.get("VR_ASYNC_PREFETCH", "1").strip() != "0")
         self._max_workers = max(1, int(max_workers))
         self._lookahead = max(1, int(lookahead))
+        self._max_concurrent_models = max(1, int(max_concurrent_models))
         self._model_resolver = model_resolver
         self._can_prefetch_model_fn = can_prefetch_model_fn
         self._free_disk_gb_fn = free_disk_gb_fn or _free_disk_gb
@@ -300,19 +313,45 @@ class AsyncAssetPool:
         return True, "ok"
 
     def _load_asset_value(self, spec: AssetSpec) -> Any:
+        already_cached = False
         if spec.loader is not None:
             val = spec.loader()
         elif spec.kind == "model" and spec.model_id:
+            if os.path.isdir(spec.model_id):
+                already_cached = True
+            elif self._model_resolver is None:
+                try:
+                    from velarun.models.download import cached_snapshot
+
+                    already_cached = cached_snapshot(spec.model_id) is not None
+                except Exception:
+                    already_cached = False
+            if not already_cached and self._model_resolver is None:
+                try:
+                    print(f"[prefetch] downloading {spec.key} ...", flush=True)
+                except Exception:
+                    pass
             dl_kw = {"quiet": True, **dict(spec.model_download_kwargs)}
+            t_res0 = time.monotonic()
             if self._model_resolver is not None:
                 val = str(self._model_resolver(spec.model_id, **dl_kw))
+                if (time.monotonic() - t_res0) < 1.0 and os.path.isdir(val):
+                    already_cached = True
             else:
                 from velarun.models.download import resolve_model_path
 
                 val = str(resolve_model_path(spec.model_id, **dl_kw))
         else:
             raise ValueError(f"AssetSpec({spec.key!r}) has neither `loader` nor `model_id`")
-        if spec.prewarm_pagecache and spec.kind == "model" and isinstance(val, str) and os.path.isdir(val):
+        # Freshly downloaded shards are already hot in OS PageCache from writing them; re-reading
+        # them wastes disk I/O and can evict the active model's pages on RAM-constrained VMs.
+        if (
+            already_cached
+            and spec.prewarm_pagecache
+            and spec.kind == "model"
+            and isinstance(val, str)
+            and os.path.isdir(val)
+        ):
             prewarm_safetensors_pagecache(val)
         return val
 
@@ -335,7 +374,8 @@ class AsyncAssetPool:
                 # If all future references were cancelled while downloading, evict right away!
                 if rec.active_pins == 0 and rec.remaining_uses == 0:
                     self._evict_locked(rec)
-                    self._schedule_prefetches_locked()
+                # Always wake queued models/assets once a worker slot or model download slot frees up!
+                self._schedule_prefetches_locked()
                 self._cv.notify_all()
             try:
                 from velarun.logging import runlog as _rl
@@ -352,6 +392,7 @@ class AsyncAssetPool:
                 rec.prep_s = dt
                 rec.state = "error"
                 rec.future = None
+                self._schedule_prefetches_locked()
                 self._cv.notify_all()
             try:
                 from velarun.logging import runlog as _rl
@@ -366,13 +407,19 @@ class AsyncAssetPool:
             return 0
         started = 0
         in_flight = sum(1 for r in self._records.values() if r.state == "loading")
+        models_in_flight = sum(
+            1 for r in self._records.values() if r.state == "loading" and r.spec.kind == "model"
+        )
         for key in list(self._prefetch_order):
             if in_flight >= self._lookahead:
                 break
             rec = self._records.get(key)
             if rec is None or rec.remaining_uses <= 0:
                 continue
-            if rec.state in ("ready", "loading"):
+            if rec.state in ("ready", "loading", "error"):
+                continue
+            if rec.spec.kind == "model" and models_in_flight >= self._max_concurrent_models:
+                # Never let a future stage's multi-GB model contend for bandwidth with the active model!
                 continue
             ok, _reason = self._has_budget_for_locked(rec.spec)
             if not ok:
@@ -384,6 +431,8 @@ class AsyncAssetPool:
             rec.error = None
             rec.future = pool.submit(self._worker_load, key)
             in_flight += 1
+            if rec.spec.kind == "model":
+                models_in_flight += 1
             started += 1
         return started
 
@@ -613,12 +662,14 @@ class AsyncStagePrefetcher:
         self,
         *,
         max_workers: int = 3,
+        max_concurrent_models: int = 1,
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
         enabled: bool = True,
     ) -> None:
         self.pool = AsyncAssetPool(
             max_workers=max_workers,
+            max_concurrent_models=max_concurrent_models,
             model_resolver=model_resolver,
             can_prefetch_model_fn=can_prefetch_model_fn,
             enabled=enabled,

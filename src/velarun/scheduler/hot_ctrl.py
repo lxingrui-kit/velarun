@@ -35,6 +35,7 @@ class HotEvalState:
     saturated: bool = False
     oom_frozen: bool = False
     last_phase: str = ""
+    last_client_gen: int = 0
     last_oom_count: int = 0
     cooldown_reprobes: int = 0
     leak_bs: int = 0
@@ -42,6 +43,9 @@ class HotEvalState:
     leak_streak: int = 0
     leak_base_gb: float = 0.0
     leak_last_gb: float = 0.0
+    leak_last_step: int = 0
+    leak_warmup_until_ts: float = 0.0
+    leak_warmup_armed: bool = False
     leak_alerted_bs: int = 0
     last_leak_alert: str = ""
 
@@ -211,7 +215,8 @@ def manage_dyn_eval_bs(
     reset_bs_on_phase_change: bool | None = None,
     on_upshift: Any | None = None,
     vram_leak_min_delta_gb: float | None = None,
-    vram_leak_min_steps: int = 3,
+    vram_leak_min_steps: int = 4,
+    vram_leak_warmup_s: float = 25.0,
     on_alert: Any | None = None,
 ) -> int | None:
     """Evaluate whether an active job should upshift its eval batch size right now.
@@ -223,9 +228,14 @@ def manage_dyn_eval_bs(
     raw_free_gb = max(0.0, budget_gb - float(card_used_gb))
     ctrl.poll_ack(lanes_on_card=running_on_card, free_gb=raw_free_gb)
 
-    # Reset stale saturation locks on phase transitions or after OOM stepdowns (prevents bs=1 lock-in!)
+    cur_client_gen = int(getattr(ctrl, "client_gen", 0) or 0)
+    client_changed = cur_client_gen != state.last_client_gen
+    if client_changed:
+        state.last_client_gen = cur_client_gen
+
+    # Reset stale saturation locks on phase/client transitions or after OOM stepdowns (prevents bs=1 lock-in!)
     phase_changed = bool(ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase)
-    if phase_changed:
+    if phase_changed or client_changed:
         state.saturated = False
         state.oom_frozen = False
         state.cooldown_reprobes = 0
@@ -236,7 +246,14 @@ def manage_dyn_eval_bs(
         state.leak_streak = 0
         state.leak_base_gb = float(card_used_gb)
         state.leak_last_gb = float(card_used_gb)
+        state.leak_last_step = int(getattr(ctrl, "gpu_steps", ctrl.step_count))
+        state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
+        state.leak_warmup_armed = True
         state.leak_alerted_bs = 0
+        if client_changed:
+            state.last_oom_count = ctrl.oom_count
+            state.last_phase = ctrl.last_phase
+            return None
         want_phase_reset = (
             bool(reset_bs_on_phase_change)
             if reset_bs_on_phase_change is not None
@@ -256,14 +273,26 @@ def manage_dyn_eval_bs(
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
         state.last_oom_count = ctrl.oom_count
+        state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
+        state.leak_warmup_armed = True
 
-    # Real-time monotonic VRAM leak detector at constant batch size (steady-state only: `step_count >= 1`,
-    # non-zero baseline, AND `peak_live_bs` no longer ramping up toward `cur_bs` so normal continuous-batch
-    # refill ramp-up never triggers a false leak alert!).
+    # Real-time monotonic VRAM leak detector at constant steady-state batch size:
+    # Eliminates false positives during cold prefill, CUDA Graph capture, upshift ramp-up, and OOM recovery
+    # by requiring: (a) genuine GPU steps >= 2, (b) live active batch slots > 0 (when reported) and stable,
+    # (c) past post-transition warmup grace period, AND (d) VRAM rises across distinct advancing GPU steps.
     cur_used_f = float(card_used_gb)
     cur_live_i = int(getattr(ctrl, "peak_live_bs", 0) or 0)
+    cur_gpu_steps = int(getattr(ctrl, "gpu_steps", ctrl.step_count))
+    live_bs_reported = bool(getattr(ctrl, "live_bs_reported", False))
+    if not state.leak_warmup_armed and cur_gpu_steps >= 1:
+        state.leak_warmup_armed = True
+        state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
+    in_warmup = t < float(state.leak_warmup_until_ts)
     if (
         ctrl.step_count < 1
+        or cur_gpu_steps < 2
+        or in_warmup
+        or (live_bs_reported and cur_live_i <= 0)
         or state.leak_bs <= 0
         or state.leak_base_gb < 1.0
         or ctrl.cur_bs != state.leak_bs
@@ -271,14 +300,16 @@ def manage_dyn_eval_bs(
         or oom_just_happened
         or phase_changed
     ):
-        state.leak_bs = int(ctrl.cur_bs) if ctrl.step_count >= 1 else 0
+        state.leak_bs = int(ctrl.cur_bs) if (ctrl.step_count >= 1 and cur_gpu_steps >= 2 and not in_warmup) else 0
         state.leak_live_bs = cur_live_i
         state.leak_streak = 0
         state.leak_base_gb = cur_used_f
         state.leak_last_gb = cur_used_f
-    elif cur_used_f > state.leak_last_gb + 0.5:
+        state.leak_last_step = cur_gpu_steps
+    elif cur_used_f > state.leak_last_gb + 0.5 and cur_gpu_steps > state.leak_last_step:
         state.leak_streak += 1
         state.leak_last_gb = cur_used_f
+        state.leak_last_step = cur_gpu_steps
         if vram_leak_min_delta_gb is not None:
             leak_thresh = float(vram_leak_min_delta_gb)
         else:
@@ -297,7 +328,7 @@ def manage_dyn_eval_bs(
             msg = (
                 f"[ALERT][VRAM_MONOTONIC_LEAK] job={ctrl.job_name} bs={ctrl.cur_bs} "
                 f"vram={state.leak_base_gb:.1f}->{cur_used_f:.1f}GiB (+{delta_gb:.1f}GiB over "
-                f"{state.leak_streak} consecutive rises at constant bs)! Likely tensor/cache leak "
+                f"{state.leak_streak} consecutive step-advancing rises at steady bs)! Likely tensor/cache leak "
                 f"or CUDACachingAllocator fragmentation (e.g. Dynamo recompile on variable-length forward)."
             )
             state.last_leak_alert = msg
@@ -317,6 +348,7 @@ def manage_dyn_eval_bs(
         state.leak_streak = 0
         state.leak_base_gb = cur_used_f
         state.leak_last_gb = cur_used_f
+        state.leak_last_step = cur_gpu_steps
 
     # Anchor headroom to the observed window peak to block empty_cache() valley mirages.
     eff_used_for_unlock = max(float(card_used_gb), float(state.window_peak_gb))
@@ -350,7 +382,11 @@ def manage_dyn_eval_bs(
             allow_reprobe = True
             cautious_reprobe = True
 
-    if ctrl.pending_target is not None or ctrl.step_count < 1:
+    # Never upshift before genuine GPU execution has actually occurred in this phase
+    # (prevents disk-resume heartbeats or cold JIT compile with live_bs=0 from triggering blind 2x jumps!).
+    if ctrl.pending_target is not None or ctrl.step_count < 1 or cur_gpu_steps < 1:
+        return None
+    if live_bs_reported and cur_live_i <= 0:
         return None
 
     if running_on_card > 1 and not allow_multilane:
@@ -465,6 +501,8 @@ def manage_dyn_eval_bs(
     state.last_upshift_ts = t
     state.stable_since_ts = t
     state.window_peak_gb = float(card_used_gb)
+    state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
+    state.leak_warmup_armed = True
     if on_upshift is not None:
         try:
             on_upshift(ctrl.job_name, ctrl.cur_bs, applied, pred_gb)

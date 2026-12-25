@@ -519,6 +519,7 @@ class EvalBatchController:
                 self.max_bs = 0
         else:
             self.max_bs = 0  # 0 = uncapped (bounded dynamically by live VRAM & OOM ceiling)
+        self._sched_max_bs: int = self.max_bs
         self.min_bs = max(1, int(min_bs))
         self.oom_cap_bs: int | None = None
         self.oom_was_contention: bool = False
@@ -532,10 +533,16 @@ class EvalBatchController:
         self.pending_seq: int = 0
         self.seq: int = 0
         self.step_count: int = 0
+        self.gpu_steps: int = 0
+        self.client_id: str = ""
+        self.client_gen: int = 0
+        self._last_ack_step: int = 0
+        self._hb_base_done: dict[str, int] = {}
         self.last_phase: str = ""
         self.last_spd_s: float | None = None
         self.last_change_ts: float = time.time()
         self.peak_live_bs: int = 0
+        self.live_bs_reported: bool = False
         self.last_total_items: int = 0
         self.last_active_tokens: int = 0
         self.peak_active_tokens: int = 0
@@ -591,54 +598,83 @@ class EvalBatchController:
         self.last_change_ts = time.time()
         return t
 
+    def _reset_phase_metrics(self, *, clear_oom: bool = True, reset_steps: bool = False) -> None:
+        self.bs_vram_samples.clear()
+        self.bs_peak_vram.clear()
+        self.bs_spd_samples.clear()
+        self.phase_solo_ooms = 0
+        self.peak_live_bs = 0
+        self.live_bs_reported = False
+        self.last_total_items = 0
+        self.last_active_tokens = 0
+        self.token_budget_pauses = 0
+        self.watermark_pauses = 0
+        self.gpu_steps = 0
+        self._last_ack_step = 0
+        if reset_steps:
+            self.step_count = 0
+            self.pending_target = None
+        if clear_oom and self.oom_cap_bs is not None:
+            self.clear_oom_cap()
+
     def observe_heartbeat(self, hb: dict) -> None:
         """Update controller state from parsed `[step-hb]` stdout telemetry."""
         phase = str(hb.get("phase") or "")
+        has_bs = "bs" in hb and int(hb.get("bs") or 0) > 0
+        ack_active = os.path.isfile(self.ack_path)
+        # Outer resumable progress heartbeats (e.g. `gate8_olmo_micro` with no `bs=`) interleave with
+        # inner GPU batch phases (`g3micro_fused_short`). When `ack.json` is active, never let a non-bs
+        # outer heartbeat clobber `last_phase`, wipe VRAM/OOM telemetry, or spoof `gpu_steps` from disk resume!
+        if ack_active and not has_bs and self.last_phase and phase and phase != self.last_phase:
+            return
+
         if phase and self.last_phase and phase != self.last_phase:
-            self.bs_vram_samples.clear()
-            self.bs_peak_vram.clear()
-            self.bs_spd_samples.clear()
-            self.phase_solo_ooms = 0
-            self.peak_live_bs = 0
-            self.last_total_items = 0
-            self.last_active_tokens = 0
-            self.token_budget_pauses = 0
-            self.watermark_pauses = 0
-            if self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase):
-                self.clear_oom_cap()
+            clear_oom = bool(self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase))
+            self._reset_phase_metrics(clear_oom=clear_oom, reset_steps=False)
         if phase:
             self.last_phase = phase
         done = int(hb.get("done") or 0)
         total = int(hb.get("total") or 0)
-        if total > 0:
+        spd = float(hb.get("spd_s") or 0.0) if "spd_s" in hb else 0.0
+        phase_key = phase or self.last_phase or "_"
+        if phase_key not in self._hb_base_done:
+            # First heartbeat in a phase with spd==0.0 is typically a disk-resume snapshot, not a GPU step.
+            self._hb_base_done[phase_key] = done if (spd <= 0.0 and not has_bs) else 0
+        base_done = self._hb_base_done.get(phase_key, 0)
+        real_done = max(0, done - base_done)
+        if total > 0 and (has_bs or not ack_active):
             self.last_total_items = max(self.last_total_items, total)
-        if done > self.step_count:
+        if real_done > 0 and (spd > 0.0 or has_bs):
+            if done > self.step_count:
+                self.step_count = done
+            if real_done > self.gpu_steps:
+                self.gpu_steps = real_done
+        elif not ack_active and done > self.step_count and spd > 0.0:
             self.step_count = done
-        if "bs" in hb:
+            self.gpu_steps = max(self.gpu_steps, real_done)
+
+        if has_bs:
             bs = int(hb["bs"])
-            if bs > 0:
-                self.peak_live_bs = max(self.peak_live_bs, bs)
-                if not os.path.isfile(self.ack_path):
-                    self.cur_bs = bs
-                if self.pending_target is not None and bs == self.pending_target:
-                    self.pending_target = None
-                if bs > self.proven_safe_bs and done >= 1:
-                    self.proven_safe_bs = bs
-        if "spd_s" in hb:
-            spd = float(hb["spd_s"])
-            if spd > 0:
-                self.last_spd_s = spd
-                # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
-                # overwrite steady-state per-bs throughput and falsely trip saturation.
-                is_partial_tail = (
-                    total > 0
-                    and done == total
-                    and self.cur_bs > 1
-                    and total > self.cur_bs
-                    and (total % self.cur_bs) != 0
-                )
-                if not is_partial_tail or self.cur_bs not in self.bs_spd_samples:
-                    self.bs_spd_samples[self.cur_bs] = spd
+            self.peak_live_bs = max(self.peak_live_bs, bs)
+            if not ack_active:
+                self.cur_bs = bs
+            if self.pending_target is not None and bs == self.pending_target:
+                self.pending_target = None
+            if bs > self.proven_safe_bs and real_done >= 1:
+                self.proven_safe_bs = bs
+        if spd > 0.0 and (has_bs or not ack_active):
+            self.last_spd_s = spd
+            # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
+            # overwrite steady-state per-bs throughput and falsely trip saturation.
+            is_partial_tail = (
+                total > 0
+                and done == total
+                and self.cur_bs > 1
+                and total > self.cur_bs
+                and (total % self.cur_bs) != 0
+            )
+            if not is_partial_tail or self.cur_bs not in self.bs_spd_samples:
+                self.bs_spd_samples[self.cur_bs] = spd
 
     def poll_ack(self, *, lanes_on_card: int = 1, free_gb: float = 0.0) -> dict | None:
         """Read worker ack JSON (supporting both canonical `active_bs`/`oom_bs` and `batch_size`/`oom_ceiling`)."""
@@ -651,19 +687,26 @@ class EvalBatchController:
             return None
         if not isinstance(ack, dict):
             return None
+
+        ack_cid = str(ack.get("client_id") or "")
+        if ack_cid:
+            if self.client_id and ack_cid != self.client_id:
+                self.client_gen += 1
+                self._reset_phase_metrics(clear_oom=True, reset_steps=True)
+                self.max_bs = self._sched_max_bs
+                self.oom_count = 0
+                self.solo_ooms = 0
+                self._hb_base_done.clear()
+                self.last_phase = ""
+                new_init = int(ack.get("initial_batch_size") or ack.get("active_bs") or ack.get("batch_size") or self.min_bs)
+                self.initial_bs = max(self.min_bs, new_init)
+                self.proven_safe_bs = max(self.min_bs, new_init)
+            self.client_id = ack_cid
+
         phase = str(ack.get("phase") or "")
         if phase and self.last_phase and phase != self.last_phase:
-            self.bs_vram_samples.clear()
-            self.bs_peak_vram.clear()
-            self.bs_spd_samples.clear()
-            self.phase_solo_ooms = 0
-            self.peak_live_bs = 0
-            self.last_total_items = 0
-            self.last_active_tokens = 0
-            self.token_budget_pauses = 0
-            self.watermark_pauses = 0
-            if self.oom_cap_bs is not None:
-                self.clear_oom_cap()
+            self._reset_phase_metrics(clear_oom=True, reset_steps=False)
+            self.pending_target = None
         if phase:
             self.last_phase = phase
         oom_val = ack.get("oom_bs") if ack.get("oom_bs") is not None else ack.get("oom_ceiling")
@@ -684,6 +727,8 @@ class EvalBatchController:
         if worker_max > 0:
             self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
         live_bs = int(ack.get("live_bs") or 0)
+        if bool(ack.get("live_bs_reported")) or live_bs > 0:
+            self.live_bs_reported = True
         if live_bs > 0:
             self.peak_live_bs = max(self.peak_live_bs, live_bs)
         rem_items = int(ack.get("remaining_items") or 0)
@@ -707,10 +752,17 @@ class EvalBatchController:
                 self.pending_target = None
                 self.last_change_ts = time.time()
         step = int(ack.get("step") or 0)
+        if step > self._last_ack_step:
+            self.gpu_steps += step - self._last_ack_step
+            self._last_ack_step = step
+        elif step < self._last_ack_step:
+            self._last_ack_step = step
+            if step > 0:
+                self.gpu_steps += step
         if step > self.step_count:
             self.step_count = step
-            if self.cur_bs > self.proven_safe_bs and step >= 1:
-                self.proven_safe_bs = self.cur_bs
+        if self.cur_bs > self.proven_safe_bs and self.gpu_steps >= 1:
+            self.proven_safe_bs = self.cur_bs
         return ack
 
     def record_vram_sample(self, vram_gb: float) -> None:
@@ -1054,6 +1106,17 @@ def run_one(
                                         )
                                     except Exception:
                                         print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                    elif "[prefetch] downloading " in plain_line or "[prefetch] model " in plain_line:
+                        if plain_line and plain_line not in seen_alerts:
+                            seen_alerts.add(plain_line)
+                            try:
+                                from velarun.logging import runlog as _rl
+
+                                msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
+                                color = "green" if "ready (" in plain_line else "cyan"
+                                print(_rl.paint(msg_s, color), flush=True)
+                            except Exception:
+                                print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

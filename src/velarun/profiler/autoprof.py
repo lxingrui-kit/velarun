@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
-from collections import Counter
+from collections import Counter, deque
 from datetime import datetime, timezone
 import glob
 import json
@@ -38,8 +38,10 @@ _CPU_SER_MODS = frozenset({
 })
 _NUMPY_MODS = frozenset({"numpy", "scipy", "pandas"})
 _TORCH_MODS = frozenset({
-    "torch", "triton", "vllm", "transformers", "flash_attn",
+    "torch", "triton", "triton_kernels", "vllm", "transformers", "flash_attn",
     "flashinfer", "xformers", "bitsandbytes", "accelerate", "peft",
+    "celeris", "fla", "liger_kernel", "causal_conv1d", "mamba_ssm",
+    "einops", "safetensors", "tvm_ffi", "cutlass", "nvrtc", "cuda", "cupy",
 })
 
 _STEP_HB_PARSE_RE = re.compile(
@@ -94,7 +96,14 @@ def _classify_external_bucket(filename: str, func_name: str, mod_name: str) -> s
     if top_mod in _IO_WAIT_MODS:
         return "io_wait"
     low_fn = (filename or "").replace("\\", "/").lower()
-    if "/torch/" in low_fn or "/triton/" in low_fn or "/vllm/" in low_fn or "/transformers/" in low_fn:
+    if any(
+        tok in low_fn
+        for tok in (
+            "/torch/", "/triton/", "/vllm/", "/transformers/",
+            "/celeris/", "/fla/", "/liger_kernel/", "/causal_conv1d/",
+            "/mamba_ssm/", "/flashinfer/", "/safetensors/", "/tvm_ffi/",
+        )
+    ):
         return "torch_ops"
     if "/numpy/" in low_fn or "/scipy/" in low_fn:
         return "numpy_cpu"
@@ -126,7 +135,11 @@ _STARTUP_LOAD_MARKERS = (
     "load_hf_model",
     "load_frozen_base_model",
     "load_model",
+    "load_qwen",
+    "load_tokenizer",
+    "_load_model",
     "snapshot_download",
+    "prefetch",
 )
 
 
@@ -380,6 +393,8 @@ class AutoProfSampler:
         self._gpu_mem_util_pct: list[float] = []
         self._gpu_power_w: list[float] = []
         self._gpu_total_gb: float = 0.0
+        self._recent_buckets: deque[tuple[float, str]] = deque(maxlen=2000)
+        self._recent_gpu_util: deque[tuple[float, float]] = deque(maxlen=120)
         self._py_overhead_alert_ts: float = 0.0
         self._py_overhead_alert_cooldown_s: float = 180.0
         self.alerts_emitted: list[str] = []
@@ -444,9 +459,11 @@ class AutoProfSampler:
             depth += 1
 
         bucket = leaf_bucket or "pure_python"
+        now_s = time.time()
         with self._lock:
             self._samples += 1
             self._buckets[bucket] += 1
+            self._recent_buckets.append((now_s, bucket))
             if innermost_proj is not None:
                 fkey, ln = innermost_proj
                 self._self_func[fkey] += 1
@@ -466,6 +483,7 @@ class AutoProfSampler:
         rec = _query_visible_gpu_telemetry()
         if not rec:
             return False
+        now_s = time.time()
         with self._lock:
             if len(self._gpu_vram_gb) < 20000:
                 self._gpu_vram_gb.append(float(rec["used_gb"]))
@@ -473,6 +491,7 @@ class AutoProfSampler:
                 self._gpu_mem_util_pct.append(float(rec["mem_util_pct"]))
                 if "power_w" in rec:
                     self._gpu_power_w.append(float(rec["power_w"]))
+            self._recent_gpu_util.append((now_s, float(rec["gpu_util_pct"])))
             if rec.get("total_gb", 0.0) > 0:
                 self._gpu_total_gb = float(rec["total_gb"])
         return True
@@ -578,53 +597,89 @@ class AutoProfSampler:
         if not self.is_gpu:
             return None
         try:
-            thresh_pct = float(os.environ.get("VR_ALERT_PY_PCT", "15.0"))
+            thresh_pct = float(os.environ.get("VR_ALERT_PY_PCT", "30.0"))
         except ValueError:
-            thresh_pct = 15.0
+            thresh_pct = 30.0
         if thresh_pct <= 0.0:
             return None
         try:
-            min_elapsed = float(os.environ.get("VR_ALERT_PY_MIN_ELAPSED_S", "60.0"))
+            min_elapsed = float(os.environ.get("VR_ALERT_PY_MIN_ELAPSED_S", "120.0"))
         except ValueError:
-            min_elapsed = 60.0
+            min_elapsed = 120.0
         try:
-            min_samples = int(os.environ.get("VR_ALERT_PY_MIN_SAMPLES", "40"))
+            min_samples = int(os.environ.get("VR_ALERT_PY_MIN_SAMPLES", "60"))
         except ValueError:
-            min_samples = 40
+            min_samples = 60
         elapsed_s = float(snap.get("elapsed_s", 0.0))
         samples = int(snap.get("samples", 0))
         if elapsed_s < min_elapsed or samples < min_samples:
             return None
-        bp = snap.get("buckets_pct") or {}
-        py_pct = (
-            float(bp.get("pure_python", 0.0))
-            + float(bp.get("numpy_cpu", 0.0))
-            + float(bp.get("cpu_ser", 0.0))
-        )
+
+        now = time.time()
+        # Evaluate steady-state recent sliding window (last 90s for stack samples, 60s for GPU util)
+        # so one-time cold startup / model load / Triton JIT never poisons alerts minutes later.
+        win_py_pct: float | None = None
+        win_samples = 0
+        win_gpu_util: float | None = None
+        with self._lock:
+            cutoff_b = now - 90.0
+            recent_b = [b for ts, b in self._recent_buckets if ts >= cutoff_b]
+            if len(recent_b) >= max(30, min_samples // 2):
+                win_samples = len(recent_b)
+                py_cnt = sum(1 for b in recent_b if b in ("pure_python", "numpy_cpu", "cpu_ser"))
+                win_py_pct = 100.0 * float(py_cnt) / float(win_samples)
+            cutoff_g = now - 60.0
+            recent_g = [u for ts, u in self._recent_gpu_util if ts >= cutoff_g]
+            if len(recent_g) >= 3:
+                win_gpu_util = sum(recent_g) / float(len(recent_g))
+
+        if win_py_pct is not None:
+            py_pct = win_py_pct
+            eff_samples = win_samples
+        else:
+            bp = snap.get("buckets_pct") or {}
+            py_pct = (
+                float(bp.get("pure_python", 0.0))
+                + float(bp.get("numpy_cpu", 0.0))
+                + float(bp.get("cpu_ser", 0.0))
+            )
+            eff_samples = samples
         if py_pct < thresh_pct:
             return None
+
         gpu_tel = snap.get("gpu_telemetry") or {}
-        gpu_util_mean = (gpu_tel.get("gpu_util_pct") or {}).get("mean")
-        if gpu_util_mean is not None and float(gpu_util_mean) >= 85.0 and py_pct < max(35.0, thresh_pct * 2.0):
+        cum_gpu_util = (gpu_tel.get("gpu_util_pct") or {}).get("mean")
+        eff_gpu_util = win_gpu_util if win_gpu_util is not None else (
+            float(cum_gpu_util) if cum_gpu_util is not None else None
+        )
+        # If the GPU is actively saturated (>=75% recent util), Python is NOT stalling GPU compute
+        # (often C-level torch/CUDAGraph calls that don't push a Python frame inside torch/).
+        if eff_gpu_util is not None and eff_gpu_util >= 75.0:
             return None
-        now = time.time()
         if self._py_overhead_alert_ts > 0.0 and (now - self._py_overhead_alert_ts) < self._py_overhead_alert_cooldown_s:
             return None
-        self._py_overhead_alert_ts = now
+
         top_funcs = snap.get("top_funcs") or []
         py_cand = next(
             (
                 f
                 for f in top_funcs
                 if str(f.get("func") or "") not in ("<external>:torch_ops", "<external>:io_wait")
+                and str(f.get("via") or "pure_python") in ("pure_python", "numpy_cpu", "cpu_ser")
             ),
-            top_funcs[0] if top_funcs else None,
+            None,
         )
-        culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?")) if py_cand else "unknown"
-        gpu_note = f", gpu_util={float(gpu_util_mean):.0f}%" if gpu_util_mean is not None else ""
+        if py_cand is None:
+            return None
+        culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?"))
+        if _looks_startup_load(culprit):
+            return None
+
+        self._py_overhead_alert_ts = now
+        gpu_note = f", gpu_util={eff_gpu_util:.0f}%" if eff_gpu_util is not None else ""
         msg = (
             f"[ALERT][PYTHON_OVERHEAD] job={self.job_name} py+np+ser={py_pct:.1f}% >= {thresh_pct:.0f}% "
-            f"(elapsed={elapsed_s:.0f}s, samples={samples}{gpu_note}, top={culprit})! "
+            f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={culprit})! "
             f"GPU job may be stalled by CPU Python loop, Dynamo recompile, or per-step host sync."
         )
         self.alerts_emitted.append(msg)

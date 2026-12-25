@@ -133,6 +133,7 @@ class ResidentChainRunner:
         model_unloader: Callable[[ResidentModelContext], None] | None = None,
         prefetch_enabled: bool = True,
         prefetch_workers: int = 2,
+        max_concurrent_models: int = 1,
         prewarm_pagecache: bool = False,
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
@@ -148,6 +149,7 @@ class ResidentChainRunner:
         self.model_unloader = model_unloader
         self.prefetch_enabled = bool(prefetch_enabled)
         self.prefetch_workers = max(1, int(prefetch_workers))
+        self.max_concurrent_models = max(1, int(max_concurrent_models))
         self.prewarm_pagecache = bool(prewarm_pagecache)
         self.model_resolver = model_resolver
         self.can_prefetch_model_fn = can_prefetch_model_fn
@@ -195,6 +197,7 @@ class ResidentChainRunner:
 
         prefetcher = AsyncStagePrefetcher(
             max_workers=self.prefetch_workers,
+            max_concurrent_models=self.max_concurrent_models,
             model_resolver=self.model_resolver,
             can_prefetch_model_fn=self.can_prefetch_model_fn,
             enabled=self.prefetch_enabled,

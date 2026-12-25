@@ -64,6 +64,7 @@ __all__ = [
     "call_colab_runtime_unassign",
     "clear_warm_state",
     "colab_cell",
+    "colab_runner",
     "colab_watchdog",
     "collect_running_jobs",
     "cpu_count",
@@ -96,6 +97,7 @@ __all__ = [
     "record_vram_peak",
     "refuse_local",
     "render_colab_cell",
+    "run_colab_launcher",
     "scan",
     "stop_cmds",
     "stop_pod",
@@ -114,4 +116,9 @@ def __getattr__(name: str):
 
         _mod = importlib.import_module(f"{__name__}.colab_cell")
         return _mod if name == "colab_cell" else getattr(_mod, name)
+    if name in ("colab_runner", "run_colab_launcher"):
+        import importlib
+
+        _mod = importlib.import_module(f"{__name__}.colab_runner")
+        return _mod if name == "colab_runner" else getattr(_mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
