@@ -73,7 +73,7 @@ def discover_required_imports(project_dir: str | Path) -> list[str]:
     if not root.is_dir():
         return []
     stdlib = set(getattr(sys, "stdlib_module_names", ()))
-    skip_dirs = {"__pycache__", ".git", ".pytest_cache", "build", "dist", "tests"}
+    skip_dirs = {"__pycache__", ".git", ".pytest_cache", "build", "dist", "tests", "runs", "results"}
     py_files: list[Path] = []
     local_mods: set[str] = set()
     for fp in sorted(root.rglob("*.py")):
@@ -81,9 +81,24 @@ def discover_required_imports(project_dir: str | Path) -> list[str]:
         if any(p in skip_dirs or p.startswith("_local_micro_check") or p.startswith("_colab") for p in rel_parts):
             continue
         py_files.append(fp)
-        local_mods.add(fp.stem)
-        if fp.parent != root:
-            local_mods.add(fp.parent.name)
+        # Treat top-level modules/packages AND sibling modules inside vendored packages (e.g.
+        # `iheval_eval/evaluation_main.py` imported via `sys.path.insert`) as local modules.
+        if len(rel_parts) == 1:
+            local_mods.add(fp.stem)
+        else:
+            top_dir = rel_parts[0]
+            if (root / top_dir / "__init__.py").is_file() or top_dir in ("src",):
+                local_mods.add(top_dir)
+                if top_dir == "src" and len(rel_parts) >= 2:
+                    local_mods.add(Path(rel_parts[1]).stem)
+                if fp.stem != "__init__":
+                    local_mods.add(fp.stem)
+            elif (fp.parent / "__init__.py").is_file():
+                local_mods.add(fp.parent.name)
+                if fp.stem != "__init__":
+                    local_mods.add(fp.stem)
+            if fp.stem != "__init__" and fp.parent == root:
+                local_mods.add(fp.stem)
 
     found: set[str] = set()
 
@@ -313,7 +328,7 @@ FORCE_NEW_RUN = {bool(force_new_run)!r}
 HEARTBEAT_UPLOAD_SEC = {int(heartbeat_sec)}
 # ============================================================
 
-import importlib.util, json, os, signal, subprocess, sys, tarfile, threading, time
+import importlib.util, json, os, random, re, signal, subprocess, sys, tarfile, threading, time
 from datetime import datetime, timezone
 from pathlib import Path
 import requests
@@ -322,15 +337,49 @@ os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
 os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
-# 0) 启动前强制清理上次点停止可能残留的孤儿 GPU 进程（名称匹配 + nvidia-smi 显存占用 PID 双保险）
-subprocess.run(["pkill", "-9", "-f", {reap_pat!r}], check=False)
+# 0) 启动前安全清理上次点停止可能残留的孤儿 GPU 进程（排除祖先链防自杀 + nvidia-smi 显存 PID 双保险）
+def _ancestor_pids():
+    seen, pid = set(), os.getpid()
+    while pid and pid not in seen:
+        seen.add(pid)
+        try:
+            with open(f"/proc/{{pid}}/stat", encoding="utf-8") as _f:
+                pid = int(_f.read().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            break
+    return seen
+
+def _reap_pattern_safe(pat_s):
+    if not pat_s:
+        return
+    if os.path.isdir("/proc"):
+        skip = _ancestor_pids()
+        rx = re.compile(pat_s)
+        for ent in os.listdir("/proc"):
+            if not ent.isdigit():
+                continue
+            pid = int(ent)
+            if pid <= 1 or pid in skip:
+                continue
+            try:
+                raw = Path(f"/proc/{{pid}}/cmdline").read_bytes()
+                cmd = " ".join(a.decode("utf-8", "replace") for a in raw.split(b"\\0") if a)
+                if rx.search(cmd):
+                    os.kill(pid, signal.SIGKILL)
+            except OSError:
+                continue
+    else:
+        subprocess.run(["pkill", "-9", "-f", pat_s], check=False)
+
+_reap_pattern_safe({reap_pat!r})
 _gpu_pids = subprocess.run(
     ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
     capture_output=True, text=True, check=False,
 ).stdout.splitlines()
+_skip_pids = _ancestor_pids()
 for _line in _gpu_pids:
     _s = _line.strip()
-    if _s.isdigit() and int(_s) != os.getpid():
+    if _s.isdigit() and int(_s) not in _skip_pids:
         try:
             os.kill(int(_s), signal.SIGKILL)
         except OSError:
@@ -355,9 +404,13 @@ OAUTH_CLIENT_ID = {oauth_client_id!r}
 OAUTH_CLIENT_SECRET = {oauth_client_secret!r}
 OAUTH_REFRESH_TOKEN = {oauth_refresh_token!r}
 
+_RETRY_HTTP_CODES = {{429, 500, 502, 503, 504}}
+
 class PureDriveV3:
     def __init__(self):
         self._lock = threading.Lock()
+        self._key_locks_guard = threading.Lock()
+        self._key_locks = {{}}
         self._token = None
         self._exp = 0.0
         self._folder_cache = {{}}
@@ -371,25 +424,69 @@ class PureDriveV3:
             self._tls.session = sess
         return sess
 
+    def _key_lock(self, key):
+        with self._key_locks_guard:
+            lk = self._key_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._key_locks[key] = lk
+            return lk
+
     def _headers(self):
         with self._lock:
             now = time.time()
             if not self._token or now > self._exp - 120:
-                r = requests.post(
-                    "https://oauth2.googleapis.com/token",
-                    data={{
-                        "client_id": OAUTH_CLIENT_ID,
-                        "client_secret": OAUTH_CLIENT_SECRET,
-                        "refresh_token": OAUTH_REFRESH_TOKEN,
-                        "grant_type": "refresh_token",
-                    }},
-                    timeout=30,
-                )
-                r.raise_for_status()
-                d = r.json()
-                self._token = d["access_token"]
-                self._exp = now + float(d.get("expires_in", 3600))
+                for attempt in range(5):
+                    r = requests.post(
+                        "https://oauth2.googleapis.com/token",
+                        data={{
+                            "client_id": OAUTH_CLIENT_ID,
+                            "client_secret": OAUTH_CLIENT_SECRET,
+                            "refresh_token": OAUTH_REFRESH_TOKEN,
+                            "grant_type": "refresh_token",
+                        }},
+                        timeout=30,
+                    )
+                    if r.status_code in _RETRY_HTTP_CODES and attempt < 4:
+                        time.sleep(min(15.0, 0.5 * (2 ** attempt) + random.uniform(0.0, 0.25)))
+                        continue
+                    r.raise_for_status()
+                    d = r.json()
+                    self._token = d["access_token"]
+                    self._exp = time.time() + float(d.get("expires_in", 3600))
+                    break
             return {{"Authorization": f"Bearer {{self._token}}"}}
+
+    def _request_with_retry(self, method, url, *, headers=None, max_attempts=5, allow_404=False, **kwargs):
+        sess = self._session()
+        extra = dict(headers) if headers else {{}}
+        data_obj = kwargs.get("data")
+        for attempt in range(max_attempts):
+            if attempt > 0 and data_obj is not None and hasattr(data_obj, "seek"):
+                try:
+                    data_obj.seek(0)
+                except OSError:
+                    pass
+            try:
+                r = sess.request(method, url, headers={{**self._headers(), **extra}}, **kwargs)
+            except requests.RequestException:
+                if attempt + 1 < max_attempts:
+                    time.sleep(min(15.0, 0.5 * (2 ** attempt) + random.uniform(0.0, 0.25)))
+                    continue
+                raise
+            if r.status_code == 401 and attempt + 1 < max_attempts:
+                with self._lock:
+                    self._token = None
+                    self._exp = 0.0
+                continue
+            if r.status_code in _RETRY_HTTP_CODES and attempt + 1 < max_attempts:
+                time.sleep(min(15.0, 0.5 * (2 ** attempt) + random.uniform(0.0, 0.25)))
+                continue
+            if allow_404 and r.status_code == 404:
+                return r
+            r.raise_for_status()
+            return r
+        raise RuntimeError(f"Drive request failed: {{method}} {{url}}")
 
     def list_children(self, parent_id, *, name=None, mime=None):
         q = [f"'{{parent_id}}' in parents", "trashed = false"]
@@ -399,7 +496,6 @@ class PureDriveV3:
         if mime is not None:
             q.append(f"mimeType = '{{mime}}'")
         out, tok = [], None
-        sess = self._session()
         while True:
             params = {{
                 "q": " and ".join(q),
@@ -409,8 +505,7 @@ class PureDriveV3:
             }}
             if tok:
                 params["pageToken"] = tok
-            r = sess.get("https://www.googleapis.com/drive/v3/files", headers=self._headers(), params=params, timeout=30)
-            r.raise_for_status()
+            r = self._request_with_retry("GET", "https://www.googleapis.com/drive/v3/files", params=params, timeout=30)
             body = r.json()
             out.extend(body.get("files", []))
             tok = body.get("nextPageToken")
@@ -418,43 +513,52 @@ class PureDriveV3:
                 break
         return out
 
-    def ensure_folder(self, path_parts):
-        cur = "root"
-        acc = ()
-        sess = self._session()
+    def ensure_subpath(self, root_id, path_parts):
+        cur = str(root_id)
+        acc = (cur,)
         for part in path_parts:
+            part = str(part)
+            if not part or part == ".":
+                continue
             acc = acc + (part,)
             with self._lock:
                 cached = self._folder_cache.get(acc)
             if cached is not None:
                 cur = cached
                 continue
-            hits = self.list_children(cur, name=part, mime="application/vnd.google-apps.folder")
-            if hits:
-                cur = hits[0]["id"]
-            else:
-                r = sess.post(
-                    "https://www.googleapis.com/drive/v3/files",
-                    headers={{**self._headers(), "Content-Type": "application/json"}},
-                    json={{"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [cur]}},
-                    timeout=30,
-                )
-                r.raise_for_status()
-                cur = r.json()["id"]
-            with self._lock:
-                self._folder_cache[acc] = cur
+            with self._key_lock((cur, f"dir:{{part}}")):
+                with self._lock:
+                    cached = self._folder_cache.get(acc)
+                if cached is not None:
+                    cur = cached
+                    continue
+                hits = self.list_children(cur, name=part, mime="application/vnd.google-apps.folder")
+                if hits:
+                    cur = hits[0]["id"]
+                else:
+                    r = self._request_with_retry(
+                        "POST",
+                        "https://www.googleapis.com/drive/v3/files",
+                        headers={{"Content-Type": "application/json"}},
+                        json={{"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [cur]}},
+                        timeout=30,
+                    )
+                    cur = r.json()["id"]
+                with self._lock:
+                    self._folder_cache[acc] = cur
         return cur
+
+    def ensure_folder(self, path_parts):
+        return self.ensure_subpath("root", path_parts)
 
     def download_file(self, file_id, dst_path: Path):
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        sess = self._session()
-        r = sess.get(
+        r = self._request_with_retry(
+            "GET",
             f"https://www.googleapis.com/drive/v3/files/{{file_id}}?alt=media",
-            headers=self._headers(),
             stream=True,
             timeout=120,
         )
-        r.raise_for_status()
         tmp = dst_path.with_name(f"{{dst_path.name}}.{{threading.get_ident()}}.tmp")
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(chunk_size=1 << 20):
@@ -464,49 +568,52 @@ class PureDriveV3:
 
     def upload_or_update(self, parent_id, local_path: Path, remote_name=None):
         name = remote_name or local_path.name
-        data = local_path.read_bytes()
-        sess = self._session()
         cache_key = (parent_id, name)
+        def _patch(file_id):
+            with open(local_path, "rb") as fh:
+                return self._request_with_retry(
+                    "PATCH",
+                    f"https://www.googleapis.com/upload/drive/v3/files/{{file_id}}?uploadType=media",
+                    headers={{"Content-Type": "application/octet-stream"}},
+                    data=fh,
+                    timeout=120,
+                    allow_404=True,
+                )
         with self._lock:
             fid = self._file_id_cache.get(cache_key)
-        if fid is None:
-            hits = self.list_children(parent_id, name=name)
-            if hits:
-                fid = hits[0]["id"]
-                with self._lock:
-                    self._file_id_cache[cache_key] = fid
         if fid is not None:
-            r = sess.patch(
-                f"https://www.googleapis.com/upload/drive/v3/files/{{fid}}?uploadType=media",
-                headers={{**self._headers(), "Content-Type": "application/octet-stream"}},
-                data=data,
-                timeout=120,
-            )
+            r = _patch(fid)
             if r.status_code != 404:
-                r.raise_for_status()
                 return fid
             with self._lock:
                 self._file_id_cache.pop(cache_key, None)
-        boundary = "===VR_COLAB_BOUNDARY==="
-        meta = json.dumps({{"name": name, "parents": [parent_id]}}).encode("utf-8")
-        body = (
-            f"--{{boundary}}\\r\\nContent-Type: application/json; charset=UTF-8\\r\\n\\r\\n".encode()
-            + meta
-            + f"\\r\\n--{{boundary}}\\r\\nContent-Type: application/octet-stream\\r\\n\\r\\n".encode()
-            + data
-            + f"\\r\\n--{{boundary}}--\\r\\n".encode()
-        )
-        r = sess.post(
-            "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
-            headers={{**self._headers(), "Content-Type": f"multipart/related; boundary={{boundary}}"}},
-            data=body,
-            timeout=120,
-        )
-        r.raise_for_status()
-        fid = r.json()["id"]
-        with self._lock:
-            self._file_id_cache[cache_key] = fid
-        return fid
+        with self._key_lock(cache_key):
+            with self._lock:
+                fid = self._file_id_cache.get(cache_key)
+            if fid is None:
+                hits = self.list_children(parent_id, name=name)
+                if hits:
+                    fid = hits[0]["id"]
+                    with self._lock:
+                        self._file_id_cache[cache_key] = fid
+            if fid is not None:
+                r = _patch(fid)
+                if r.status_code != 404:
+                    return fid
+                with self._lock:
+                    self._file_id_cache.pop(cache_key, None)
+            r_meta = self._request_with_retry(
+                "POST",
+                "https://www.googleapis.com/drive/v3/files",
+                headers={{"Content-Type": "application/json"}},
+                json={{"name": name, "parents": [parent_id]}},
+                timeout=30,
+            )
+            fid = r_meta.json()["id"]
+            with self._lock:
+                self._file_id_cache[cache_key] = fid
+            _patch(fid)
+            return fid
 
 drive = PureDriveV3()
 WORK_ROOT = Path("/content/{proj.lower()}_work")
@@ -530,22 +637,38 @@ if (WORK_ROOT / "velarun").is_dir() and (WORK_ROOT / "celeris").is_dir():
         check=True,
     )
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{json.dumps(pip_dedup)}], check=True)
-# C++ 扩展仅以零编译二进制轮子尝试（Drive _wheels 缓存 -> GitHub Release ABI 精准轮子 -> PyPI --only-binary=:all:）
+# C++ 扩展仅以零编译二进制轮子尝试（子进程探测 torch ABI 省 ~600MB 宿主机内存）
 def _try_fast_causal_conv1d_wheel():
     if importlib.util.find_spec("causal_conv1d") is not None:
         return
     try:
-        import platform, torch
-        if not (torch.cuda.is_available() and getattr(torch.version, "cuda", None)):
+        _probe = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import json, platform, sys, torch; "
+                "ok = bool(torch.cuda.is_available() and getattr(torch.version, 'cuda', None)); "
+                "print('null' if not ok else json.dumps({{"
+                "'py_tag': f'cp{{sys.version_info.major}}{{sys.version_info.minor}}', "
+                "'cu_major': str(torch.version.cuda).split('.')[0], "
+                "'torch_mm': '.'.join(str(torch.__version__).split('+')[0].split('.')[:2]), "
+                "'cxx11_abi': bool(getattr(torch._C, '_GLIBCXX_USE_CXX11_ABI', True)), "
+                "'cap_maj': torch.cuda.get_device_capability(0)[0], "
+                "'cap_min': torch.cuda.get_device_capability(0)[1], "
+                "'arch': f'linux_{{platform.machine()}}'}}))",
+            ],
+            capture_output=True, text=True, timeout=60, check=False,
+        )
+        _lines = [ln.strip() for ln in (_probe.stdout or "").splitlines() if ln.strip()]
+        _abi = json.loads(_lines[-1]) if _lines else None
+        if not isinstance(_abi, dict):
             return
-        py_tag = f"cp{{sys.version_info.major}}{{sys.version_info.minor}}"
-        cu_major = str(torch.version.cuda).split(".")[0]
-        t_parts = str(torch.__version__).split("+")[0].split(".")
-        torch_mm = f"{{t_parts[0]}}.{{t_parts[1]}}"
-        cxx11_abi = bool(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True))
+        py_tag = _abi["py_tag"]
+        cu_major = _abi["cu_major"]
+        torch_mm = _abi["torch_mm"]
+        cxx11_abi = bool(_abi["cxx11_abi"])
         abi_tag = "abi1" if cxx11_abi else "abi0"
-        cap_maj, cap_min = torch.cuda.get_device_capability(0)
-        arch = f"linux_{{platform.machine()}}"
+        cap_maj, cap_min = int(_abi["cap_maj"]), int(_abi["cap_min"])
+        arch = _abi["arch"]
         env_tag = f"{{py_tag}}_cu{{cu_major}}_torch{{torch_mm}}_{{abi_tag}}_sm{{cap_maj}}{{cap_min}}_{{arch}}"
         # 1) Drive _wheels/<env_tag>/ cache (~1.5s)
         try:
@@ -672,51 +795,64 @@ else:
 OUT_DIR = WORK_ROOT / "runs" / RUN_ID
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 _uploaded_sig = {{}}
-_seen_remote_names = set()
+_seen_remote_rels = set()
 _remote_files = []
-for rf in drive.list_children(run_remote_fid):
-    if rf["mimeType"] == "application/vnd.google-apps.folder":
-        continue
-    rname = rf["name"]
-    if rname in _seen_remote_names:
-        continue
-    _seen_remote_names.add(rname)
-    _remote_files.append(rf)
-    drive._file_id_cache.setdefault((run_remote_fid, rname), rf["id"])
+def _walk_remote_dir(_fid, _parts):
+    _sub_seen = set()
+    for rf in drive.list_children(_fid):
+        rname = rf["name"]
+        if rname in _sub_seen:
+            continue
+        _sub_seen.add(rname)
+        if rf["mimeType"] == "application/vnd.google-apps.folder":
+            _sp = _parts + (rname,)
+            with drive._lock:
+                drive._folder_cache.setdefault((run_remote_fid, *_sp), rf["id"])
+            _walk_remote_dir(rf["id"], _sp)
+            continue
+        rel_p = "/".join((*_parts, rname)) if _parts else rname
+        if rel_p in _seen_remote_rels:
+            continue
+        _seen_remote_rels.add(rel_p)
+        _remote_files.append((rel_p, rf))
+        drive._file_id_cache.setdefault((_fid, rname), rf["id"])
+
+_walk_remote_dir(run_remote_fid, ())
 
 _SKIP_RESUME_EXTS = {skip_exts_literal}
 _SKIP_RESUME_NAMES = set({skip_names_literal})
 
-def _should_skip_resume_file(rf):
+def _should_skip_resume_file(rel_p, rf):
     name = rf["name"]
     low = name.lower()
     if name == "run.log" or (name.startswith("vr_") and name.endswith(".log")):
         return True
-    if name in _SKIP_RESUME_NAMES or any(low.endswith(ext) for ext in _SKIP_RESUME_EXTS):
+    if name in _SKIP_RESUME_NAMES or rel_p in _SKIP_RESUME_NAMES or any(low.endswith(ext) for ext in _SKIP_RESUME_EXTS):
         return True
-    dst = OUT_DIR / name
+    dst = OUT_DIR / rel_p
     rsize = int(rf["size"]) if rf.get("size") is not None else None
     if dst.is_file() and rsize is not None:
         lsize = dst.stat().st_size
         # Never overwrite an up-to-date file OR a strictly larger local partial checkpoint!
         if lsize == rsize or (name.endswith(".partial.jsonl") and lsize > rsize):
             st = dst.stat()
-            _uploaded_sig[name] = (st.st_mtime_ns, st.st_size)
+            _uploaded_sig[rel_p] = (st.st_mtime_ns, st.st_size)
             return True
     return False
 
-_to_download = [rf for rf in _remote_files if not _should_skip_resume_file(rf)]
+_to_download = [(rel_p, rf) for rel_p, rf in _remote_files if not _should_skip_resume_file(rel_p, rf)]
 if _to_download:
     from concurrent.futures import ThreadPoolExecutor, as_completed
     _t_res0 = time.perf_counter()
     _res_n, _res_bytes = 0, 0
-    def _dl_one(rf):
-        dst = OUT_DIR / rf["name"]
+    def _dl_one(entry):
+        rel_p, rf = entry
+        dst = OUT_DIR / rel_p
         drive.download_file(rf["id"], dst)
         st = dst.stat()
-        return rf["name"], st
+        return rel_p, st
     with ThreadPoolExecutor(max_workers=min(8, len(_to_download))) as _ex:
-        _futs = [_ex.submit(_dl_one, rf) for rf in _to_download]
+        _futs = [_ex.submit(_dl_one, entry) for entry in _to_download]
         for _f in as_completed(_futs):
             _rname, _st = _f.result()
             _uploaded_sig[_rname] = (_st.st_mtime_ns, _st.st_size)
@@ -724,48 +860,57 @@ if _to_download:
             _res_bytes += _st.st_size
     print(
         f"[Resume] Restored {{_res_n}} file(s) ({{_res_bytes/1024:.1f}} KiB) in {{time.perf_counter()-_t_res0:.1f}}s "
-        f"(parallel x8, skipped {{len(_remote_files)-len(_to_download)}} logs/up-to-date)",
+        f"(parallel x8, recursive, skipped {{len(_remote_files)-len(_to_download)}} logs/up-to-date)",
         flush=True,
     )
 
-# 6) 后台增量并行上传线程（含 *.partial.jsonl / *_ckpt_*.json / *.json / *.md / run.log / _vr_state/*.log）
+# 6) 后台递归增量并行上传线程（含子目录产物 / *.partial.jsonl / *.json / *.md / run.log / _vr_state/*.log）
 _stop_sync = threading.Event()
 _sync_lock = threading.Lock()
 
 def _sync_once():
     from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _as_comp
     cands = []
-    for p in OUT_DIR.iterdir():
-        if p.is_file() and (p.suffix in (".json", ".jsonl", ".md", ".log") or p.name.endswith(".partial.jsonl")):
-            cands.append((p, p.name))
+    _skip_dirs = {{"__pycache__", ".git", ".tmp", "_vr_state"}}
+    for p in OUT_DIR.rglob("*"):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(OUT_DIR)
+        parts = rel.parts
+        if any(pt in _skip_dirs or pt.endswith(".tmp") for pt in parts[:-1]) or p.name.endswith(".tmp") or ".tmp." in p.name:
+            continue
+        if p.suffix in (".json", ".jsonl", ".md", ".log") or p.name.endswith(".partial.jsonl"):
+            cands.append((p, rel.as_posix(), parts[:-1], p.name))
     vr_state = OUT_DIR / "_vr_state" / RUN_ID
     if vr_state.is_dir():
         for fp in vr_state.iterdir():
             if fp.is_file() and (fp.name in ("perf_probe.md", "perf_ticket.json") or fp.suffix == ".log"):
-                cands.append((fp, f"vr_{{fp.name}}" if fp.suffix == ".log" else fp.name))
+                _rn = f"vr_{{fp.name}}" if fp.suffix == ".log" else fp.name
+                cands.append((fp, _rn, (), _rn))
     dirty = []
     with _sync_lock:
-        for fp, rname in cands:
+        for fp, sig_key, parent_parts, rname in cands:
             try:
                 st = fp.stat()
             except FileNotFoundError:
                 continue
             sig = (st.st_mtime_ns, st.st_size)
-            if _uploaded_sig.get(rname) != sig:
-                dirty.append((fp, rname, sig))
+            if _uploaded_sig.get(sig_key) != sig:
+                dirty.append((fp, sig_key, parent_parts, rname, sig))
     if not dirty:
         return
     def _up_one(item):
-        fp, rname, sig = item
+        fp, sig_key, parent_parts, rname, sig = item
         try:
-            drive.upload_or_update(run_remote_fid, fp, remote_name=rname)
+            pfid = drive.ensure_subpath(run_remote_fid, parent_parts) if parent_parts else run_remote_fid
+            drive.upload_or_update(pfid, fp, remote_name=rname)
             with _sync_lock:
-                _uploaded_sig[rname] = sig
+                _uploaded_sig[sig_key] = sig
         except FileNotFoundError:
-            # Benign race: worker cleaned up a finished .partial.jsonl between iterdir() and read_bytes()
+            # Benign race: worker cleaned up a finished .partial.jsonl between rglob() and open()
             return
         except Exception as exc:
-            print(f"[DriveSync] warn uploading {{rname}}: {{exc}}", flush=True)
+            print(f"[DriveSync] warn uploading {{sig_key}}: {{exc}}", flush=True)
     with _TPE(max_workers=min(6, len(dirty))) as _ex:
         for _f in _as_comp([_ex.submit(_up_one, it) for it in dirty]):
             _f.result()
@@ -852,7 +997,7 @@ except KeyboardInterrupt:
                 os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
             except Exception:
                 pass
-    subprocess.run(["pkill", "-9", "-f", {reap_pat!r}], check=False)
+    _reap_pattern_safe({reap_pat!r})
     print("[Colab] Worker tree cleaned — flushing Drive uploads and KEEPING runtime alive.", flush=True)
 finally:
     _stop_sync.set()
@@ -862,8 +1007,11 @@ finally:
     if not user_stopped:
         print("[Colab] Auto-unassigning runtime cleanly...", flush=True)
         try:
-            from google.colab import runtime
-            runtime.unassign()
+            from velarun.host.colab_watchdog import call_colab_runtime_unassign
+            _ok_u, _note_u = call_colab_runtime_unassign()
+            if not _ok_u:
+                from google.colab import runtime
+                runtime.unassign()
         except Exception as e:
             print(f"[Colab] unassign skipped: {{e}}", flush=True)
 '''
