@@ -19,6 +19,12 @@ from velarun.pipeline.prefetch import (
     PrefetchResult,
     StagePrefetchSpec,
 )
+from velarun.pipeline.resident import (
+    ResidentChainRunner,
+    ResidentChainSummary,
+    ResidentModelContext,
+    ResidentTaskSpec,
+)
 from velarun.pipeline.resumable import ResumableLog
 from velarun.pipeline.stage import Stage
 
@@ -34,6 +40,10 @@ __all__ = [
     "PipelineContext",
     "PipelineError",
     "PrefetchResult",
+    "ResidentChainRunner",
+    "ResidentChainSummary",
+    "ResidentModelContext",
+    "ResidentTaskSpec",
     "ResumableLog",
     "Stage",
     "StagePrefetchSpec",

@@ -530,6 +530,7 @@ class StagePrefetchSpec:
     stage_id: str
     model_id: str | None = None
     dataset_fn: Callable[[], Any] | None = None
+    dataset_key: str | None = None
     assets: dict[str, Callable[[], Any]] = field(default_factory=dict)
     evict_fns: dict[str, Callable[[Any], None]] = field(default_factory=dict)
     min_free_disk_gb: float = 8.0
@@ -601,7 +602,7 @@ class AsyncStagePrefetcher:
             )
             keys.append(("__model__", mk))
         if spec.dataset_fn is not None:
-            dk = f"dataset:{spec.stage_id}"
+            dk = f"dataset:{spec.dataset_key or spec.stage_id}"
             self.pool.register(
                 AssetSpec(
                     key=dk,

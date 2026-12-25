@@ -110,7 +110,8 @@ __all__ = [
 
 def __getattr__(name: str):
     if name in ("colab_cell", "read_rclone_drive_oauth", "render_colab_cell"):
-        from velarun.host import colab_cell as _mod
+        import importlib
 
+        _mod = importlib.import_module(f"{__name__}.colab_cell")
         return _mod if name == "colab_cell" else getattr(_mod, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

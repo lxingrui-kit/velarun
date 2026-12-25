@@ -260,6 +260,7 @@ class PureDriveV3:
         self._token = None
         self._exp = 0.0
         self._folder_cache = {{}}
+        self._file_id_cache = {{}}
 
     def _headers(self):
         with self._lock:
@@ -348,18 +349,28 @@ class PureDriveV3:
 
     def upload_or_update(self, parent_id, local_path: Path, remote_name=None):
         name = remote_name or local_path.name
-        hits = self.list_children(parent_id, name=name)
         data = local_path.read_bytes()
-        if hits:
-            fid = hits[0]["id"]
+        cache_key = (parent_id, name)
+        with self._lock:
+            fid = self._file_id_cache.get(cache_key)
+        if fid is None:
+            hits = self.list_children(parent_id, name=name)
+            if hits:
+                fid = hits[0]["id"]
+                with self._lock:
+                    self._file_id_cache[cache_key] = fid
+        if fid is not None:
             r = requests.patch(
                 f"https://www.googleapis.com/upload/drive/v3/files/{{fid}}?uploadType=media",
                 headers={{**self._headers(), "Content-Type": "application/octet-stream"}},
                 data=data,
                 timeout=120,
             )
-            r.raise_for_status()
-            return fid
+            if r.status_code != 404:
+                r.raise_for_status()
+                return fid
+            with self._lock:
+                self._file_id_cache.pop(cache_key, None)
         boundary = "===VR_COLAB_BOUNDARY==="
         meta = json.dumps({{"name": name, "parents": [parent_id]}}).encode("utf-8")
         body = (
@@ -376,7 +387,10 @@ class PureDriveV3:
             timeout=120,
         )
         r.raise_for_status()
-        return r.json()["id"]
+        fid = r.json()["id"]
+        with self._lock:
+            self._file_id_cache[cache_key] = fid
+        return fid
 
 drive = PureDriveV3()
 WORK_ROOT = Path("/content/{proj.lower()}_work")
@@ -493,15 +507,56 @@ else:
 
 OUT_DIR = WORK_ROOT / "runs" / RUN_ID
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+_uploaded_sig = {{}}
+_seen_remote_names = set()
+_remote_files = []
 for rf in drive.list_children(run_remote_fid):
-    if rf["mimeType"] != "application/vnd.google-apps.folder":
+    if rf["mimeType"] == "application/vnd.google-apps.folder":
+        continue
+    rname = rf["name"]
+    if rname in _seen_remote_names:
+        continue
+    _seen_remote_names.add(rname)
+    _remote_files.append(rf)
+    drive._file_id_cache.setdefault((run_remote_fid, rname), rf["id"])
+
+def _should_skip_resume_file(rf):
+    name = rf["name"]
+    if name == "run.log" or (name.startswith("vr_") and name.endswith(".log")):
+        return True
+    dst = OUT_DIR / name
+    rsize = int(rf["size"]) if rf.get("size") is not None else None
+    if dst.is_file() and rsize is not None and dst.stat().st_size == rsize:
+        st = dst.stat()
+        _uploaded_sig[name] = (st.st_mtime_ns, st.st_size)
+        return True
+    return False
+
+_to_download = [rf for rf in _remote_files if not _should_skip_resume_file(rf)]
+if _to_download:
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    _t_res0 = time.perf_counter()
+    _res_n, _res_bytes = 0, 0
+    def _dl_one(rf):
         dst = OUT_DIR / rf["name"]
         drive.download_file(rf["id"], dst)
-        print(f"[Resume] Restored {{rf['name']}} ({{dst.stat().st_size}} B)", flush=True)
+        st = dst.stat()
+        return rf["name"], st
+    with ThreadPoolExecutor(max_workers=min(8, len(_to_download))) as _ex:
+        _futs = [_ex.submit(_dl_one, rf) for rf in _to_download]
+        for _f in as_completed(_futs):
+            _rname, _st = _f.result()
+            _uploaded_sig[_rname] = (_st.st_mtime_ns, _st.st_size)
+            _res_n += 1
+            _res_bytes += _st.st_size
+    print(
+        f"[Resume] Restored {{_res_n}} file(s) ({{_res_bytes/1024:.1f}} KiB) in {{time.perf_counter()-_t_res0:.1f}}s "
+        f"(parallel x8, skipped {{len(_remote_files)-len(_to_download)}} logs/up-to-date)",
+        flush=True,
+    )
 
 # 6) 后台增量上传线程（含 *.partial.jsonl / *_ckpt_*.json / *.json / *.md / run.log / _vr_state/*.log）
 _stop_sync = threading.Event()
-_uploaded_sig = {{}}
 
 def _sync_once():
     cands = []
@@ -521,6 +576,9 @@ def _sync_once():
                 continue
             drive.upload_or_update(run_remote_fid, fp, remote_name=rname)
             _uploaded_sig[rname] = sig
+        except FileNotFoundError:
+            # Benign race: worker cleaned up a finished .partial.jsonl between iterdir() and read_bytes()
+            continue
         except Exception as exc:
             print(f"[DriveSync] warn uploading {{rname}}: {{exc}}", flush=True)
 

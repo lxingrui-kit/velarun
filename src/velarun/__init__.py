@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.19"
+__version__ = "0.1.20"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -75,6 +75,10 @@ from velarun.pipeline import (
     PipelineContext,
     PipelineError,
     PrefetchResult,
+    ResidentChainRunner,
+    ResidentChainSummary,
+    ResidentModelContext,
+    ResidentTaskSpec,
     ResumableLog,
     Stage,
     StagePrefetchSpec,
@@ -245,6 +249,10 @@ __all__ = [
     "PrefetchResult",
     "ReadOnlyB2Client",
     "ReadyRegistry",
+    "ResidentChainRunner",
+    "ResidentChainSummary",
+    "ResidentModelContext",
+    "ResidentTaskSpec",
     "ResumableLog",
     "RunResult",
     "SchedOptions",

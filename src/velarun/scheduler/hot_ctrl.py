@@ -404,9 +404,23 @@ def manage_dyn_eval_bs(
     if (t - state.stable_since_ts) < win_s:
         return None
 
+    # Anti-runaway demand-saturation gate: NEVER upshift cur_bs (e.g. B64 -> B65536!) if the
+    # worker has not actually filled >=70% of cur_bs (due to small queue or max_active_tokens cap)
+    # or if cur_bs already covers every item in the current phase!
+    peak_live = int(getattr(ctrl, "peak_live_bs", 0) or 0)
+    total_demand = int(getattr(ctrl, "last_total_items", 0) or 0)
+    if total_demand > 0 and ctrl.cur_bs >= total_demand:
+        return None
+    if peak_live > 0 and peak_live < max(1, int(ctrl.cur_bs * 0.70)):
+        return None
+
+    eff_max_bs = ctrl.max_bs
+    if total_demand > 0:
+        eff_max_bs = min(eff_max_bs, total_demand) if eff_max_bs > 0 else total_demand
+
     cands = _candidate_batch_sizes(
         ctrl.cur_bs,
-        max_bs=ctrl.max_bs,
+        max_bs=eff_max_bs,
         oom_cap_bs=ctrl.oom_cap_bs,
         allow_reprobe=allow_reprobe,
         free_gb=free_gb,

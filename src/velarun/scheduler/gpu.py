@@ -535,6 +535,8 @@ class EvalBatchController:
         self.last_phase: str = ""
         self.last_spd_s: float | None = None
         self.last_change_ts: float = time.time()
+        self.peak_live_bs: int = 0
+        self.last_total_items: int = 0
         self.bs_vram_samples: list[tuple[int, float]] = []
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
@@ -593,17 +595,24 @@ class EvalBatchController:
             self.bs_peak_vram.clear()
             self.bs_spd_samples.clear()
             self.phase_solo_ooms = 0
+            self.peak_live_bs = 0
+            self.last_total_items = 0
             if self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase):
                 self.clear_oom_cap()
         if phase:
             self.last_phase = phase
         done = int(hb.get("done") or 0)
+        total = int(hb.get("total") or 0)
+        if total > 0:
+            self.last_total_items = max(self.last_total_items, total)
         if done > self.step_count:
             self.step_count = done
         if "bs" in hb:
             bs = int(hb["bs"])
             if bs > 0:
-                self.cur_bs = bs
+                self.peak_live_bs = max(self.peak_live_bs, bs)
+                if not os.path.isfile(self.ack_path):
+                    self.cur_bs = bs
                 if self.pending_target is not None and bs == self.pending_target:
                     self.pending_target = None
                 if bs > self.proven_safe_bs and done >= 1:
@@ -612,7 +621,6 @@ class EvalBatchController:
             spd = float(hb["spd_s"])
             if spd > 0:
                 self.last_spd_s = spd
-                total = int(hb.get("total") or 0)
                 # Avoid letting a partial tail wave (e.g. 6 leftover items at B24 -> 30/30)
                 # overwrite steady-state per-bs throughput and falsely trip saturation.
                 is_partial_tail = (
@@ -642,6 +650,8 @@ class EvalBatchController:
             self.bs_peak_vram.clear()
             self.bs_spd_samples.clear()
             self.phase_solo_ooms = 0
+            self.peak_live_bs = 0
+            self.last_total_items = 0
             if self.oom_cap_bs is not None:
                 self.clear_oom_cap()
         if phase:
@@ -663,6 +673,12 @@ class EvalBatchController:
         worker_max = int(ack.get("max_batch_size") or 0)
         if worker_max > 0:
             self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
+        live_bs = int(ack.get("live_bs") or 0)
+        if live_bs > 0:
+            self.peak_live_bs = max(self.peak_live_bs, live_bs)
+        rem_items = int(ack.get("remaining_items") or 0)
+        if rem_items > 0:
+            self.last_total_items = max(self.last_total_items, rem_items)
         active = int(ack.get("active_bs") or ack.get("batch_size") or 0)
         ack_seq = int(ack.get("ack_seq") if ack.get("ack_seq") is not None else (ack.get("seq") or 0))
         if active > 0:
@@ -683,6 +699,9 @@ class EvalBatchController:
             val = float(vram_gb)
             if val >= 0.5 and (self.min_vram_gb <= 0.0 or val < self.min_vram_gb):
                 self.min_vram_gb = val
+            # Never poison OLS VRAM slope with an under-filled phase (e.g. 12 items running under cur_bs=64)
+            if self.peak_live_bs > 0 and self.peak_live_bs < max(1, int(bs * 0.65)):
+                return
             prev_pk = self.bs_peak_vram.get(bs, 0.0)
             if val > prev_pk:
                 self.bs_peak_vram[bs] = val

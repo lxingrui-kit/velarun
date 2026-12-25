@@ -315,6 +315,8 @@ class EvalBatchClient:
             "ack_seq": int(self.last_seq),
             "step": int(step),
             "phase": str(phase or ""),
+            "live_bs": int(getattr(self, "_last_live_bs", 0)),
+            "remaining_items": int(getattr(self, "_last_remaining_items", 0)),
             "ts": round(time.time(), 2),
         }
         try:
@@ -322,7 +324,15 @@ class EvalBatchClient:
         except OSError:
             pass
 
-    def poll_batch(self, step: int, *, phase: str = "", cap: int = 0) -> int:
+    def poll_batch(
+        self,
+        step: int,
+        *,
+        phase: str = "",
+        cap: int = 0,
+        live_bs: int = 0,
+        remaining_items: int = 0,
+    ) -> int:
         """Read scheduler batch-size command at batch boundary and emit ack when state advances."""
         if int(cap or 0) == 1:
             raise VelarunBypassError(
@@ -338,10 +348,20 @@ class EvalBatchClient:
             self._handshake_verified = True
         step_i = max(0, int(step))
         phase_s = str(phase or "")
+        live_i = max(0, int(live_bs or 0))
+        rem_i = max(0, int(remaining_items or 0))
+        prev_live = int(getattr(self, "_last_live_bs", 0))
+        prev_rem = int(getattr(self, "_last_remaining_items", 0))
         changed = False
         seq_adv = False
         phase_unlocked = False
         phase_changed = bool(phase_s and self.last_phase and phase_s != self.last_phase)
+        if phase_changed:
+            prev_live = 0
+            prev_rem = 0
+        self._last_live_bs = max(prev_live, live_i) if live_i > 0 else prev_live
+        self._last_remaining_items = rem_i if rem_i > 0 else prev_rem
+        demand_changed = (self._last_live_bs != prev_live) or (self._last_remaining_items != prev_rem)
         if phase_s:
             self.last_phase = phase_s
         if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
@@ -400,6 +420,7 @@ class EvalBatchClient:
             or seq_adv
             or phase_unlocked
             or phase_changed
+            or demand_changed
             or not self._acked_initial
             or need_step1_ack
         ):
