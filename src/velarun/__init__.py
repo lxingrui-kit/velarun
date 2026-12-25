@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.1.20"
+__version__ = "0.1.21"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -91,6 +91,7 @@ from velarun.pipeline import (
     load_partial_records,
     parse_clause,
     partial_path_for,
+    prewarm_safetensors_pagecache,
     run_resumable_eval,
 )
 from velarun.preflight import (
@@ -311,6 +312,7 @@ __all__ = [
     "pick_hf_home",
     "plan",
     "platform_name",
+    "prewarm_safetensors_pagecache",
     "probe",
     "ram_gb",
     "read_nogo_signal",

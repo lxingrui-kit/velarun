@@ -18,6 +18,7 @@ from velarun.pipeline.prefetch import (
     AsyncStagePrefetcher,
     PrefetchResult,
     StagePrefetchSpec,
+    prewarm_safetensors_pagecache,
 )
 from velarun.pipeline.resident import (
     ResidentChainRunner,
@@ -57,5 +58,6 @@ __all__ = [
     "load_partial_records",
     "parse_clause",
     "partial_path_for",
+    "prewarm_safetensors_pagecache",
     "run_resumable_eval",
 ]

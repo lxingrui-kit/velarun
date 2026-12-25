@@ -38,6 +38,7 @@ class HotEvalState:
     last_oom_count: int = 0
     cooldown_reprobes: int = 0
     leak_bs: int = 0
+    leak_live_bs: int = 0
     leak_streak: int = 0
     leak_base_gb: float = 0.0
     leak_last_gb: float = 0.0
@@ -231,6 +232,7 @@ def manage_dyn_eval_bs(
         state.stable_since_ts = t
         state.window_peak_gb = float(card_used_gb)
         state.leak_bs = ctrl.cur_bs
+        state.leak_live_bs = int(getattr(ctrl, "peak_live_bs", 0) or 0)
         state.leak_streak = 0
         state.leak_base_gb = float(card_used_gb)
         state.leak_last_gb = float(card_used_gb)
@@ -255,18 +257,22 @@ def manage_dyn_eval_bs(
         state.window_peak_gb = float(card_used_gb)
         state.last_oom_count = ctrl.oom_count
 
-    # Real-time monotonic VRAM leak detector at constant batch size (steady-state only: `step_count >= 1`
-    # and non-zero baseline so initial model weight loading 0.0 -> 25 GiB never triggers a false alarm).
+    # Real-time monotonic VRAM leak detector at constant batch size (steady-state only: `step_count >= 1`,
+    # non-zero baseline, AND `peak_live_bs` no longer ramping up toward `cur_bs` so normal continuous-batch
+    # refill ramp-up never triggers a false leak alert!).
     cur_used_f = float(card_used_gb)
+    cur_live_i = int(getattr(ctrl, "peak_live_bs", 0) or 0)
     if (
         ctrl.step_count < 1
         or state.leak_bs <= 0
         or state.leak_base_gb < 1.0
         or ctrl.cur_bs != state.leak_bs
+        or (cur_live_i > 0 and cur_live_i != state.leak_live_bs)
         or oom_just_happened
         or phase_changed
     ):
         state.leak_bs = int(ctrl.cur_bs) if ctrl.step_count >= 1 else 0
+        state.leak_live_bs = cur_live_i
         state.leak_streak = 0
         state.leak_base_gb = cur_used_f
         state.leak_last_gb = cur_used_f
@@ -404,9 +410,11 @@ def manage_dyn_eval_bs(
     if (t - state.stable_since_ts) < win_s:
         return None
 
-    # Anti-runaway demand-saturation gate: NEVER upshift cur_bs (e.g. B64 -> B65536!) if the
-    # worker has not actually filled >=70% of cur_bs (due to small queue or max_active_tokens cap)
-    # or if cur_bs already covers every item in the current phase!
+    # Anti-runaway demand-saturation & token-budget/watermark gate: NEVER upshift cur_bs if the
+    # worker is already paused by Celeris token-budget/VRAM-watermark admission, has not filled
+    # >=70% of cur_bs, or already covers every item in the current phase!
+    if int(getattr(ctrl, "token_budget_pauses", 0) or 0) > 0 or int(getattr(ctrl, "watermark_pauses", 0) or 0) > 0:
+        return None
     peak_live = int(getattr(ctrl, "peak_live_bs", 0) or 0)
     total_demand = int(getattr(ctrl, "last_total_items", 0) or 0)
     if total_demand > 0 and ctrl.cur_bs >= total_demand:

@@ -297,6 +297,13 @@ class EvalBatchClient:
         self._oom_bs_trail: list[int] = []
         self._spiral_alerted_bs: int | None = None
         self.alerts_emitted: list[str] = []
+        self._last_live_bs: int = 0
+        self._last_remaining_items: int = 0
+        self._last_active_tokens: int = 0
+        self._last_token_budget_pauses: int = 0
+        self._last_watermark_pauses: int = 0
+        self._last_ack_mono: float = 0.0
+        self._ack_throttle_s: float = 2.0
 
     def _write_ack(self, step: int, *, phase: str = "") -> None:
         if not self.ack_path:
@@ -317,10 +324,14 @@ class EvalBatchClient:
             "phase": str(phase or ""),
             "live_bs": int(getattr(self, "_last_live_bs", 0)),
             "remaining_items": int(getattr(self, "_last_remaining_items", 0)),
+            "active_tokens": int(getattr(self, "_last_active_tokens", 0)),
+            "token_budget_pauses": int(getattr(self, "_last_token_budget_pauses", 0)),
+            "watermark_pauses": int(getattr(self, "_last_watermark_pauses", 0)),
             "ts": round(time.time(), 2),
         }
         try:
             atomic_write_json(self.ack_path, payload, indent=2)
+            self._last_ack_mono = time.monotonic()
         except OSError:
             pass
 
@@ -332,6 +343,9 @@ class EvalBatchClient:
         cap: int = 0,
         live_bs: int = 0,
         remaining_items: int = 0,
+        active_tokens: int = 0,
+        token_budget_pauses: int = 0,
+        watermark_pauses: int = 0,
     ) -> int:
         """Read scheduler batch-size command at batch boundary and emit ack when state advances."""
         if int(cap or 0) == 1:
@@ -350,8 +364,14 @@ class EvalBatchClient:
         phase_s = str(phase or "")
         live_i = max(0, int(live_bs or 0))
         rem_i = max(0, int(remaining_items or 0))
+        tok_i = max(0, int(active_tokens or 0))
+        tp_i = max(0, int(token_budget_pauses or 0))
+        wp_i = max(0, int(watermark_pauses or 0))
         prev_live = int(getattr(self, "_last_live_bs", 0))
         prev_rem = int(getattr(self, "_last_remaining_items", 0))
+        prev_tok = int(getattr(self, "_last_active_tokens", 0))
+        prev_tp = int(getattr(self, "_last_token_budget_pauses", 0))
+        prev_wp = int(getattr(self, "_last_watermark_pauses", 0))
         changed = False
         seq_adv = False
         phase_unlocked = False
@@ -359,9 +379,24 @@ class EvalBatchClient:
         if phase_changed:
             prev_live = 0
             prev_rem = 0
+            prev_tok = 0
+            prev_tp = 0
+            prev_wp = 0
         self._last_live_bs = max(prev_live, live_i) if live_i > 0 else prev_live
         self._last_remaining_items = rem_i if rem_i > 0 else prev_rem
-        demand_changed = (self._last_live_bs != prev_live) or (self._last_remaining_items != prev_rem)
+        self._last_active_tokens = max(prev_tok, tok_i) if tok_i > 0 else prev_tok
+        self._last_token_budget_pauses = max(prev_tp, tp_i)
+        self._last_watermark_pauses = max(prev_wp, wp_i)
+        high_prio_demand = (
+            (self._last_live_bs > prev_live)
+            or (self._last_remaining_items > prev_rem)
+            or (self._last_token_budget_pauses > prev_tp)
+            or (self._last_watermark_pauses > prev_wp)
+        )
+        low_prio_demand = (
+            (self._last_remaining_items != prev_rem)
+            or (self._last_active_tokens != prev_tok)
+        )
         if phase_s:
             self.last_phase = phase_s
         if self._consecutive_ooms > 0 and step_i > self._last_oom_step:
@@ -415,12 +450,16 @@ class EvalBatchClient:
                         self._last_legacy_bs = raw_bs
 
         need_step1_ack = step_i >= 1 and not self._acked_step1
+        throttled_low_prio = low_prio_demand and (
+            (time.monotonic() - float(self._last_ack_mono)) >= float(self._ack_throttle_s)
+        )
         if self.ack_path and (
             changed
             or seq_adv
             or phase_unlocked
             or phase_changed
-            or demand_changed
+            or high_prio_demand
+            or throttled_low_prio
             or not self._acked_initial
             or need_step1_ack
         ):

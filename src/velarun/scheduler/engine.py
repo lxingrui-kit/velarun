@@ -422,6 +422,7 @@ def run_batch(
     warm_eval_safe: dict[str, int] = {}
     warm_oom_caps: dict[str, int] = {}
     warm_oom_ctx: dict[str, dict[str, Any]] = {}
+    warm_max_tokens: dict[str, int] = {}
     if enable_warm_state and warm_state.enabled():
         wdoc = warm_state.load_warm_state(gpu_sig=gpu_sig, namespace=scale or "")
         for k, v in (wdoc.get("vram_peaks") or {}).items():
@@ -433,6 +434,7 @@ def run_batch(
                 pass
         warm_eval_safe = {str(k): int(v) for k, v in (wdoc.get("eval_bs_safe") or {}).items() if int(v or 0) > 0}
         warm_oom_caps = {str(k): int(v) for k, v in (wdoc.get("oom_caps") or {}).items() if int(v or 0) > 0}
+        warm_max_tokens = {str(k): int(v) for k, v in (wdoc.get("max_active_tokens") or {}).items() if int(v or 0) > 0}
         warm_oom_ctx = {
             str(k): dict(v) for k, v in (wdoc.get("oom_context") or {}).items() if isinstance(v, dict)
         }
@@ -772,6 +774,8 @@ def run_batch(
             autoprof_job=job.name,
             autoprof_root=root,
         )
+        if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
+            env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
 
         def _on_hb(jname: str, hb: dict) -> None:
             new_phase = str(hb.get("phase") or "")
@@ -901,11 +905,17 @@ def run_batch(
                     }
                     if enable_warm_state and warm_state.enabled():
                         solo_oom_cap = ctrl.oom_cap_bs if not ctrl.oom_was_contention else None
+                        safe_toks = (
+                            int(ctrl.peak_active_tokens)
+                            if (ok and int(getattr(ctrl, "peak_active_tokens", 0) or 0) > 0 and ctrl.oom_count == 0)
+                            else None
+                        )
                         warm_state.record_eval_bs_state(
                             var.profile_key,
                             safe_bs=ctrl.proven_safe_bs if ok else None,
                             oom_cap_bs=solo_oom_cap,
                             oom_context=ctrl.export_oom_context() if ctrl.oom_count > 0 else None,
+                            max_active_tokens=safe_toks,
                             gpu_sig=gpu_sig,
                             namespace=scale or "",
                         )

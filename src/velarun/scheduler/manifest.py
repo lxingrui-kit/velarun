@@ -37,6 +37,7 @@ _KNOWN_ATTRS = frozenset({
     "out",
     "done",
     "group",
+    "resident_group",
     "mpc",
     "nogo_scope",
 })
@@ -117,6 +118,7 @@ class Job:
     out: str = ""
     done: list[str] = field(default_factory=list)
     group: str = ""
+    resident_group: str = ""
     mpc: int | None = None
     nogo_scope: str = ""
     nogo_gate: Callable[[dict[str, Any]], Any] | None = field(default=None, repr=False, compare=False)
@@ -145,6 +147,8 @@ class Job:
             d["done"] = ",".join(self.done)
         if self.group and "group" not in d:
             d["group"] = self.group
+        if self.resident_group and "resident_group" not in d:
+            d["resident_group"] = self.resident_group
         if self.mpc is not None and "mpc" not in d:
             d["mpc"] = str(self.mpc)
         if self.nogo_scope and "nogo_scope" not in d:
@@ -171,6 +175,8 @@ class Job:
             parts.append("done=" + ",".join(self.done))
         if self.group:
             parts.append("group=" + self.group)
+        if self.resident_group:
+            parts.append("resident_group=" + self.resident_group)
         if self.mpc is not None:
             parts.append("mpc=" + str(self.mpc))
         if self.nogo_scope:
@@ -220,6 +226,14 @@ class Manifest:
     def names(self) -> list[str]:
         return [j.name for j in self.jobs]
 
+    def resident_groups(self) -> dict[str, list[Job]]:
+        """Group jobs sharing a non-empty `resident_group` tag in manifest order (for `ResidentChainRunner`)."""
+        groups: dict[str, list[Job]] = {}
+        for j in self.jobs:
+            if j.resident_group:
+                groups.setdefault(j.resident_group, []).append(j)
+        return groups
+
     def as_tuples_and_attrs(self) -> tuple[list[tuple[str, float, str]], dict[str, dict[str, str]]]:
         tuples = [j.to_tuple() for j in self.jobs]
         attrs = {j.name: j.to_attr_dict() for j in self.jobs if j.to_attr_dict()}
@@ -259,6 +273,7 @@ class Manifest:
                 done_list: list[str] = []
                 out_path = ""
                 group = ""
+                resident_group = ""
                 mpc: int | None = None
                 nogo_scope = ""
 
@@ -323,6 +338,9 @@ class Manifest:
                         elif k == "group":
                             group = val_str
                             gate[k] = val_str
+                        elif k == "resident_group":
+                            resident_group = val_str
+                            gate[k] = val_str
                         elif k == "nogo_scope":
                             ns = val_str.lower()
                             if ns not in ("run", "group", "job"):
@@ -374,6 +392,7 @@ class Manifest:
                         out=out_path,
                         done=done_list,
                         group=group,
+                        resident_group=resident_group,
                         mpc=mpc,
                         nogo_scope=nogo_scope,
                         attrs=gate,

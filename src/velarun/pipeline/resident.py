@@ -133,6 +133,7 @@ class ResidentChainRunner:
         model_unloader: Callable[[ResidentModelContext], None] | None = None,
         prefetch_enabled: bool = True,
         prefetch_workers: int = 2,
+        prewarm_pagecache: bool = False,
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
         isolate_errors: bool = True,
@@ -147,6 +148,7 @@ class ResidentChainRunner:
         self.model_unloader = model_unloader
         self.prefetch_enabled = bool(prefetch_enabled)
         self.prefetch_workers = max(1, int(prefetch_workers))
+        self.prewarm_pagecache = bool(prewarm_pagecache)
         self.model_resolver = model_resolver
         self.can_prefetch_model_fn = can_prefetch_model_fn
         self.isolate_errors = bool(isolate_errors)
@@ -206,6 +208,7 @@ class ResidentChainRunner:
                 assets=dict(t.assets),
                 min_free_disk_gb=t.min_free_disk_gb,
                 disk_probe_dir=t.disk_probe_dir,
+                prewarm_pagecache=self.prewarm_pagecache,
                 model_download_kwargs=dict(t.model_download_kwargs),
             )
             for t in pending
@@ -215,6 +218,7 @@ class ResidentChainRunner:
         cur_ctx: ResidentModelContext | None = None
         completed: list[str] = []
         failed: dict[str, str] = {}
+        task_telemetry: list[dict[str, Any]] = []
         hot_switches = 0
         model_loads = 0
         pf_stats: dict[str, Any] = {}
@@ -286,6 +290,13 @@ class ResidentChainRunner:
                     task.run_fn(cur_ctx, pf_res.dataset if pf_res is not None else None)
                     task_dt = time.perf_counter() - t_task0
                     completed.append(task.name)
+                    task_telemetry.append({
+                        "task": task.name,
+                        "model_id": task.model_id,
+                        "status": "ok",
+                        "elapsed_s": round(task_dt, 2),
+                        "hot_switched": bool(cur_ctx is not None and model_loads > 0 and hot_switches > 0),
+                    })
                     if self.on_task_complete is not None:
                         self.on_task_complete(task, task_dt)
                     print(
@@ -297,6 +308,12 @@ class ResidentChainRunner:
                 except Exception as exc:
                     tb_s = traceback.format_exc()
                     failed[task.name] = f"{type(exc).__name__}: {exc}"
+                    task_telemetry.append({
+                        "task": task.name,
+                        "model_id": task.model_id,
+                        "status": "failed",
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
                     if self.on_task_error is not None:
                         self.on_task_error(task, exc, tb_s)
                     if not self.isolate_errors:
@@ -320,6 +337,17 @@ class ResidentChainRunner:
                     from velarun.profiler import autoprof as _vr_prof  # type: ignore[import-not-found]
 
                     _vr_prof.record_metric("prefetch", pf_stats)
+                    _vr_prof.record_metric(
+                        "resident_tasks",
+                        {
+                            "completed": len(completed),
+                            "skipped": len(skipped),
+                            "failed": len(failed),
+                            "model_loads": int(model_loads),
+                            "hot_switches": int(hot_switches),
+                            "tasks": task_telemetry,
+                        },
+                    )
                 except Exception:
                     pass
             old_ctx = cur_ctx

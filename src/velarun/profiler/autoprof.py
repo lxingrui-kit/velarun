@@ -807,16 +807,18 @@ def parse_step_hb_phases(log_path: str) -> list[dict[str, Any]]:
                 if rec is None:
                     rec = {
                         "phase": phase,
+                        "done_first": done,
                         "done_max": done,
                         "total": total,
                         "spd_last": spd,
                         "spd_min": spd if spd > 0 else None,
                         "spd_max": spd if spd > 0 else 0.0,
-                        "est_phase_s": 0.0,
+                        "hb_count": 1,
                     }
                     phase_stats[phase] = rec
                     phase_order.append(phase)
                 else:
+                    rec["hb_count"] += 1
                     if done > rec["done_max"]:
                         rec["done_max"] = done
                     if total > rec["total"]:
@@ -825,23 +827,36 @@ def parse_step_hb_phases(log_path: str) -> list[dict[str, Any]]:
                         rec["spd_last"] = spd
                         rec["spd_min"] = spd if rec["spd_min"] is None else min(rec["spd_min"], spd)
                         rec["spd_max"] = max(rec["spd_max"], spd)
-                if done > 0 and spd > 0:
-                    rec["est_phase_s"] = max(rec["est_phase_s"], float(done) * spd)
     except OSError:
         return []
 
     out: list[dict[str, Any]] = []
     for p in phase_order:
         r = phase_stats[p]
+        d_first = int(r["done_first"])
+        d_max = int(r["done_max"])
+        # On resumed runs (where `done_first` starts near historical progress, e.g. 951/1000),
+        # measure only the items processed in THIS session (`d_max - d_first` when `d_first > 1`
+        # and progress advanced, else `d_max`) multiplied by steady-state `spd_last` — preventing
+        # `951 * early_outlier_spd` from fabricating 3,000-minute bogus estimates!
+        if d_first > 1 and d_max > d_first:
+            session_items = d_max - d_first
+        elif d_first > 1 and d_max == d_first and int(r["hb_count"]) == 1:
+            session_items = 1
+        else:
+            session_items = d_max
+        est_s = float(session_items) * float(r["spd_last"]) if (session_items > 0 and float(r["spd_last"]) > 0.0) else 0.0
         out.append({
             "phase": p,
-            "done": int(r["done_max"]),
-            "done_last": int(r["done_max"]),
+            "done": d_max,
+            "done_first": d_first,
+            "done_last": d_max,
+            "session_items": int(session_items),
             "total": int(r["total"]),
             "spd_last": round(float(r["spd_last"]), 3),
             "spd_min": round(float(r["spd_min"]), 3) if r["spd_min"] is not None else 0.0,
             "spd_max": round(float(r["spd_max"]), 3),
-            "est_phase_s": round(float(r["est_phase_s"]), 1),
+            "est_phase_s": round(est_s, 1),
         })
     return out
 
@@ -1115,6 +1130,10 @@ def summarize_run_profiles(
         phases = parse_step_hb_phases(log_path)
         anomalies = list(data.get("anomalies") or [])
         elapsed_s = float(data.get("elapsed_s", 0.0))
+        if elapsed_s > 0.0 and phases:
+            for ph in phases:
+                if float(ph.get("est_phase_s") or 0.0) > elapsed_s:
+                    ph["est_phase_s"] = round(elapsed_s, 1)
         is_gpu = bool(data.get("is_gpu", True))
         gpu_tel = (
             (_load_job_gpu_telemetry(log_dir, job, n_jobs_in_dir=len(prof_files)) or data.get("gpu_telemetry"))

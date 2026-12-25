@@ -112,6 +112,7 @@ def _new_state(ctx: dict[str, str]) -> dict[str, Any]:
         "steps": {},
         "vram_peaks": {},
         "eval_bs_safe": {},
+        "max_active_tokens": {},
         "oom_caps": {},
         "oom_context": {},
         "profiles": {},
@@ -323,6 +324,7 @@ def record_eval_bs_state(
     safe_bs: int | None = None,
     oom_cap_bs: int | None = None,
     oom_context: dict[str, Any] | None = None,
+    max_active_tokens: int | None = None,
     path: str | None = None,
     gpu_sig: str = "",
     namespace: str = "",
@@ -335,6 +337,9 @@ def record_eval_bs_state(
             oc = doc.setdefault("oom_caps", {})
             prev = int(oc.get(str(profile_key)) or 0)
             oc[str(profile_key)] = min(prev, int(oom_cap_bs)) if prev > 0 else int(oom_cap_bs)
+        if max_active_tokens is not None and int(max_active_tokens) > 0:
+            mt = doc.setdefault("max_active_tokens", {})
+            mt[str(profile_key)] = int(max_active_tokens)
         if oom_context is not None and isinstance(oom_context, dict):
             doc.setdefault("oom_context", {})[str(profile_key)] = dict(oom_context)
 

@@ -175,6 +175,8 @@ def render_colab_cell(
     oauth_client_secret: str = "",
     oauth_refresh_token: str = "",
     reap_pattern: str = "",
+    skip_resume_exts: Sequence[str] = (".log", ".md", ".pt"),
+    skip_resume_names: Sequence[str] = (),
 ) -> str:
     """Render the single canonical, regression-proof Colab notebook cell."""
     proj = project.strip()
@@ -202,6 +204,8 @@ def render_colab_cell(
             pip_dedup.append(pkg)
 
     extra_args_literal = json.dumps([str(x) for x in extra_cli_args])
+    skip_exts_literal = repr(tuple(str(x).lower() for x in skip_resume_exts))
+    skip_names_literal = repr(tuple(str(x) for x in skip_resume_names))
     extra_setup_block = ""
     if extra_setup_py.strip():
         extra_setup_block = f"subprocess.run([sys.executable, '-c', {extra_setup_py.strip()!r}], check=True)\n"
@@ -261,6 +265,14 @@ class PureDriveV3:
         self._exp = 0.0
         self._folder_cache = {{}}
         self._file_id_cache = {{}}
+        self._tls = threading.local()
+
+    def _session(self):
+        sess = getattr(self._tls, "session", None)
+        if sess is None:
+            sess = requests.Session()
+            self._tls.session = sess
+        return sess
 
     def _headers(self):
         with self._lock:
@@ -290,16 +302,17 @@ class PureDriveV3:
         if mime is not None:
             q.append(f"mimeType = '{{mime}}'")
         out, tok = [], None
+        sess = self._session()
         while True:
             params = {{
                 "q": " and ".join(q),
                 "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
                 "orderBy": "modifiedTime desc",
-                "pageSize": 200,
+                "pageSize": 500,
             }}
             if tok:
                 params["pageToken"] = tok
-            r = requests.get("https://www.googleapis.com/drive/v3/files", headers=self._headers(), params=params, timeout=30)
+            r = sess.get("https://www.googleapis.com/drive/v3/files", headers=self._headers(), params=params, timeout=30)
             r.raise_for_status()
             body = r.json()
             out.extend(body.get("files", []))
@@ -311,16 +324,19 @@ class PureDriveV3:
     def ensure_folder(self, path_parts):
         cur = "root"
         acc = ()
+        sess = self._session()
         for part in path_parts:
             acc = acc + (part,)
-            if acc in self._folder_cache:
-                cur = self._folder_cache[acc]
+            with self._lock:
+                cached = self._folder_cache.get(acc)
+            if cached is not None:
+                cur = cached
                 continue
             hits = self.list_children(cur, name=part, mime="application/vnd.google-apps.folder")
             if hits:
                 cur = hits[0]["id"]
             else:
-                r = requests.post(
+                r = sess.post(
                     "https://www.googleapis.com/drive/v3/files",
                     headers={{**self._headers(), "Content-Type": "application/json"}},
                     json={{"name": part, "mimeType": "application/vnd.google-apps.folder", "parents": [cur]}},
@@ -328,19 +344,21 @@ class PureDriveV3:
                 )
                 r.raise_for_status()
                 cur = r.json()["id"]
-            self._folder_cache[acc] = cur
+            with self._lock:
+                self._folder_cache[acc] = cur
         return cur
 
     def download_file(self, file_id, dst_path: Path):
         dst_path.parent.mkdir(parents=True, exist_ok=True)
-        r = requests.get(
+        sess = self._session()
+        r = sess.get(
             f"https://www.googleapis.com/drive/v3/files/{{file_id}}?alt=media",
             headers=self._headers(),
             stream=True,
             timeout=120,
         )
         r.raise_for_status()
-        tmp = dst_path.with_suffix(dst_path.suffix + ".tmp")
+        tmp = dst_path.with_name(f"{{dst_path.name}}.{{threading.get_ident()}}.tmp")
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(chunk_size=1 << 20):
                 if chunk:
@@ -350,6 +368,7 @@ class PureDriveV3:
     def upload_or_update(self, parent_id, local_path: Path, remote_name=None):
         name = remote_name or local_path.name
         data = local_path.read_bytes()
+        sess = self._session()
         cache_key = (parent_id, name)
         with self._lock:
             fid = self._file_id_cache.get(cache_key)
@@ -360,7 +379,7 @@ class PureDriveV3:
                 with self._lock:
                     self._file_id_cache[cache_key] = fid
         if fid is not None:
-            r = requests.patch(
+            r = sess.patch(
                 f"https://www.googleapis.com/upload/drive/v3/files/{{fid}}?uploadType=media",
                 headers={{**self._headers(), "Content-Type": "application/octet-stream"}},
                 data=data,
@@ -380,7 +399,7 @@ class PureDriveV3:
             + data
             + f"\\r\\n--{{boundary}}--\\r\\n".encode()
         )
-        r = requests.post(
+        r = sess.post(
             "https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart",
             headers={{**self._headers(), "Content-Type": f"multipart/related; boundary={{boundary}}"}},
             data=body,
@@ -414,13 +433,61 @@ if (WORK_ROOT / "velarun").is_dir() and (WORK_ROOT / "celeris").is_dir():
         check=True,
     )
 subprocess.run([sys.executable, "-m", "pip", "install", "-q", *{json.dumps(pip_dedup)}], check=True)
-# C++ 扩展仅以 --only-binary=:all: 零编译尝试（有预编译 wheel 就秒装，否则静默跳过）
+# C++ 扩展仅以零编译二进制轮子尝试（Drive _wheels 缓存 -> GitHub Release ABI 精准轮子 -> PyPI --only-binary=:all:）
+def _try_fast_causal_conv1d_wheel():
+    if importlib.util.find_spec("causal_conv1d") is not None:
+        return
+    try:
+        import platform, torch
+        if not (torch.cuda.is_available() and getattr(torch.version, "cuda", None)):
+            return
+        py_tag = f"cp{{sys.version_info.major}}{{sys.version_info.minor}}"
+        cu_major = str(torch.version.cuda).split(".")[0]
+        t_parts = str(torch.__version__).split("+")[0].split(".")
+        torch_mm = f"{{t_parts[0]}}.{{t_parts[1]}}"
+        cxx11_abi = bool(getattr(torch._C, "_GLIBCXX_USE_CXX11_ABI", True))
+        abi_tag = "abi1" if cxx11_abi else "abi0"
+        cap_maj, cap_min = torch.cuda.get_device_capability(0)
+        arch = f"linux_{{platform.machine()}}"
+        env_tag = f"{{py_tag}}_cu{{cu_major}}_torch{{torch_mm}}_{{abi_tag}}_sm{{cap_maj}}{{cap_min}}_{{arch}}"
+        # 1) Drive _wheels/<env_tag>/ cache (~1.5s)
+        try:
+            wfid = drive.ensure_folder([{proj!r}, "_wheels", env_tag])
+            whls = [f for f in drive.list_children(wfid) if f["name"].endswith(".whl") and "causal_conv1d" in f["name"]]
+            if whls:
+                dst_w = WORK_ROOT / "_wheel_cache" / whls[0]["name"]
+                drive.download_file(whls[0]["id"], dst_w)
+                subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", "--force-reinstall", str(dst_w)], check=False)
+                if importlib.util.find_spec("causal_conv1d") is not None:
+                    return
+        except Exception:
+            pass
+        # 2) Official GitHub Release ABI-exact prebuilt wheel (~3s)
+        try:
+            abi_tok = "cxx11abiTRUE" if cxx11_abi else "cxx11abiFALSE"
+            want = (f"+cu{{cu_major}}torch{{torch_mm}}{{abi_tok}}", f"-{{py_tag}}-{{py_tag}}-{{arch}}.whl")
+            r = requests.get("https://api.github.com/repos/Dao-AILab/causal-conv1d/releases/latest", timeout=15)
+            if r.ok:
+                for a in r.json().get("assets", []):
+                    nm, url = str(a.get("name") or ""), str(a.get("browser_download_url") or "")
+                    if url and all(tok in nm for tok in want):
+                        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-deps", url], check=False)
+                        if importlib.util.find_spec("causal_conv1d") is not None:
+                            return
+        except Exception:
+            pass
+    except Exception:
+        pass
+
+_try_fast_causal_conv1d_wheel()
 for _bin_pkg in ("causal-conv1d", "flashinfer-python"):
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", _bin_pkg], check=False)
 accel_chk = subprocess.run(
     [sys.executable, "-c",
      "import importlib.util as u; "
+     "from celeris.triton_conv1d import triton_causal_conv1d_available as _tc; "
      "st = {{k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}}; "
+     "st['triton_conv1d'] = 'ok' if _tc() else 'skip'; "
      "print('[Accel]', st)"],
     capture_output=True, text=True,
 )
@@ -520,16 +587,25 @@ for rf in drive.list_children(run_remote_fid):
     _remote_files.append(rf)
     drive._file_id_cache.setdefault((run_remote_fid, rname), rf["id"])
 
+_SKIP_RESUME_EXTS = {skip_exts_literal}
+_SKIP_RESUME_NAMES = set({skip_names_literal})
+
 def _should_skip_resume_file(rf):
     name = rf["name"]
+    low = name.lower()
     if name == "run.log" or (name.startswith("vr_") and name.endswith(".log")):
+        return True
+    if name in _SKIP_RESUME_NAMES or any(low.endswith(ext) for ext in _SKIP_RESUME_EXTS):
         return True
     dst = OUT_DIR / name
     rsize = int(rf["size"]) if rf.get("size") is not None else None
-    if dst.is_file() and rsize is not None and dst.stat().st_size == rsize:
-        st = dst.stat()
-        _uploaded_sig[name] = (st.st_mtime_ns, st.st_size)
-        return True
+    if dst.is_file() and rsize is not None:
+        lsize = dst.stat().st_size
+        # Never overwrite an up-to-date file OR a strictly larger local partial checkpoint!
+        if lsize == rsize or (name.endswith(".partial.jsonl") and lsize > rsize):
+            st = dst.stat()
+            _uploaded_sig[name] = (st.st_mtime_ns, st.st_size)
+            return True
     return False
 
 _to_download = [rf for rf in _remote_files if not _should_skip_resume_file(rf)]
@@ -555,10 +631,12 @@ if _to_download:
         flush=True,
     )
 
-# 6) 后台增量上传线程（含 *.partial.jsonl / *_ckpt_*.json / *.json / *.md / run.log / _vr_state/*.log）
+# 6) 后台增量并行上传线程（含 *.partial.jsonl / *_ckpt_*.json / *.json / *.md / run.log / _vr_state/*.log）
 _stop_sync = threading.Event()
+_sync_lock = threading.Lock()
 
 def _sync_once():
+    from concurrent.futures import ThreadPoolExecutor as _TPE, as_completed as _as_comp
     cands = []
     for p in OUT_DIR.iterdir():
         if p.is_file() and (p.suffix in (".json", ".jsonl", ".md", ".log") or p.name.endswith(".partial.jsonl")):
@@ -568,19 +646,32 @@ def _sync_once():
         for fp in vr_state.iterdir():
             if fp.is_file() and (fp.name in ("perf_probe.md", "perf_ticket.json") or fp.suffix == ".log"):
                 cands.append((fp, f"vr_{{fp.name}}" if fp.suffix == ".log" else fp.name))
-    for fp, rname in cands:
-        try:
-            st = fp.stat()
-            sig = (st.st_mtime_ns, st.st_size)
-            if _uploaded_sig.get(rname) == sig:
+    dirty = []
+    with _sync_lock:
+        for fp, rname in cands:
+            try:
+                st = fp.stat()
+            except FileNotFoundError:
                 continue
+            sig = (st.st_mtime_ns, st.st_size)
+            if _uploaded_sig.get(rname) != sig:
+                dirty.append((fp, rname, sig))
+    if not dirty:
+        return
+    def _up_one(item):
+        fp, rname, sig = item
+        try:
             drive.upload_or_update(run_remote_fid, fp, remote_name=rname)
-            _uploaded_sig[rname] = sig
+            with _sync_lock:
+                _uploaded_sig[rname] = sig
         except FileNotFoundError:
             # Benign race: worker cleaned up a finished .partial.jsonl between iterdir() and read_bytes()
-            continue
+            return
         except Exception as exc:
             print(f"[DriveSync] warn uploading {{rname}}: {{exc}}", flush=True)
+    with _TPE(max_workers=min(6, len(dirty))) as _ex:
+        for _f in _as_comp([_ex.submit(_up_one, it) for it in dirty]):
+            _f.result()
 
 def _sync_loop():
     while not _stop_sync.wait(HEARTBEAT_UPLOAD_SEC):

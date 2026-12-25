@@ -537,6 +537,10 @@ class EvalBatchController:
         self.last_change_ts: float = time.time()
         self.peak_live_bs: int = 0
         self.last_total_items: int = 0
+        self.last_active_tokens: int = 0
+        self.peak_active_tokens: int = 0
+        self.token_budget_pauses: int = 0
+        self.watermark_pauses: int = 0
         self.bs_vram_samples: list[tuple[int, float]] = []
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
@@ -597,6 +601,9 @@ class EvalBatchController:
             self.phase_solo_ooms = 0
             self.peak_live_bs = 0
             self.last_total_items = 0
+            self.last_active_tokens = 0
+            self.token_budget_pauses = 0
+            self.watermark_pauses = 0
             if self.oom_cap_bs is not None and (self.oom_was_contention or self.oom_phase != phase):
                 self.clear_oom_cap()
         if phase:
@@ -652,6 +659,9 @@ class EvalBatchController:
             self.phase_solo_ooms = 0
             self.peak_live_bs = 0
             self.last_total_items = 0
+            self.last_active_tokens = 0
+            self.token_budget_pauses = 0
+            self.watermark_pauses = 0
             if self.oom_cap_bs is not None:
                 self.clear_oom_cap()
         if phase:
@@ -679,6 +689,16 @@ class EvalBatchController:
         rem_items = int(ack.get("remaining_items") or 0)
         if rem_items > 0:
             self.last_total_items = max(self.last_total_items, rem_items)
+        act_toks = int(ack.get("active_tokens") or 0)
+        if act_toks > 0:
+            self.last_active_tokens = act_toks
+            self.peak_active_tokens = max(self.peak_active_tokens, act_toks)
+        tp_cnt = int(ack.get("token_budget_pauses") or 0)
+        if tp_cnt > self.token_budget_pauses:
+            self.token_budget_pauses = tp_cnt
+        wp_cnt = int(ack.get("watermark_pauses") or 0)
+        if wp_cnt > self.watermark_pauses:
+            self.watermark_pauses = wp_cnt
         active = int(ack.get("active_bs") or ack.get("batch_size") or 0)
         ack_seq = int(ack.get("ack_seq") if ack.get("ack_seq") is not None else (ack.get("seq") or 0))
         if active > 0:
