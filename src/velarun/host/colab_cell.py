@@ -28,16 +28,23 @@ DEFAULT_RCLONE_CONF = r"C:\Users\Gionix\scoop\apps\rclone\current\rclone.conf"
 # Common top-level import name -> PyPI package name mapping
 _IMPORT_TO_PIP: dict[str, str] = {
     "absl": "absl-py",
+    "antlr4": "antlr4-python3-runtime",
+    "attr": "attrs",
     "bs4": "beautifulsoup4",
+    "causal_conv1d": "causal-conv1d",
     "cv2": "opencv-python",
     "dateutil": "python-dateutil",
     "dotenv": "python-dotenv",
     "einops": "einops",
     "fla": "flash-linear-attention",
+    "git": "GitPython",
     "huggingface_hub": "huggingface_hub",
+    "Levenshtein": "python-Levenshtein",
     "liger_kernel": "liger-kernel",
+    "mamba_ssm": "mamba-ssm",
     "PIL": "Pillow",
     "pkg_resources": "setuptools",
+    "rouge_score": "rouge-score",
     "sklearn": "scikit-learn",
     "yaml": "PyYAML",
 }
@@ -264,10 +271,11 @@ FORCE_NEW_RUN = {bool(force_new_run)!r}
 HEARTBEAT_UPLOAD_SEC = {int(heartbeat_sec)}
 # ============================================================
 
-import importlib, os, subprocess, sys, tarfile
+import importlib, inspect, os, random, subprocess, sys, tarfile, time
 from pathlib import Path
 import requests
 
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 WORK_ROOT = Path("/content/{proj.lower()}_work")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
 OAUTH = {{
@@ -276,29 +284,49 @@ OAUTH = {{
     "refresh_token": {oauth_refresh_token!r},
 }}
 
+def _req_retry(method: str, url: str, **kw):
+    for att in range(5):
+        try:
+            r = requests.request(method, url, **kw)
+            if r.status_code in (429, 500, 502, 503, 504) and att < 4:
+                time.sleep(min(15.0, 0.5 * (2 ** att) + random.uniform(0.0, 0.25)))
+                continue
+            r.raise_for_status()
+            return r
+        except requests.RequestException:
+            if att < 4:
+                time.sleep(min(15.0, 0.5 * (2 ** att) + random.uniform(0.0, 0.25)))
+                continue
+            raise
+    raise RuntimeError(f"Drive request failed: {{method}} {{url}}")
+
+def _safe_extract(tf: tarfile.TarFile, dst_dir: Path) -> None:
+    if "filter" in inspect.signature(tf.extractall).parameters:
+        tf.extractall(dst_dir, filter="data")
+        return
+    base = dst_dir.resolve()
+    ms = [m for m in tf.getmembers() if not (m.issym() or m.islnk() or os.path.isabs(m.name)) and ((base / m.name).resolve() == base or base in (base / m.name).resolve().parents)]
+    tf.extractall(dst_dir, members=ms)
+
 def _fetch_bundle(proj: str, bname: str, dst: Path) -> None:
-    rt = requests.post("https://oauth2.googleapis.com/token", data={{**OAUTH, "grant_type": "refresh_token"}}, timeout=30)
-    rt.raise_for_status()
+    rt = _req_retry("POST", "https://oauth2.googleapis.com/token", data={{**OAUTH, "grant_type": "refresh_token"}}, timeout=30)
     hdr = {{"Authorization": f"Bearer {{rt.json()['access_token']}}"}}
     def _find(pid: str, name: str, mime: str | None = None):
         esc = name.replace("'", "\\\\'")
         q = f"'{{pid}}' in parents and trashed = false and name = '{{esc}}'" + (f" and mimeType = '{{mime}}'" if mime else "")
-        r = requests.get("https://www.googleapis.com/drive/v3/files", headers=hdr, params={{"q": q, "fields": "files(id)", "orderBy": "modifiedTime desc", "pageSize": 5}}, timeout=30)
-        r.raise_for_status()
-        return r.json().get("files", [])
+        return _req_retry("GET", "https://www.googleapis.com/drive/v3/files", headers=hdr, params={{"q": q, "fields": "files(id)", "orderBy": "modifiedTime desc", "pageSize": 5}}, timeout=30).json().get("files", [])
     p = _find("root", proj, "application/vnd.google-apps.folder")
     b = _find(p[0]["id"], "_bundles", "application/vnd.google-apps.folder") if p else []
     hits = _find(b[0]["id"], bname) if b else []
     assert hits, f"Missing {{proj}}/_bundles/{{bname}} on Drive!"
     tmp = dst.with_suffix(dst.suffix + ".tmp")
-    with requests.get(f"https://www.googleapis.com/drive/v3/files/{{hits[0]['id']}}?alt=media", headers=hdr, stream=True, timeout=120) as r:
-        r.raise_for_status()
+    with _req_retry("GET", f"https://www.googleapis.com/drive/v3/files/{{hits[0]['id']}}?alt=media", headers=hdr, stream=True, timeout=120) as r:
         with open(tmp, "wb") as f:
             for chunk in r.iter_content(1 << 20):
                 if chunk: f.write(chunk)
     os.replace(tmp, dst)
     with tarfile.open(dst, "r:gz") as tf:
-        tf.extractall(WORK_ROOT, filter="data")
+        _safe_extract(tf, WORK_ROOT)
     print(f"[Drive] Downloaded & extracted {{bname}} ({{dst.stat().st_size/1024:.1f}} KiB)", flush=True)
 
 _fetch_bundle({proj!r}, {bundle_name!r}, WORK_ROOT / {bundle_name!r})
@@ -335,6 +363,7 @@ import requests
 
 os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
 os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
 # 0) 启动前安全清理上次点停止可能残留的孤儿 GPU 进程（排除祖先链防自杀 + nvidia-smi 显存 PID 双保险）
@@ -610,9 +639,26 @@ class PureDriveV3:
                 timeout=30,
             )
             fid = r_meta.json()["id"]
+            try:
+                r_up = _patch(fid)
+                if r_up.status_code == 404:
+                    raise RuntimeError(f"Drive file {{fid}} disappeared during media upload")
+            except BaseException:
+                with self._lock:
+                    self._file_id_cache.pop(cache_key, None)
+                try:
+                    self._request_with_retry(
+                        "DELETE",
+                        f"https://www.googleapis.com/drive/v3/files/{{fid}}",
+                        max_attempts=2,
+                        allow_404=True,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+                raise
             with self._lock:
                 self._file_id_cache[cache_key] = fid
-            _patch(fid)
             return fid
 
 drive = PureDriveV3()
@@ -625,8 +671,14 @@ b_hits = drive.list_children(bundles_fid, name={bundle_name!r})
 assert b_hits, "Missing {proj}/_bundles/{bundle_name} on Drive!"
 tgz_path = WORK_ROOT / {bundle_name!r}
 drive.download_file(b_hits[0]["id"], tgz_path)
+import inspect as _inspect_tar
 with tarfile.open(tgz_path, "r:gz") as tf:
-    tf.extractall(WORK_ROOT, filter="data")
+    if "filter" in _inspect_tar.signature(tf.extractall).parameters:
+        tf.extractall(WORK_ROOT, filter="data")
+    else:
+        _tb = WORK_ROOT.resolve()
+        _tms = [m for m in tf.getmembers() if not (m.issym() or m.islnk() or os.path.isabs(m.name)) and ((_tb / m.name).resolve() == _tb or _tb in (_tb / m.name).resolve().parents)]
+        tf.extractall(WORK_ROOT, members=_tms)
 print(f"[Drive] Downloaded & extracted {bundle_name} ({{tgz_path.stat().st_size/1024:.1f}} KiB)", flush=True)
 
 # 4) 安装 velarun + celeris + 纯 Triton 安全加速全家桶（零源码编译）
@@ -705,9 +757,9 @@ for _bin_pkg in ("causal-conv1d", "flashinfer-python"):
 accel_chk = subprocess.run(
     [sys.executable, "-c",
      "import importlib.util as u; "
-     "from celeris.triton_conv1d import triton_causal_conv1d_available as _tc; "
-     "st = {{k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}}; "
-     "st['triton_conv1d'] = 'ok' if _tc() else 'skip'; "
+     "st = {{k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'mamba_ssm', 'flashinfer')}}; "
+     "try:\\n    from celeris.triton_conv1d import triton_causal_conv1d_available as _tc; st['triton_conv1d'] = 'ok' if _tc() else 'skip'\\nexcept Exception:\\n    st['triton_conv1d'] = 'skip'\\n"
+     "try:\\n    from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available as _tm; st['triton_mamba2'] = 'ok' if _tm() else 'skip'\\nexcept Exception:\\n    st['triton_mamba2'] = 'skip'\\n"
      "print('[Accel]', st)"],
     capture_output=True, text=True,
 )
@@ -832,12 +884,24 @@ def _should_skip_resume_file(rel_p, rf):
     dst = OUT_DIR / rel_p
     rsize = int(rf["size"]) if rf.get("size") is not None else None
     if dst.is_file() and rsize is not None:
-        lsize = dst.stat().st_size
-        # Never overwrite an up-to-date file OR a strictly larger local partial checkpoint!
-        if lsize == rsize or (name.endswith(".partial.jsonl") and lsize > rsize):
-            st = dst.stat()
+        st = dst.stat()
+        lsize = st.st_size
+        if lsize == rsize:
             _uploaded_sig[rel_p] = (st.st_mtime_ns, st.st_size)
             return True
+        # Never overwrite a strictly larger local partial checkpoint OR larger/newer local .json/.jsonl!
+        if name.endswith(".partial.jsonl") and lsize > rsize:
+            return True
+        if name.endswith((".json", ".jsonl")):
+            _rmts = None
+            try:
+                _raw_mt = str(rf.get("modifiedTime") or "").strip()
+                if _raw_mt:
+                    _rmts = datetime.fromisoformat(_raw_mt[:-1] + "+00:00" if _raw_mt.endswith("Z") else _raw_mt).timestamp()
+            except Exception:
+                _rmts = None
+            if lsize > rsize or (_rmts is not None and st.st_mtime > _rmts + 1.0):
+                return True
     return False
 
 _to_download = [(rel_p, rf) for rel_p, rf in _remote_files if not _should_skip_resume_file(rel_p, rf)]

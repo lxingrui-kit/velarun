@@ -32,7 +32,7 @@ import traceback
 from typing import Any, Callable, Literal, Sequence
 
 from velarun.pipeline.prefetch import AsyncStagePrefetcher, StagePrefetchSpec
-from velarun.worker.torch_guard import clear_cuda
+from velarun.worker.torch_guard import clear_cuda, reset_sdpa_guard_state
 
 
 def _host_avail_ram_gb() -> float | None:
@@ -382,13 +382,21 @@ class _CpuDoubleBuffer:
 
     def take(self, model_id: str) -> tuple[Any | None, float]:
         thr: threading.Thread | None = None
+        matched = False
         with self._lock:
             if self._target_model_id == model_id and self._started:
+                thr = self._thread
+                matched = True
+            elif self._started and self._thread is not None:
+                # Target did not match — cancel & join active preloader thread cleanly before freeing
+                # so Host RAM never double-occupies across the discarded and incoming model.
+                self._generation += 1
+                self._cancelled.set()
                 thr = self._thread
         if thr is not None and thr.is_alive():
             thr.join()
         with self._lock:
-            if self._target_model_id == model_id and self._started:
+            if matched and self._target_model_id == model_id and self._started:
                 res = self._result
                 err = self._error
                 dt = self._load_s
@@ -411,9 +419,11 @@ class _CpuDoubleBuffer:
             self._generation += 1
             self._result = None
             self._error = None
+            self._load_s = 0.0
             self._target_model_id = None
             self._started = False
             self._thread = None
+        gc.collect()
         return None, 0.0
 
     def cancel_and_clear(self) -> None:
@@ -552,6 +562,7 @@ class ResidentChainRunner:
         on_task_start: Callable[[ResidentTaskSpec, int, int], None] | None = None,
         on_task_complete: Callable[[ResidentTaskSpec, float], None] | None = None,
         on_task_error: Callable[[ResidentTaskSpec, BaseException, str], None] | None = None,
+        batch_ctl: Any | None = None,
         log_prefix: str = "[ResidentChain]",
     ) -> None:
         self.model_loader = model_loader
@@ -577,17 +588,57 @@ class ResidentChainRunner:
         self.on_task_start = on_task_start
         self.on_task_complete = on_task_complete
         self.on_task_error = on_task_error
+        self.batch_ctl = batch_ctl
         self.log_prefix = str(log_prefix)
 
-    def _unload_context(self, ctx: ResidentModelContext | None) -> None:
+    def _unload_context(self, ctx: ResidentModelContext | None, *, batch_ctl: Any | None = None) -> None:
         if ctx is None:
             return
         model_id = str(ctx.model_id or "")
+        seen_ctls: set[int] = set()
         try:
             ctx.current_assets.clear()
             if self.model_unloader is not None:
                 self.model_unloader(ctx)
         finally:
+            # Defensively close/release any engine-like objects & reset any EvalBatchClient in ctx.extras/meta
+            for container in (ctx.extras, ctx.meta):
+                if not isinstance(container, dict):
+                    continue
+                for val in list(container.values()):
+                    if val is None or val is ctx.model or val is ctx.tokenizer:
+                        continue
+                    reset_fn = getattr(val, "reset_for_model_switch", None)
+                    if callable(reset_fn):
+                        if id(val) not in seen_ctls:
+                            seen_ctls.add(id(val))
+                            try:
+                                reset_fn()
+                            except Exception:
+                                pass
+                        continue
+                    rel_fn = getattr(val, "release_all", None)
+                    if callable(rel_fn):
+                        try:
+                            rel_fn()
+                        except Exception:
+                            pass
+                    close_fn = getattr(val, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+            for ctl_cand in (batch_ctl, self.batch_ctl):
+                if ctl_cand is not None and id(ctl_cand) not in seen_ctls:
+                    reset_fn = getattr(ctl_cand, "reset_for_model_switch", None)
+                    if callable(reset_fn):
+                        seen_ctls.add(id(ctl_cand))
+                        try:
+                            reset_fn()
+                        except Exception:
+                            pass
+            reset_sdpa_guard_state()
             model_obj = ctx.model
             if model_obj is not None:
                 is_module_like = callable(getattr(model_obj, "parameters", None)) or callable(
@@ -879,6 +930,13 @@ class ResidentChainRunner:
                         dbl_buf.schedule(next_diff_model, prefetcher)
 
                     cur_ctx.current_assets = dict(pf_res.assets) if (pf_res is not None and pf_res.assets) else {}
+                    if self.record_autoprof:
+                        try:
+                            from velarun.profiler import autoprof as _vr_prof  # type: ignore[import-not-found]
+
+                            _vr_prof.begin_segment(task.name)
+                        except Exception:
+                            pass
                     t_task0 = time.perf_counter()
                     task.run_fn(cur_ctx, pf_res.dataset if pf_res is not None else None)
                     task_dt = time.perf_counter() - t_task0

@@ -21,7 +21,11 @@ every shortcut as P0 (hard failure):
     worker via `subprocess` / shell instead of `velarun.Scheduler` / `vr-par`
   - `BYPASS_STRICT_GUARD` (P0): non-test code invoking `allow_reference_generate`, spoofing
     `VR_EVAL_BS_*` / `VR_SCHED_*` (via `os.environ[...]`, `update`, `setdefault`, `putenv`), or patching guards
-  - `PREFILL_FULL_VOCAB_LOGITS` (P1): calling `model(input_ids, ...)` without `logits_to_keep=`
+  - `PREFILL_FULL_VOCAB_LOGITS` (P1): calling `model(input_ids, ...)` / `ctx.model(...)` / `model.forward(...)` without `logits_to_keep=`
+  - `DISCARDED_POLL_BATCH_RESULT` (P0): bare `ctl.poll_batch(...)` statement discarding returned batch size
+  - `GPU_SMALL_BATCH_CUSOLVER` (P1): `torch.linalg.{svd,svdvals,eigh,eigvalsh}` on non-`.cpu()` tensor inside loops
+  - `FRAGILE_CACHE_ATTR_ACCESS` (P1): direct `cache.layers[...].recurrent_states`/`conv_states` or `isinstance(..., DynamicCache)`
+  - `UNCLOSED_CELERIS_ENGINE` (P1): `Celeris(...)` instantiated outside `with` without `.close()` in scope
   - `UNAUTHORIZED_RESUME_DISABLE` (P0) & `MISSING_ITEM_RESUME` (P1)
 
 Usage:
@@ -40,8 +44,8 @@ from typing import Any, Iterable, Sequence
 
 from velarun.logging import term
 
-_ALLOW_CELERIS_RE = re.compile(r"#\s*(?:celeris|velarun)-allow\s*:\s*(\S.+)")
-_ALLOW_FILE_RE = re.compile(r"#\s*(?:celeris|velarun)-allow-file(?:\[([A-Za-z0-9_,\s-]+)\])?\s*:\s*(\S.+)")
+_ALLOW_CELERIS_RE = re.compile(r"#\s*(?:celeris|velarun|vr-lint)-allow\s*:\s*(\S.+)")
+_ALLOW_FILE_RE = re.compile(r"#\s*(?:celeris|velarun|vr-lint)-allow-file(?:\[([A-Za-z0-9_,\s-]+)\])?\s*:\s*(\S.+)")
 _ALLOW_NO_RESUME_RE = re.compile(r"#\s*user-approved-no-resume\s*:\s*(\S.+)")
 
 _MODEL_OBJ_NAMES = frozenset({
@@ -53,6 +57,11 @@ _NON_DECODE_RUN_OWNERS = frozenset({
     "runner", "pipe", "pipeline", "re", "threading", "pool", "loop", "cli",
 })
 _EVAL_FILENAME_TOKENS = ("eval", "bench", "probe", "infer", "run_", "stage_a", "stage_b", "runner", "arena")
+_GPU_HELPER_FILENAME_RE = re.compile(
+    r"(?:^resident_worker\.py$|^common_.*\.py$|.*_interventions\.py$)",
+    re.IGNORECASE,
+)
+_CUSOLVER_LINALG_FUNCS = frozenset({"svd", "svdvals", "eigh", "eigvalsh"})
 _LAUNCHER_FILENAME_RE = re.compile(r"(?:^colab_run\.py$|^run_.*\.py$|^launch.*\.py$|_launcher\.py$|_pod\.py$)", re.IGNORECASE)
 _WORKER_TARGET_RE = re.compile(
     r"(?:stage_[ab]\b|_bench\.py\b|_eval\.py\b|_runner\b|stage_a_runner\b|\.stage_[ab]\b|probe_[a-z0-9_]+\.py\b|\bprobe_[a-z0-9_]+\b)",
@@ -278,6 +287,8 @@ def _try_body_may_run_gpu(body: Sequence[ast.stmt]) -> bool:
         return False
     for stmt in body:
         for sub in ast.walk(stmt):
+            if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.MatMult):
+                return True
             if isinstance(sub, ast.Call):
                 cn = _call_name(sub)
                 owner = _root_attr_name(sub.func.value).lower() if isinstance(sub.func, ast.Attribute) else ""
@@ -341,6 +352,423 @@ def _call_name(node: ast.Call) -> str:
 
 def _is_len_call(node: ast.AST) -> bool:
     return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "len"
+
+
+def _iter_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterable[ast.stmt]:
+    """Yield statements within the current function/module scope without entering nested defs/classes."""
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        yield stmt
+        for field_name in ("body", "orelse", "finalbody"):
+            sub = getattr(stmt, field_name, None)
+            if isinstance(sub, list) and sub and isinstance(sub[0], ast.stmt):
+                yield from _iter_scope_stmts(sub)
+        if isinstance(stmt, ast.Try):
+            for h in stmt.handlers:
+                yield from _iter_scope_stmts(h.body)
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_scope_stmts(case.body)
+
+
+def _iter_scope_exprs(node: ast.AST) -> Iterable[ast.AST]:
+    """Walk expressions inside a single statement without descending into nested statements or defs/classes."""
+    yield node
+    for ch in ast.iter_child_nodes(node):
+        if isinstance(ch, ast.stmt):
+            continue
+        yield from _iter_scope_exprs(ch)
+
+
+def _func_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    names = [a.arg for a in fn.args.posonlyargs] + [a.arg for a in fn.args.args]
+    if fn.args.vararg is not None:
+        names.append(fn.args.vararg.arg)
+    names.extend(a.arg for a in fn.args.kwonlyargs)
+    if fn.args.kwarg is not None:
+        names.append(fn.args.kwarg.arg)
+    return names
+
+
+def _collect_scope_celeris_vars(
+    stmts: Sequence[ast.stmt],
+    parent_vars: set[str] | None = None,
+    shadowed_params: Sequence[str] = (),
+) -> set[str]:
+    """Collect variables bound to Celeris/ContinuousBatchDecoder within the current function/module scope only."""
+    out = set(parent_vars) if parent_vars else set()
+    for p in shadowed_params:
+        out.discard(p.lower())
+    for stmt in _iter_scope_stmts(stmts):
+        if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
+            cn = _call_name(stmt.value)
+            if cn in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder"):
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        out.add(tgt.id.lower())
+            elif cn == "from_pretrained":
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        out.discard(tgt.id.lower())
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and isinstance(stmt.value, ast.Call):
+            cn = _call_name(stmt.value)
+            if cn in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder"):
+                out.add(stmt.target.id.lower())
+            elif cn == "from_pretrained":
+                out.discard(stmt.target.id.lower())
+        elif isinstance(stmt, ast.With):
+            for item in stmt.items:
+                if isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) in (
+                    "Celeris", "InferenceEngine", "ContinuousBatchDecoder",
+                ):
+                    if isinstance(item.optional_vars, ast.Name):
+                        out.add(item.optional_vars.id.lower())
+    return out
+
+
+def _collect_scope_len_vars(
+    stmts: Sequence[ast.stmt],
+    parent_vars: set[str] | None = None,
+    shadowed_params: Sequence[str] = (),
+) -> set[str]:
+    """Track variables bound to `len(...)` within the current scope (catches `n = len(items); range(0, n, bs)`)."""
+    out = set(parent_vars) if parent_vars else set()
+    for p in shadowed_params:
+        out.discard(p)
+    for stmt in _iter_scope_stmts(stmts):
+        if isinstance(stmt, ast.Assign):
+            is_len = _is_len_call(stmt.value)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    if is_len:
+                        out.add(tgt.id)
+                    else:
+                        out.discard(tgt.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            if stmt.value is not None and _is_len_call(stmt.value):
+                out.add(stmt.target.id)
+            else:
+                out.discard(stmt.target.id)
+        elif isinstance(stmt, ast.AugAssign) and isinstance(stmt.target, ast.Name):
+            out.discard(stmt.target.id)
+    return out
+
+
+def _expr_has_cpu_transfer(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            attr = sub.func.attr
+            if attr in ("cpu", "numpy"):
+                return True
+            if attr == "to":
+                for arg in sub.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.lower() == "cpu":
+                        return True
+                for kw in sub.keywords:
+                    if kw.arg == "device" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "cpu":
+                        return True
+            if attr in ("tensor", "zeros", "ones", "empty", "randn", "rand", "eye"):
+                for kw in sub.keywords:
+                    if kw.arg == "device" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "cpu":
+                        return True
+    return False
+
+
+def _expr_has_cuda_transfer(node: ast.AST) -> bool:
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            attr = sub.func.attr
+            if attr == "cuda":
+                return True
+            if attr == "to":
+                for arg in sub.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str) and arg.value.lower().startswith("cuda"):
+                        return True
+                for kw in sub.keywords:
+                    if kw.arg == "device" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower().startswith("cuda"):
+                        return True
+    return False
+
+
+def _base_var_name(node: ast.AST) -> str:
+    cur = node
+    for _ in range(16):
+        if isinstance(cur, ast.Name):
+            return cur.id
+        if isinstance(cur, ast.Subscript):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Attribute):
+            cur = cur.value
+            continue
+        if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+            cur = cur.func.value
+            continue
+        break
+    return ""
+
+
+def _expr_is_cpu(node: ast.AST, cpu_vars: set[str]) -> bool:
+    if _expr_has_cuda_transfer(node):
+        return False
+    if _expr_has_cpu_transfer(node):
+        return True
+    base = _base_var_name(node)
+    if base and base in cpu_vars:
+        return True
+    if isinstance(node, ast.UnaryOp):
+        return _expr_is_cpu(node.operand, cpu_vars)
+    if isinstance(node, ast.BinOp):
+        return _expr_is_cpu(node.left, cpu_vars) or _expr_is_cpu(node.right, cpu_vars)
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+        if node.func.attr in ("get", "values", "items", "float", "double", "half", "bfloat16", "detach", "clone", "contiguous", "transpose", "permute", "reshape", "view", "squeeze", "unsqueeze", "clamp", "clamp_min", "clamp_max", "flip"):
+            return _expr_is_cpu(node.func.value, cpu_vars)
+    return False
+
+
+def _collect_scope_cpu_vars(
+    stmts: Sequence[ast.stmt],
+    parent_cpu_vars: set[str] | None = None,
+    cpu_returning_fns: dict[str, set[int]] | None = None,
+    shadowed_params: Sequence[str] = (),
+) -> set[str]:
+    """Track variables proven to hold CPU tensors/containers in the current scope."""
+    cpu_vars = set(parent_cpu_vars) if parent_cpu_vars else set()
+    for p in shadowed_params:
+        cpu_vars.discard(p)
+    fn_ret = cpu_returning_fns or {}
+    sub_assign_cpu: dict[str, bool] = {}
+
+    for stmt in _iter_scope_stmts(stmts):
+        if isinstance(stmt, ast.Assign):
+            val = stmt.value
+            # Direct call to a known CPU-returning function
+            if isinstance(val, ast.Call):
+                fn_nm = _call_name(val)
+                ret_idxs = fn_ret.get(fn_nm)
+                if ret_idxs:
+                    for tgt in stmt.targets:
+                        if isinstance(tgt, ast.Name) and -1 in ret_idxs:
+                            cpu_vars.add(tgt.id)
+                        elif isinstance(tgt, (ast.Tuple, ast.List)):
+                            for idx_e, elt in enumerate(tgt.elts):
+                                if isinstance(elt, ast.Name) and idx_e in ret_idxs:
+                                    cpu_vars.add(elt.id)
+                    continue
+            is_cpu = _expr_is_cpu(val, cpu_vars)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Name):
+                    if is_cpu:
+                        cpu_vars.add(tgt.id)
+                    elif not (isinstance(val, (ast.Dict, ast.List)) and not (val.keys if isinstance(val, ast.Dict) else val.elts)):
+                        cpu_vars.discard(tgt.id)
+                elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
+                    dname = tgt.value.id
+                    prev_ok = sub_assign_cpu.get(dname, True)
+                    sub_assign_cpu[dname] = prev_ok and is_cpu
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.value is not None:
+            if _expr_is_cpu(stmt.value, cpu_vars):
+                cpu_vars.add(stmt.target.id)
+    for dname, all_cpu in sub_assign_cpu.items():
+        if all_cpu:
+            cpu_vars.add(dname)
+    return cpu_vars
+
+
+def _analyze_module_cpu_provenance(tree: ast.Module) -> tuple[dict[str, set[int]], dict[str, set[str]]]:
+    """Compute intra-module CPU-returning functions and parameters proven CPU at all module call sites."""
+    fn_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_defs[node.name] = node
+
+    # Pass 1: find functions whose return value(s) are proven CPU-derived
+    cpu_returning_fns: dict[str, set[int]] = {}
+    for fn_name, fn in fn_defs.items():
+        c_vars = _collect_scope_cpu_vars(fn.body, set(), {})
+        ret_sets: list[set[int]] = []
+        for stmt in _iter_scope_stmts(fn.body):
+            if isinstance(stmt, ast.Return) and stmt.value is not None:
+                cur_set: set[int] = set()
+                if isinstance(stmt.value, ast.Tuple):
+                    for i, elt in enumerate(stmt.value.elts):
+                        if _expr_is_cpu(elt, c_vars):
+                            cur_set.add(i)
+                elif _expr_is_cpu(stmt.value, c_vars):
+                    cur_set.add(-1)
+                ret_sets.append(cur_set)
+        if ret_sets:
+            common = set.intersection(*ret_sets)
+            if common:
+                cpu_returning_fns[fn_name] = common
+
+    # Pass 2: check all call sites within the module to identify params always passed CPU arguments
+    call_param_status: dict[str, dict[str, list[bool]]] = {}
+
+    def _scan_calls(stmts: Sequence[ast.stmt], c_vars: set[str]) -> None:
+        for stmt in _iter_scope_stmts(stmts):
+            for sub in _iter_scope_exprs(stmt):
+                if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in fn_defs:
+                    callee = fn_defs[sub.func.id]
+                    pos_params = [a.arg for a in callee.args.posonlyargs] + [a.arg for a in callee.args.args]
+                    rec = call_param_status.setdefault(sub.func.id, {})
+                    for i, arg in enumerate(sub.args):
+                        if i < len(pos_params):
+                            rec.setdefault(pos_params[i], []).append(_expr_is_cpu(arg, c_vars))
+                    for kw in sub.keywords:
+                        if kw.arg is not None:
+                            rec.setdefault(kw.arg, []).append(_expr_is_cpu(kw.value, c_vars))
+
+    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns)
+    _scan_calls(tree.body, mod_cpu)
+    for fn in fn_defs.values():
+        fn_cpu = _collect_scope_cpu_vars(fn.body, mod_cpu, cpu_returning_fns, _func_param_names(fn))
+        _scan_calls(fn.body, fn_cpu)
+
+    fn_cpu_params: dict[str, set[str]] = {}
+    for fn_name, param_map in call_param_status.items():
+        proven = {p for p, flags in param_map.items() if flags and all(flags)}
+        if proven:
+            fn_cpu_params[fn_name] = proven
+    return cpu_returning_fns, fn_cpu_params
+
+
+def _iter_direct_returned_nodes(expr: ast.AST) -> Iterable[ast.AST]:
+    """Yield `expr` and direct elements inside Tuple/List/Set/Dict literals (not method-call receivers)."""
+    yield expr
+    if isinstance(expr, (ast.Tuple, ast.List, ast.Set)):
+        for elt in expr.elts:
+            yield from _iter_direct_returned_nodes(elt)
+    elif isinstance(expr, ast.Dict):
+        for v in expr.values:
+            yield from _iter_direct_returned_nodes(v)
+
+
+def _check_unclosed_celeris_in_scope(
+    stmts: Sequence[ast.stmt],
+    *,
+    lines: list[str],
+    path: str,
+    findings: list[LintFinding],
+) -> None:
+    """Flag `Celeris(...)` / `InferenceEngine(...)` instantiated outside `with` without `.close()` / ownership transfer."""
+    scope_stmts = list(_iter_scope_stmts(stmts))
+    safe_call_ids: set[int] = set()
+    assigned_vars: list[tuple[str, int, int]] = []  # (var_name, lineno, call_id)
+    all_celeris_calls: list[tuple[int, int, str]] = []  # (call_id, lineno, cname)
+
+    for stmt in scope_stmts:
+        if isinstance(stmt, ast.With):
+            for item in stmt.items:
+                if isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) in ("Celeris", "InferenceEngine"):
+                    safe_call_ids.add(id(item.context_expr))
+        elif isinstance(stmt, ast.Return) and stmt.value is not None:
+            for sub in _iter_direct_returned_nodes(stmt.value):
+                if isinstance(sub, ast.Call) and _call_name(sub) in ("Celeris", "InferenceEngine"):
+                    safe_call_ids.add(id(sub))
+        elif isinstance(stmt, ast.Assign):
+            if isinstance(stmt.value, ast.Call) and _call_name(stmt.value) in ("Celeris", "InferenceEngine"):
+                cid = id(stmt.value)
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        assigned_vars.append((tgt.id, getattr(stmt.value, "lineno", 1), cid))
+                        safe_call_ids.add(cid)
+                    elif isinstance(tgt, (ast.Attribute, ast.Subscript)):
+                        safe_call_ids.add(cid)
+        elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+            if isinstance(stmt.value, ast.Call) and _call_name(stmt.value) in ("Celeris", "InferenceEngine"):
+                cid = id(stmt.value)
+                if isinstance(stmt.target, ast.Name):
+                    assigned_vars.append((stmt.target.id, getattr(stmt.value, "lineno", 1), cid))
+                    safe_call_ids.add(cid)
+                elif isinstance(stmt.target, (ast.Attribute, ast.Subscript)):
+                    safe_call_ids.add(cid)
+
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                if cn in ("Celeris", "InferenceEngine"):
+                    all_celeris_calls.append((id(sub), getattr(sub, "lineno", 1), cn))
+                elif cn == "enter_context":
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Call) and _call_name(arg) in ("Celeris", "InferenceEngine"):
+                            safe_call_ids.add(id(arg))
+            elif isinstance(sub, ast.Yield) and sub.value is not None:
+                for ysub in _iter_direct_returned_nodes(sub.value):
+                    if isinstance(ysub, ast.Call) and _call_name(ysub) in ("Celeris", "InferenceEngine"):
+                        safe_call_ids.add(id(ysub))
+
+    # Flag bare / chained `Celeris(...).generate(...)` outside `with`
+    for cid, ln, cn in all_celeris_calls:
+        if cid not in safe_call_ids and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+            findings.append(
+                LintFinding(
+                    path=path,
+                    lineno=ln,
+                    priority="P1",
+                    code="UNCLOSED_CELERIS_ENGINE",
+                    message=(
+                        f"`{cn}(...)` instantiated outside `with` without `.close()` risks leaking paged KV/CUDA Graph "
+                        "memory! Wrap with `with Celeris(...) as eng:` or call `eng.close()` in `finally:`."
+                    ),
+                )
+            )
+
+    if not assigned_vars:
+        return
+
+    closed_or_transferred: set[str] = set()
+    for stmt in scope_stmts:
+        if isinstance(stmt, ast.With):
+            for item in stmt.items:
+                if isinstance(item.context_expr, ast.Name):
+                    closed_or_transferred.add(item.context_expr.id)
+        elif isinstance(stmt, ast.Return) and stmt.value is not None:
+            for sub in _iter_direct_returned_nodes(stmt.value):
+                if isinstance(sub, ast.Name):
+                    closed_or_transferred.add(sub.id)
+        elif isinstance(stmt, ast.Assign):
+            if any(isinstance(t, (ast.Subscript, ast.Attribute)) for t in stmt.targets):
+                for sub in _iter_direct_returned_nodes(stmt.value):
+                    if isinstance(sub, ast.Name):
+                        closed_or_transferred.add(sub.id)
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, (ast.Subscript, ast.Attribute)) and stmt.value is not None:
+            for sub in _iter_direct_returned_nodes(stmt.value):
+                if isinstance(sub, ast.Name):
+                    closed_or_transferred.add(sub.id)
+
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                if cn in ("close", "__exit__") and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                    closed_or_transferred.add(sub.func.value.id)
+                elif cn in ("append", "extend", "setdefault", "update", "enter_context"):
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Name):
+                            closed_or_transferred.add(arg.id)
+                    for kw in sub.keywords:
+                        if isinstance(kw.value, ast.Name):
+                            closed_or_transferred.add(kw.value.id)
+            elif isinstance(sub, ast.Yield) and sub.value is not None:
+                for ysub in _iter_direct_returned_nodes(sub.value):
+                    if isinstance(ysub, ast.Name):
+                        closed_or_transferred.add(ysub.id)
+
+    for var_name, ln, _cid in assigned_vars:
+        if var_name not in closed_or_transferred and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+            findings.append(
+                LintFinding(
+                    path=path,
+                    lineno=ln,
+                    priority="P1",
+                    code="UNCLOSED_CELERIS_ENGINE",
+                    message=(
+                        f"`{var_name} = Celeris(...)` instantiated outside `with` without `{var_name}.close()` in scope! "
+                        "Use `with Celeris(...) as eng:` or close in `finally:` (or annotate `# vr-lint-allow: <reason>`)."
+                    ),
+                )
+            )
 
 
 def _is_test_path(path: Path) -> bool:
@@ -572,14 +1000,71 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     has_subprocess_exec: bool = bool(markers["has_subprocess_exec"])
     has_subprocess_worker_target: bool = bool(markers["has_subprocess_worker_target"])
     model_var_names: set[str] = markers["model_var_names"]
-    celeris_var_names: set[str] = markers["celeris_var_names"]
     has_used_eval_batch_client: bool = bool(markers["has_used_eval_batch_client"])
     has_dead_eval_batch_client: bool = bool(markers["has_dead_eval_batch_client"])
 
     fname = p_obj.name.lower()
     is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
+    is_gpu_helper = is_eval_script or bool(_GPU_HELPER_FILENAME_RE.search(fname))
+    cpu_returning_fns, fn_cpu_params = _analyze_module_cpu_provenance(tree)
 
-    def _visit_node(node: ast.AST, env: dict[str, object], in_loop: bool = False, loop_ln: int = 0) -> None:
+    def _visit_node(
+        node: ast.AST,
+        env: dict[str, object],
+        scope_celeris_vars: set[str],
+        scope_len_vars: set[str],
+        scope_cpu_vars: set[str],
+        in_loop: bool = False,
+        loop_ln: int = 0,
+    ) -> None:
+        # 0) DISCARDED_POLL_BATCH_RESULT (P0): bare `ctl.poll_batch(...)` discarding returned batch size
+        if (
+            not is_internal
+            and not is_test
+            and isinstance(node, ast.Expr)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Attribute)
+            and node.value.func.attr == "poll_batch"
+        ):
+            ln_pb = getattr(node.value, "lineno", getattr(node, "lineno", 1))
+            if not _has_pragma(lines, ln_pb, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln_pb,
+                        priority="P0",
+                        code="DISCARDED_POLL_BATCH_RESULT",
+                        message=(
+                            "Return value of `poll_batch(...)` is discarded! Assign `bs = ctl.poll_batch(...)` "
+                            "and slice your next batch using `bs` so Scheduler dynamic upshift/downshift takes effect."
+                        ),
+                    )
+                )
+
+        # 0b) FRAGILE_CACHE_ATTR_ACCESS (P1): direct `cache.layers[...].recurrent_states` / `conv_states`
+        if (
+            not is_internal
+            and not is_test
+            and isinstance(node, ast.Attribute)
+            and node.attr in ("recurrent_states", "conv_states")
+            and isinstance(node.value, ast.Subscript)
+            and isinstance(node.value.value, ast.Attribute)
+            and node.value.value.attr == "layers"
+        ):
+            ln_fc = getattr(node, "lineno", 1)
+            if not _has_pragma(lines, ln_fc, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln_fc,
+                        priority="P1",
+                        code="FRAGILE_CACHE_ATTR_ACCESS",
+                        message=(
+                            f"Direct `cache.layers[...].{node.attr}` breaks across HF DynamicCache / MambaCache / FLA Cache "
+                            "versions; use `celeris.get_recurrent_state` / `celeris.get_conv_state` (or `# vr-lint-allow: <reason>`)."
+                        ),
+                    )
+                )
         # A) Detect spoofing VR_EVAL_BS_* / VR_SCHED_* in os.environ[...] = ...
         if not is_internal and not is_test and isinstance(node, ast.Subscript):
             if (
@@ -739,7 +1224,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             # 1) Raw HF `model.generate(...)` or `getattr(model, "generate")(...)` bypassing Celeris
             if isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
                 owner = _root_attr_name(node.func.value).lower()
-                if owner in model_var_names and owner not in celeris_var_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                if owner in model_var_names and owner not in scope_celeris_vars and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
                             path=path,
@@ -802,15 +1287,16 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             )
                         )
 
-            # 1b) Celeris / ContinuousBatchDecoder invoked in a velarun-importing file WITHOUT batch_ctl=
+            # 1b) Celeris / ContinuousBatchDecoder invoked in a velarun-importing file WITHOUT batch_ctl= (or batch_ctl=None!)
             if (
                 imports_velarun
                 and not is_internal
                 and not is_test
                 and cname in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder")
             ):
-                kw_names = {k for k, *_ in eff_kws}
-                if "batch_ctl" not in kw_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                bctl_entries = [(ok_c, val, kln) for k, _vn, ok_c, val, kln in eff_kws if k == "batch_ctl"]
+                missing_or_none = (not bctl_entries) or any(ok_c and val is None for ok_c, val, _kln in bctl_entries)
+                if missing_or_none and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
                             path=path,
@@ -818,8 +1304,8 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             priority="P0",
                             code="MISSING_BATCH_CTL_WIRE",
                             message=(
-                                f"`{cname}(...)` called in a `velarun`-importing file without `batch_ctl=EvalBatchClient(...)`; "
-                                "wire `batch_ctl=` so Scheduler live hot-upshift controls decode concurrency."
+                                f"`{cname}(...)` called in a `velarun`-importing file without a live `batch_ctl=EvalBatchClient(...)` "
+                                "(omitted or `batch_ctl=None`); wire `batch_ctl=` so Scheduler live hot-upshift controls decode concurrency."
                             ),
                         )
                     )
@@ -842,29 +1328,119 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 )
                             )
 
-            # 1d) PREFILL_FULL_VOCAB_LOGITS (P1): calling `model(input_ids, ...)` without `logits_to_keep=`!
+            # 1d) PREFILL_FULL_VOCAB_LOGITS (P1): `model(...)`, `self.model(...)`, `ctx.model(...)`, `eng.model(...)`, `model.forward(...)`
             if (
-                (is_eval_script or uses_inference)
+                (is_gpu_helper or uses_inference)
                 and (uses_ecosystem or imports_ml_gpu)
                 and not is_internal
                 and not is_test
-                and isinstance(node.func, ast.Name)
-                and node.func.id.lower() in model_var_names
-                and node.func.id.lower() not in celeris_var_names
                 and (len(node.args) > 0 or len(node.keywords) > 0)
             ):
-                kw_names = {k for k, *_ in eff_kws}
-                if "logits_to_keep" not in kw_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                model_call_label: str | None = None
+                if (
+                    isinstance(node.func, ast.Name)
+                    and node.func.id.lower() in model_var_names
+                    and node.func.id.lower() not in scope_celeris_vars
+                ):
+                    model_call_label = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    attr_low = node.func.attr.lower()
+                    if attr_low == "forward":
+                        recv_name = _root_attr_name(node.func.value).lower()
+                        if (
+                            recv_name in model_var_names
+                            and recv_name not in scope_celeris_vars
+                            and (recv_name != "m" or isinstance(node.func.value, ast.Name))
+                        ):
+                            model_call_label = f"{recv_name}.forward"
+                    elif (
+                        attr_low in model_var_names
+                        and attr_low != "m"
+                        and attr_low not in scope_celeris_vars
+                    ):
+                        recv_name = _root_attr_name(node.func.value)
+                        model_call_label = f"{recv_name}.{node.func.attr}" if recv_name else node.func.attr
+
+                if model_call_label is not None:
+                    kw_names = {k for k, *_ in eff_kws}
+                    if "logits_to_keep" not in kw_names and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P1",
+                                code="PREFILL_FULL_VOCAB_LOGITS",
+                                message=(
+                                    f"Direct `{model_call_label}(...)` forward call without `logits_to_keep=1` materializes "
+                                    "full [B, L, V] logits (multi-GiB OOM risk on L4); pass `logits_to_keep=1` or "
+                                    "annotate `# celeris-allow: <reason>`."
+                                ),
+                            )
+                        )
+
+            # 1e) GPU_SMALL_BATCH_CUSOLVER (P1): `torch.linalg.{svd,svdvals,eigh,eigvalsh}` on non-.cpu() inside loop
+            if (
+                in_loop
+                and not is_internal
+                and not is_test
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _CUSOLVER_LINALG_FUNCS
+            ):
+                recv_attr = _root_attr_name(node.func.value).lower()
+                is_linalg_call = (recv_attr == "linalg") or (node.func.attr == "svd" and recv_attr == "torch")
+                if is_linalg_call:
+                    arg0: ast.AST | None = node.args[0] if node.args else None
+                    if arg0 is None:
+                        for kw in node.keywords:
+                            if kw.arg in ("input", "A"):
+                                arg0 = kw.value
+                                break
+                    if (
+                        arg0 is not None
+                        and not _expr_is_cpu(arg0, scope_cpu_vars)
+                        and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                        and not _has_pragma(lines, loop_ln, _ALLOW_CELERIS_RE)
+                    ):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P1",
+                                code="GPU_SMALL_BATCH_CUSOLVER",
+                                message=(
+                                    f"`torch.linalg.{node.func.attr}(...)` on non-`.cpu()` tensor inside a loop risks "
+                                    "severe GPU cuSOLVER small-batch stalls & workspace OOM! Use "
+                                    "`velarun.worker.linalg.batched_gram_svdvals` / `batched_top_r_left_singular` or `.cpu()`."
+                                ),
+                            )
+                        )
+
+            # 1f) FRAGILE_CACHE_ATTR_ACCESS (P1): `isinstance(..., DynamicCache)` in user scripts
+            if (
+                not is_internal
+                and not is_test
+                and isinstance(node.func, ast.Name)
+                and node.func.id == "isinstance"
+                and len(node.args) >= 2
+            ):
+                type_arg = node.args[1]
+                type_elts = type_arg.elts if isinstance(type_arg, ast.Tuple) else [type_arg]
+                checks_dynamic_cache = any(
+                    (isinstance(e, ast.Name) and e.id == "DynamicCache")
+                    or (isinstance(e, ast.Attribute) and e.attr == "DynamicCache")
+                    for e in type_elts
+                )
+                if checks_dynamic_cache and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
                     findings.append(
                         LintFinding(
                             path=path,
                             lineno=ln,
                             priority="P1",
-                            code="PREFILL_FULL_VOCAB_LOGITS",
+                            code="FRAGILE_CACHE_ATTR_ACCESS",
                             message=(
-                                f"Direct `{node.func.id}(...)` forward call without `logits_to_keep=1` materializes "
-                                "full [B, L, V] logits (multi-GiB OOM risk on L4); pass `logits_to_keep=1` or "
-                                "annotate `# celeris-allow: <reason>`."
+                                "`isinstance(..., DynamicCache)` breaks on FLA `Cache`, `MambaCache`, and hybrid caches; "
+                                "use `celeris.get_recurrent_state` / `celeris.get_conv_state` or duck-typing "
+                                "(or annotate `# vr-lint-allow: <reason>`)."
                             ),
                         )
                     )
@@ -922,7 +1498,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         if (
             isinstance(node, ast.Try)
             and (uses_ecosystem or imports_ml_gpu)
-            and (uses_inference or is_eval_script)
+            and (uses_inference or is_gpu_helper)
             and not is_internal
             and not is_test
             and _try_body_may_run_gpu(node.body)
@@ -961,7 +1537,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
-        # 3) Hand-written fixed-step static batch loop `for i in range(0, len(...), bs):` in inference files (P0!)
+        # 3) Hand-written fixed-step static batch loop `for i in range(0, len(...), bs):` or `n = len(...); range(0, n, bs)`
         if isinstance(node, ast.For) and uses_inference:
             it = node.iter
             if (
@@ -969,7 +1545,10 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 and isinstance(it.func, ast.Name)
                 and it.func.id == "range"
                 and len(it.args) == 3
-                and _is_len_call(it.args[1])
+                and (
+                    _is_len_call(it.args[1])
+                    or (isinstance(it.args[1], ast.Name) and it.args[1].id in scope_len_vars)
+                )
             ):
                 ln = getattr(node, "lineno", 1)
                 if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -995,7 +1574,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 if isinstance(sub, ast.Call):
                     cn = _call_name(sub)
                     loop_calls.add(cn)
-                    if cn.lower() in model_var_names and cn.lower() not in celeris_var_names:
+                    if cn.lower() in model_var_names and cn.lower() not in scope_celeris_vars:
                         has_model_call = True
             if (("forward_decode" in loop_calls) or has_model_call) and ({"argmax", "multinomial"} & loop_calls):
                 if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -1013,22 +1592,50 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
-        # Recurse with scoped constant propagation & loop tracking
+        # Recurse with per-function scoped constant propagation, Celeris vars, len vars, CPU provenance & loop tracking
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            pnames = _func_param_names(node)
             child_env = _collect_scope_consts(node.body, env)
+            child_celeris = _collect_scope_celeris_vars(node.body, scope_celeris_vars, pnames)
+            child_len = _collect_scope_len_vars(node.body, scope_len_vars, pnames)
+            seeded_cpu = (set(scope_cpu_vars) - set(pnames)) | fn_cpu_params.get(node.name, set())
+            child_cpu = _collect_scope_cpu_vars(node.body, seeded_cpu, cpu_returning_fns, ())
+            if not is_internal and not is_test:
+                _check_unclosed_celeris_in_scope(node.body, lines=lines, path=path, findings=findings)
             for child in ast.iter_child_nodes(node):
-                _visit_node(child, child_env, in_loop=False, loop_ln=0)
+                _visit_node(child, child_env, child_celeris, child_len, child_cpu, in_loop=False, loop_ln=0)
         elif isinstance(node, (ast.For, ast.While)):
             cur_loop_ln = getattr(node, "lineno", loop_ln)
             for child in ast.iter_child_nodes(node):
-                _visit_node(child, env, in_loop=True, loop_ln=cur_loop_ln)
+                _visit_node(
+                    child,
+                    env,
+                    scope_celeris_vars,
+                    scope_len_vars,
+                    scope_cpu_vars,
+                    in_loop=True,
+                    loop_ln=cur_loop_ln,
+                )
         else:
             for child in ast.iter_child_nodes(node):
-                _visit_node(child, env, in_loop=in_loop, loop_ln=loop_ln)
+                _visit_node(
+                    child,
+                    env,
+                    scope_celeris_vars,
+                    scope_len_vars,
+                    scope_cpu_vars,
+                    in_loop=in_loop,
+                    loop_ln=loop_ln,
+                )
 
     mod_env = _collect_scope_consts(tree.body)
+    mod_celeris = _collect_scope_celeris_vars(tree.body)
+    mod_len = _collect_scope_len_vars(tree.body)
+    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns)
+    if not is_internal and not is_test:
+        _check_unclosed_celeris_in_scope(tree.body, lines=lines, path=path, findings=findings)
     for stmt in tree.body:
-        _visit_node(stmt, mod_env, in_loop=False, loop_ln=0)
+        _visit_node(stmt, mod_env, mod_celeris, mod_len, mod_cpu, in_loop=False, loop_ln=0)
 
     # 4) Eval/bench/stage/runner script checks (pure AST markers + file-scoped pragmas!)
     if (

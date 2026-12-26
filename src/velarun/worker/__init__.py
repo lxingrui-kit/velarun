@@ -15,6 +15,7 @@ from velarun.worker.batch_client import (
     verify_scheduler_handshake,
 )
 from velarun.worker.io import atomic_write_json, atomic_write_text, replace_with_retry
+from velarun.worker.linalg import batched_gram_svdvals, batched_top_r_left_singular
 from velarun.worker.nogo import (
     NOGO_EXIT_CODE,
     NOGO_GROUP_ENV,
@@ -45,6 +46,7 @@ from velarun.worker.torch_guard import (
     flash_attn_guard,
     left_pad_encode,
     left_pad_token_ids,
+    load_causal_lm_safe,
     load_frozen_base_model,
     load_with_native_preferred,
     model_sdpa_head_dims,
@@ -52,6 +54,7 @@ from velarun.worker.torch_guard import (
     peak_gb,
     preimport_dynamo_and_generation,
     probe_cuda_flash_attn,
+    reset_sdpa_guard_state,
     resolve_auto_batch_size,
     strip_think_block,
     sync_ms,
@@ -81,6 +84,8 @@ __all__ = [
     "VelarunBypassError",
     "atomic_write_json",
     "atomic_write_text",
+    "batched_gram_svdvals",
+    "batched_top_r_left_singular",
     "check_session_deadline",
     "clear_cuda",
     "collect_eos_ids",
@@ -91,6 +96,7 @@ __all__ = [
     "is_nogo_triggered",
     "left_pad_encode",
     "left_pad_token_ids",
+    "load_causal_lm_safe",
     "load_frozen_base_model",
     "load_with_native_preferred",
     "model_sdpa_head_dims",
@@ -103,6 +109,7 @@ __all__ = [
     "publish_artifact",
     "read_nogo_signal",
     "replace_with_retry",
+    "reset_sdpa_guard_state",
     "resolve_auto_batch_size",
     "signal_nogo",
     "strip_think_block",

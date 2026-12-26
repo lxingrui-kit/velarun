@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "velarun"
-version = "0.2.2"
+version = "0.3.0"
 description = "Single-node (single- & multi-GPU) cloud GPU orchestration, live dynamic batching, zero-touch profiler, fast model prefetcher, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+"
 readme = "README.md"
 requires-python = ">=3.10"

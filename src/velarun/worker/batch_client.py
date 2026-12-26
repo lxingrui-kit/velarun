@@ -5,6 +5,7 @@ via `VR_EVAL_BS_*` env vars (supporting both `target_bs` and `batch_size` JSON f
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 import gc
 import hmac
@@ -267,6 +268,7 @@ class EvalBatchClient:
         self.max_batch_size = max(0, int(max_batch_size or 0))
         self._user_max_batch_size = self.max_batch_size
         self._engine_max_batch_size = 0
+        self._pre_engine_batch_size: int | None = None
         self.tag = str(tag or "[eval]")
         self.backoff = backoff or OomBackoffConfig()
         self.ctrl_path = (
@@ -452,11 +454,14 @@ class EvalBatchClient:
     def set_hard_max_batch(self, max_bs: int, *, step: int = 0, phase: str = "") -> int:
         """Apply or update an engine-enforced fixed-pool ceiling (e.g. `max_rec_slots`) and sync ack.
 
-        Pass `max_bs=0` to clear the engine ceiling (restoring user `max_batch_size`). Never overrides
+        Pass `max_bs=0` to clear the engine ceiling (restoring user `max_batch_size` AND restoring
+        pre-clamp `batch_size`, clamped to restored `max_batch_size` if `> 0`). Never overrides
         a stricter user-supplied `max_batch_size`. Immediately emits an ack so `EvalBatchController`
-        never issues phantom upshifts above the physical pool capacity.
+        never issues phantom upshifts above the physical pool capacity, preserving `_last_acked_step`
+        when `step <= 0` so mid-run calls never stomp `ack.json` with `step=0`.
         """
         eng_cap = max(0, int(max_bs or 0))
+        prev_eng_cap = int(self._engine_max_batch_size)
         self._engine_max_batch_size = eng_cap
         if self._user_max_batch_size > 0 and eng_cap > 0:
             eff_max = min(self._user_max_batch_size, eng_cap)
@@ -465,14 +470,65 @@ class EvalBatchClient:
         prev_max = int(self.max_batch_size)
         prev_bs = int(self.batch_size)
         self.max_batch_size = eff_max
-        if eff_max > 0 and self.batch_size > eff_max:
+        if eng_cap <= 0:
+            if self._pre_engine_batch_size is not None:
+                restored = max(self.min_batch_size, int(self._pre_engine_batch_size))
+                if self.max_batch_size > 0:
+                    restored = min(restored, self.max_batch_size)
+                self.batch_size = restored
+                self._pre_engine_batch_size = None
+        elif eff_max > 0 and self.batch_size > eff_max:
+            if self._pre_engine_batch_size is None:
+                self._pre_engine_batch_size = prev_bs
             self.batch_size = max(self.min_batch_size, eff_max)
             if self._safe_prev_bs is not None and self._safe_prev_bs > self.batch_size:
                 self._safe_prev_bs = self.batch_size
+        elif prev_eng_cap > 0 and eng_cap > prev_eng_cap:
+            self._pre_engine_batch_size = None
         if self.ack_path and (eff_max != prev_max or self.batch_size != prev_bs):
             self._acked_initial = True
-            self._write_ack(max(0, int(step)), phase=str(phase or self.last_phase or ""))
+            step_i = int(step)
+            eff_step = (
+                max(step_i, max(0, int(getattr(self, "_last_acked_step", 0))))
+                if step_i <= 0
+                else step_i
+            )
+            self._write_ack(eff_step, phase=str(phase or self.last_phase or ""))
         return int(self.batch_size)
+
+    @contextlib.contextmanager
+    def scoped_engine_cap(self, max_bs: int, *, step: int = 0, phase: str = "") -> Any:
+        """RAII context manager guaranteeing `set_hard_max_batch(0)` unwind on normal exit or exception."""
+        eff_bs = self.set_hard_max_batch(max_bs, step=step, phase=phase)
+        try:
+            yield eff_bs
+        finally:
+            self.set_hard_max_batch(0, step=0, phase=phase)
+
+    def reset_for_model_switch(self) -> None:
+        """Reset engine-cap, OOM ceiling, and phase state cleanly across resident model switches."""
+        self._engine_max_batch_size = 0
+        self._pre_engine_batch_size = None
+        self.max_batch_size = int(self._user_max_batch_size)
+        self.oom_ceiling = None
+        self._last_oom_was_capped = False
+        self.last_oom_phase = ""
+        self._consecutive_ooms = 0
+        self._safe_prev_bs = None
+        self._oom_bs_trail.clear()
+        self._spiral_alerted_bs = None
+        self._min_bs_retried_keys.clear()
+        self._last_phase_prompt_len = 0
+        restored_bs = max(self.min_batch_size, int(self.initial_batch_size))
+        if self.max_batch_size > 0:
+            restored_bs = min(restored_bs, self.max_batch_size)
+        self.batch_size = restored_bs
+        self._peak_bs_seen = self.batch_size
+        self._ctrl_stat_sig = None
+        if self.ack_path:
+            self._acked_initial = True
+            eff_step = max(0, int(getattr(self, "_last_acked_step", 0)))
+            self._write_ack(eff_step, phase="")
 
     def poll_batch(
         self,
@@ -733,7 +789,10 @@ class EvalBatchClient:
             self._last_oom_step = step_i
             self.oom_count += 1
             self.last_oom_phase = str(phase or "")
+            self._last_oom_was_capped = bool(self._last_cap > 0 and self._last_cap < self.initial_batch_size)
             self._ctrl_stat_sig = None
+            oom_bs_eff = failed_bs
+            self.oom_ceiling = oom_bs_eff if self.oom_ceiling is None else min(self.oom_ceiling, oom_bs_eff)
             self.batch_size = self.min_batch_size
             from velarun.worker.torch_guard import clear_cuda
 

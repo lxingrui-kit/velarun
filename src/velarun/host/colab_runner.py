@@ -342,6 +342,7 @@ class PureDriveV3:
                     self._file_id_cache.pop(cache_key, None)
 
             # Two-step create + streaming media upload (zero full-file read_bytes() RAM spike!)
+            # Only cache `new_fid` AFTER media upload succeeds, and delete ghost 0-byte Drive file on failure.
             r_meta = self._request_with_retry(
                 "POST",
                 "https://www.googleapis.com/drive/v3/files",
@@ -350,9 +351,26 @@ class PureDriveV3:
                 timeout=30,
             )
             new_fid = str(r_meta.json()["id"])
+            try:
+                r_up = _patch_stream(new_fid)
+                if r_up.status_code == 404:
+                    raise RuntimeError(f"Drive file {new_fid} disappeared during media upload")
+            except BaseException:
+                with self._lock:
+                    self._file_id_cache.pop(cache_key, None)
+                try:
+                    self._request_with_retry(
+                        "DELETE",
+                        f"https://www.googleapis.com/drive/v3/files/{new_fid}",
+                        max_attempts=2,
+                        allow_404=True,
+                        timeout=15,
+                    )
+                except Exception:
+                    pass
+                raise
             with self._lock:
                 self._file_id_cache[cache_key] = new_fid
-            _patch_stream(new_fid)
             return new_fid
 
 
@@ -610,6 +628,28 @@ def _check_triton_conv1d_ok() -> bool:
         return False
 
 
+def _check_triton_mamba2_ok() -> bool:
+    """Fast subprocess check for Celeris pure-Triton Mamba2 chunk scan readiness (zero parent CUDA memory)."""
+    if importlib.util.find_spec("triton") is None:
+        return False
+    try:
+        chk = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available as _tm\n"
+                "print('1' if _tm() else '0')\n",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        return chk.returncode == 0 and (chk.stdout or "").strip().endswith("1")
+    except Exception:
+        return False
+
+
 def _probe_triton_cache_env_tag() -> str | None:
     """Compute compact Triton cache env tag `<sm>_pt<torch_mm>_tr<triton_ver>` with zero parent CUDA memory."""
     sm_tag = ""
@@ -770,7 +810,7 @@ def _save_triton_cache(
     work_root: Path,
     meta: dict[str, Any] | None,
     *,
-    max_bytes: int = 64 * 1024 * 1024,
+    max_bytes: int = 256 * 1024 * 1024,
 ) -> bool:
     """Persist updated `TRITON_CACHE_DIR` back to Drive if new kernels compiled and archive <= `max_bytes`."""
     if not meta:
@@ -879,6 +919,7 @@ def install_runtime_deps(
         for p in edit_pkgs:
             cmd_e.extend(["-e", str(p)])
         subprocess.run(cmd_e, check=True)
+        importlib.invalidate_caches()
 
     merged_pkgs: list[str] = [str(p).strip() for p in pip_pkgs if str(p).strip()]
     proj_dir = work_root / project
@@ -895,6 +936,7 @@ def install_runtime_deps(
     missing_pip = [p for p in merged_pkgs if not _is_pip_pkg_installed(p)]
     if missing_pip:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_pip], check=True)
+        importlib.invalidate_caches()
 
     force_cc1d = os.environ.get("VR_FORCE_CAUSAL_CONV1D", "0").strip() == "1"
     triton_conv1d_ok = False if force_cc1d else _check_triton_conv1d_ok()
@@ -902,6 +944,7 @@ def install_runtime_deps(
         print("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe", flush=True)
     else:
         _try_fast_causal_conv1d_wheel(drive, project, work_root)
+        importlib.invalidate_caches()
 
     bin_targets: list[tuple[str, str]] = [("flashinfer", "flashinfer-python")]
     if not triton_conv1d_ok:
@@ -912,14 +955,15 @@ def install_runtime_deps(
                 [sys.executable, "-m", "pip", "install", "-q", "--only-binary=:all:", bin_pkg],
                 check=False,
             )
+    importlib.invalidate_caches()
 
     if triton_conv1d_ok:
-        importlib.invalidate_caches()
         st = {
             k: ("ok" if importlib.util.find_spec(k) else "skip")
-            for k in ("fla", "liger_kernel", "causal_conv1d", "flashinfer")
+            for k in ("fla", "liger_kernel", "causal_conv1d", "mamba_ssm", "flashinfer")
         }
         st["triton_conv1d"] = "ok"
+        st["triton_mamba2"] = "ok" if _check_triton_mamba2_ok() else "skip"
         print("[Accel]", st, flush=True)
     else:
         accel_chk = subprocess.run(
@@ -927,12 +971,17 @@ def install_runtime_deps(
                 sys.executable,
                 "-c",
                 "import importlib.util as u\n"
-                "st = {k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'flashinfer')}\n"
+                "st = {k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'mamba_ssm', 'flashinfer')}\n"
                 "try:\n"
                 "    from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
                 "    st['triton_conv1d'] = 'ok' if _tc() else 'skip'\n"
                 "except Exception:\n"
                 "    st['triton_conv1d'] = 'skip'\n"
+                "try:\n"
+                "    from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available as _tm\n"
+                "    st['triton_mamba2'] = 'ok' if _tm() else 'skip'\n"
+                "except Exception:\n"
+                "    st['triton_mamba2'] = 'skip'\n"
                 "print('[Accel]', st)\n",
             ],
             capture_output=True,
@@ -1045,6 +1094,17 @@ def resume_from_drive(
     skip_exts = tuple(str(x).lower() for x in skip_resume_exts)
     skip_names = set(str(x) for x in skip_resume_names)
 
+    def _parse_drive_mtime(raw_ts: Any) -> float | None:
+        if not raw_ts:
+            return None
+        try:
+            s = str(raw_ts).strip()
+            if s.endswith("Z"):
+                s = s[:-1] + "+00:00"
+            return datetime.fromisoformat(s).timestamp()
+        except Exception:
+            return None
+
     def _should_skip(rel_posix: str, rf: dict[str, Any]) -> bool:
         name = str(rf["name"])
         low = name.lower()
@@ -1057,10 +1117,18 @@ def resume_from_drive(
         if dst.is_file() and rsize is not None:
             st = dst.stat()
             lsize = st.st_size
-            # Never overwrite an up-to-date file OR a strictly larger local partial checkpoint!
-            if lsize == rsize or (name.endswith(".partial.jsonl") and lsize > rsize):
+            # Up-to-date identical size: skip download and mark already synced
+            if lsize == rsize:
                 uploaded_sig[rel_posix] = (st.st_mtime_ns, st.st_size)
                 return True
+            # Never overwrite a strictly larger local partial checkpoint (leave dirty so DriveSync pushes it!)
+            if name.endswith(".partial.jsonl") and lsize > rsize:
+                return True
+            # Never overwrite a strictly larger OR strictly newer local .json / .jsonl with an older Drive copy!
+            if name.endswith((".json", ".jsonl")):
+                rmtime = _parse_drive_mtime(rf.get("modifiedTime"))
+                if lsize > rsize or (rmtime is not None and st.st_mtime > rmtime + 1.0):
+                    return True
         return False
 
     to_download = [(rel, rf) for rel, rf in remote_entries if not _should_skip(rel, rf)]
@@ -1247,13 +1315,8 @@ def run_colab_launcher(
     )
     triton_cache_meta: dict[str, Any] | None = None
     early_pf: tuple[threading.Thread, threading.Event] | None = None
-    if early_prefetch_model:
-        early_pf = _start_early_model_prefetch(model_id)
 
     try:
-        if want_triton_sync and importlib.util.find_spec("triton") is not None:
-            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
-
         install_runtime_deps(
             work_root=wroot,
             drive=drive,
@@ -1262,10 +1325,12 @@ def run_colab_launcher(
             extra_setup_py=extra_setup_py,
         )
 
-        if early_prefetch_model and early_pf is None:
+        # Start early background model prefetch strictly AFTER `install_runtime_deps` (zero pip race),
+        # overlapping with Triton cache restore, AST preflight, and Drive checkpoint resume.
+        if early_prefetch_model:
             importlib.invalidate_caches()
             early_pf = _start_early_model_prefetch(model_id)
-        if want_triton_sync and triton_cache_meta is None:
+        if want_triton_sync and importlib.util.find_spec("triton") is not None:
             triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
 
         preflight_check_imports(wroot / proj)
@@ -1285,6 +1350,16 @@ def run_colab_launcher(
             pf_cancel.set()
             pf_thr.join(timeout=5.0)
         raise
+
+    # Await / cancel early prefetch cleanly BEFORE spawning child process so parent and child
+    # never contend on HuggingFace cache `.lock` files!
+    if early_pf is not None:
+        pf_thr, pf_cancel = early_pf
+        pf_thr.join(timeout=2.0)
+        if pf_thr.is_alive():
+            pf_cancel.set()
+            pf_thr.join(timeout=10.0)
+        early_pf = None
 
     syncer = DriveSyncThread(
         drive,

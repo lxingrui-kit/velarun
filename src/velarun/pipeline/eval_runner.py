@@ -493,8 +493,9 @@ def run_resumable_eval(
         if should_hb:
             _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
 
-    # Expose batch emit helper on callback without altering 2-arg `run_fn(pending, emit_record)` signature
+    # Expose batch emit helper & resumed done_map snapshot on callback without altering 2-arg `run_fn` signature
     _emit_record.emit_batch = _emit_batch  # type: ignore[attr-defined]
+    _emit_record.resumed_records = dict(done_map)  # type: ignore[attr-defined]
 
     hb: PartialHeartbeatThread | None = None
     if partial_heartbeat and item_resume and pending_items:
@@ -629,6 +630,9 @@ def run_celeris_resumable_eval(
     deadline_hit = {"stop": False}
 
     def _run_pending(pending_items: list[Any], emit_record: Callable[[dict[str, Any]], None]) -> None:
+        resumed_map = getattr(emit_record, "resumed_records", None)
+        if isinstance(resumed_map, dict) and resumed_map:
+            nogo_records.update(resumed_map)
         ctl = batch_ctl
         if ctl is None:
             ctl = EvalBatchClient(

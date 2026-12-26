@@ -138,104 +138,323 @@ def load_raw_config_json(
     raise RuntimeError("Failed to fetch config.json: " + " ; ".join(errs[:4]))
 
 
-def detect_missing_fast_kernels(raw_cfg: dict[str, Any]) -> list[str]:
-    """Detect missing CUDA/Triton kernel packages required by hybrid linear-attention / SSM architectures."""
-    if not isinstance(raw_cfg, dict):
-        return []
-    mt = str(raw_cfg.get("model_type") or "").lower()
-    text_cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else {}
-    lt_raw = raw_cfg.get("layer_types") or text_cfg.get("layer_types") or []
-    lt = [str(x).lower() for x in lt_raw] if isinstance(lt_raw, list) else []
-
-    needs_fla_no_conv = mt in (
-        "rwkv7",
-        "rwkv6",
-        "rwkv",
-        "retnet",
-        "hgrn",
-        "hgrn2",
-    )
-    needs_fla = any(t in ("linear_attention", "gated_delta", "deltanet") for t in lt) or mt in (
-        "qwen3_5",
-        "qwen3_5_text",
-        "qwen3_next",
-        "gla",
-        "delta_net",
-        "gated_deltanet",
-    )
-    needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
-
-    missing: list[str] = []
-    if needs_fla_no_conv:
-        if importlib.util.find_spec("fla") is None:
-            missing.append("flash-linear-attention")
-    elif needs_fla:
-        if importlib.util.find_spec("fla") is None:
-            missing.append("flash-linear-attention")
-        if importlib.util.find_spec("causal_conv1d") is None:
-            missing.append("causal-conv1d")
-    elif needs_mamba:
-        if importlib.util.find_spec("mamba_ssm") is None:
-            missing.append("mamba-ssm")
-        if importlib.util.find_spec("causal_conv1d") is None:
-            missing.append("causal-conv1d")
-    return missing
-
-
-_FLA_REGISTERED_MODEL_TYPES = frozenset({
-    "rwkv7",
-    "rwkv6",
-    "gla",
-    "delta_net",
-    "gated_deltanet",
-    "hgrn",
-    "hgrn2",
-    "retnet",
-    "abc",
-    "gsa",
-    "nsa",
-    "pa",
-    "forgetting_transformer",
+_NON_FLA_KERNEL_TYPES = frozenset({
+    "transformer",
+    "bitnet",
+    "mamba",
+    "mamba2",
+    "mamba3",
+    "log_linear_mamba2",
+    "samba",
 })
+_FLA_LAYER_TOKENS = ("linear", "delta", "gla", "kda", "rwkv", "hgrn", "retnet")
+_FLA_MODEL_FALLBACK_TOKENS = ("qwen3_5", "qwen3_next", "delta", "gla", "kda", "rwkv", "hgrn", "retnet")
+_MAMBA_MODEL_TOKENS = ("mamba", "jamba", "zamba", "bamba", "samba", "granitemoehybrid")
+_MAMBA2_MODEL_TOKENS = ("mamba2", "granitemoehybrid", "bamba", "zamba2")
 
 
-def _maybe_register_fla_model_type(model_type: str) -> None:
-    """Import `fla` when probing an FLA-registered architecture (`rwkv7`, `gla`, etc.) with `auto_map=None`."""
-    mt = str(model_type or "").strip().lower()
-    if mt in _FLA_REGISTERED_MODEL_TYPES and importlib.util.find_spec("fla") is not None:
+def _cuda_alloc_bytes() -> int:
+    try:
+        import sys as _sys
+
+        torch_mod = _sys.modules.get("torch")
+        if torch_mod is not None and torch_mod.cuda.is_available() and torch_mod.cuda.is_initialized():
+            return int(torch_mod.cuda.memory_allocated())
+    except Exception:
+        pass
+    return 0
+
+
+def _cleanup_probe_cuda_workspaces(prev_alloc: int) -> None:
+    if prev_alloc != 0:
+        return
+    if _cuda_alloc_bytes() > 0:
         try:
-            importlib.import_module("fla")
+            from velarun.worker.torch_guard import clear_cuda
+
+            clear_cuda(release_workspaces=True)
         except Exception:
             pass
 
 
+def _has_triton_conv1d() -> bool:
+    prev_alloc = _cuda_alloc_bytes()
+    try:
+        from celeris.triton_conv1d import triton_causal_conv1d_available  # type: ignore[import-not-found]
+
+        return bool(triton_causal_conv1d_available())
+    except Exception:
+        return False
+    finally:
+        _cleanup_probe_cuda_workspaces(prev_alloc)
+
+
+def _has_triton_mamba2_chunk() -> bool:
+    prev_alloc = _cuda_alloc_bytes()
+    try:
+        from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available  # type: ignore[import-not-found]
+
+        return bool(triton_mamba2_chunk_scan_available())
+    except Exception:
+        return False
+    finally:
+        _cleanup_probe_cuda_workspaces(prev_alloc)
+
+
+def _cfg_get_explicit_bool(raw_cfg: dict[str, Any], text_cfg: dict[str, Any], keys: tuple[str, ...]) -> bool | None:
+    for k in keys:
+        for src in (raw_cfg, text_cfg):
+            if k in src and src[k] is not None:
+                return bool(src[k])
+    return None
+
+
+def _cfg_has_positive_num(raw_cfg: dict[str, Any], text_cfg: dict[str, Any], keys: tuple[str, ...]) -> bool:
+    for k in keys:
+        for src in (raw_cfg, text_cfg):
+            val = src.get(k)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                return True
+    return False
+
+
+def register_fla_if_needed(model_type: str) -> bool:
+    """Dynamically import `fla` whenever `model_type` is not built into `transformers.CONFIG_MAPPING_NAMES`.
+
+    Registers all 43+ FLA linear-attention / RNN architectures dynamically with zero hardcoded lists.
+    Returns True if `fla` was successfully imported for this non-native `model_type`.
+    """
+    mt = str(model_type or "").strip()
+    if not mt:
+        return False
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES  # type: ignore[import-not-found]
+
+        if mt in CONFIG_MAPPING_NAMES:
+            return False
+    except Exception:
+        pass
+    if importlib.util.find_spec("fla") is None:
+        return False
+    try:
+        importlib.import_module("fla")
+        return True
+    except Exception:
+        return False
+
+
+def _is_fla_registered_model_type(mt: str) -> bool:
+    if not mt or mt in _NON_FLA_KERNEL_TYPES:
+        return False
+    try:
+        from transformers.models.auto.configuration_auto import CONFIG_MAPPING  # type: ignore[import-not-found]
+
+        extra = getattr(CONFIG_MAPPING, "_extra_content", None) or {}
+        cfg_cls = extra.get(mt)
+        if cfg_cls is not None and str(getattr(cfg_cls, "__module__", "")).startswith("fla."):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def detect_missing_fast_kernels(raw_cfg: dict[str, Any]) -> list[str]:
+    """Config-driven detection of missing CUDA/Triton fast kernel packages for hybrid/SSM/FLA architectures."""
+    if not isinstance(raw_cfg, dict):
+        return []
+    mt = str(raw_cfg.get("model_type") or "").strip().lower()
+    text_cfg = raw_cfg.get("text_config") if isinstance(raw_cfg.get("text_config"), dict) else {}
+    text_mt = str(text_cfg.get("model_type") or "").strip().lower()
+
+    # Read BOTH `layer_types` AND `layers_block_type` from top-level and `text_config`
+    lt: list[str] = []
+    for src in (raw_cfg, text_cfg):
+        for key in ("layer_types", "layers_block_type"):
+            vals = src.get(key)
+            if isinstance(vals, list):
+                lt.extend(str(x).lower() for x in vals)
+
+    # Dynamically register FLA architectures if non-native and `fla` is importable
+    for cand_mt in (mt, text_mt):
+        if cand_mt:
+            register_fla_if_needed(cand_mt)
+
+    # 1) Short causal conv1d requirement (100% config-driven)
+    explicit_conv = _cfg_get_explicit_bool(raw_cfg, text_cfg, ("use_short_conv", "use_conv"))
+    if explicit_conv is not None:
+        needs_conv = explicit_conv
+    else:
+        needs_conv = _cfg_has_positive_num(
+            raw_cfg,
+            text_cfg,
+            ("linear_conv_kernel_dim", "conv_kernel", "d_conv", "mamba_d_conv", "conv_size"),
+        )
+
+    # 2) Mamba / SSM requirement (independent check)
+    needs_mamba = (
+        any(("mamba" in t or "ssm" in t) for t in lt)
+        or _cfg_has_positive_num(raw_cfg, text_cfg, ("mamba_n_heads", "mamba_d_state", "ssm_state_size"))
+        or any(tok in mt or tok in text_mt for tok in _MAMBA_MODEL_TOKENS)
+    )
+    is_mamba2 = (
+        any(tok in mt or tok in text_mt for tok in _MAMBA2_MODEL_TOKENS)
+        or _cfg_has_positive_num(raw_cfg, text_cfg, ("mamba_n_heads", "n_groups", "mamba_n_groups"))
+    )
+
+    # 3) FLA linear-attention / delta / RWKV / GLA / KDA requirement (independent — NOT mutually exclusive!)
+    needs_fla = (
+        _is_fla_registered_model_type(mt)
+        or _is_fla_registered_model_type(text_mt)
+        or any(any(tok in t for tok in _FLA_LAYER_TOKENS) for t in lt)
+        or _cfg_has_positive_num(raw_cfg, text_cfg, ("linear_num_value_heads", "linear_key_head_dim"))
+        or (
+            mt not in _NON_FLA_KERNEL_TYPES
+            and text_mt not in _NON_FLA_KERNEL_TYPES
+            and any(tok in mt or tok in text_mt for tok in _FLA_MODEL_FALLBACK_TOKENS)
+        )
+    )
+
+    missing: list[str] = []
+    if needs_fla and importlib.util.find_spec("fla") is None:
+        missing.append("flash-linear-attention")
+    if needs_mamba:
+        has_mamba_fast = (importlib.util.find_spec("mamba_ssm") is not None) or (
+            is_mamba2 and _has_triton_mamba2_chunk()
+        )
+        if not has_mamba_fast:
+            missing.append("mamba-ssm")
+    if needs_conv:
+        has_conv_fast = (importlib.util.find_spec("causal_conv1d") is not None) or _has_triton_conv1d()
+        if not has_conv_fast:
+            missing.append("causal-conv1d")
+    return missing
+
+
+def _maybe_register_fla_model_type(model_type: str) -> None:
+    """Backwards-compatible alias delegating to dynamic `register_fla_if_needed`."""
+    register_fla_if_needed(model_type)
+
+
 def _is_native_supported(model_type: str, architectures: list[str]) -> bool:
-    from transformers.models.auto.configuration_auto import CONFIG_MAPPING_NAMES  # type: ignore[import-not-found]
-    from transformers.models.auto.modeling_auto import MODEL_FOR_CAUSAL_LM_MAPPING_NAMES  # type: ignore[import-not-found]
+    from transformers import AutoModelForCausalLM  # type: ignore[import-not-found]
+    from transformers.models.auto.configuration_auto import (  # type: ignore[import-not-found]
+        CONFIG_MAPPING,
+        CONFIG_MAPPING_NAMES,
+    )
+    from transformers.models.auto.modeling_auto import (  # type: ignore[import-not-found]
+        MODEL_FOR_CAUSAL_LM_MAPPING_NAMES,
+    )
 
     mt = str(model_type or "").strip()
     if mt in CONFIG_MAPPING_NAMES and mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
         return True
+    cfg_extra = getattr(CONFIG_MAPPING, "_extra_content", None) or {}
+    lm_extra = getattr(getattr(AutoModelForCausalLM, "_model_mapping", None), "_extra_content", None) or {}
+    if mt and mt in cfg_extra:
+        cfg_cls = cfg_extra[mt]
+        if cfg_cls in lm_extra or mt in MODEL_FOR_CAUSAL_LM_MAPPING_NAMES:
+            return True
     known_arch = set(MODEL_FOR_CAUSAL_LM_MAPPING_NAMES.values())
+    for cls_or_name in lm_extra.values():
+        if isinstance(cls_or_name, str):
+            known_arch.add(cls_or_name)
+        elif cls_or_name is not None:
+            nm = getattr(cls_or_name, "__name__", "")
+            if nm:
+                known_arch.add(nm)
     return any(str(a) in known_arch for a in architectures)
 
 
-def _meta_shrink_config(cfg: Any) -> Any:
-    """Clone a HF config with <=2 layers so `meta`-device instantiation finishes in milliseconds."""
-    tiny = copy.deepcopy(cfg)
-    n_layers = getattr(tiny, "num_hidden_layers", None)
-    if isinstance(n_layers, int) and n_layers > 2:
-        tiny.num_hidden_layers = 2
-        layer_types = getattr(tiny, "layer_types", None)
-        if isinstance(layer_types, list) and len(layer_types) > 2:
-            tiny.layer_types = layer_types[:2]
-    fk = getattr(tiny, "first_k_dense_replace", None)
-    if isinstance(fk, int) and isinstance(getattr(tiny, "num_hidden_layers", None), int):
-        tiny.first_k_dense_replace = min(fk, max(0, tiny.num_hidden_layers - 1))
+def _slice_representative_layer_types(seq: list[Any], max_layers: int = 3) -> list[Any]:
+    """Slice layer type list to `<= max_layers` while keeping >=1 representative of each unique layer type."""
+    if len(seq) <= 2:
+        return list(seq)
+    picked: list[Any] = []
+    seen: set[Any] = set()
+    for item in seq:
+        if item not in seen:
+            seen.add(item)
+            picked.append(item)
+            if len(picked) >= max_layers:
+                break
+    if len(picked) < 2 and len(seq) >= 2:
+        picked.append(seq[1])
+    return picked[:max_layers]
+
+
+def _shrink_single_config(sub: Any, *, max_layers: int = 3) -> None:
+    if sub is None:
+        return
+    target_n: int | None = None
+    for attr in ("layer_types", "layers_block_type"):
+        seq = getattr(sub, attr, None)
+        if isinstance(seq, list) and len(seq) > 2:
+            sliced = _slice_representative_layer_types(seq, max_layers=max_layers)
+            setattr(sub, attr, sliced)
+            target_n = len(sliced) if target_n is None else max(target_n, len(sliced))
+
+    for n_attr in ("num_hidden_layers", "num_layers", "depth"):
+        n_val = getattr(sub, n_attr, None)
+        if isinstance(n_val, int) and n_val > 2:
+            eff_n = min(n_val, target_n if target_n is not None else 2)
+            setattr(sub, n_attr, eff_n)
+            if target_n is None:
+                target_n = eff_n
+
+    if target_n is None:
+        n_hl = getattr(sub, "num_hidden_layers", None)
+        if isinstance(n_hl, int):
+            target_n = n_hl
+
+    if isinstance(target_n, int) and target_n > 0:
+        for attr in ("layer_types", "layers_block_type"):
+            seq = getattr(sub, attr, None)
+            if isinstance(seq, list) and len(seq) > target_n:
+                setattr(sub, attr, seq[:target_n])
+
+        fk = getattr(sub, "first_k_dense_replace", None)
+        if isinstance(fk, int):
+            sub.first_k_dense_replace = min(fk, max(0, target_n - 1))
+
+        # Clamp FLA hybrid `attn["layers"]` (list or dict) to valid layer indices `< target_n`
+        attn = getattr(sub, "attn", None)
+        if isinstance(attn, dict) and "layers" in attn:
+            raw_layers = attn.get("layers")
+            if isinstance(raw_layers, list):
+                valid_list = sorted({int(i) for i in raw_layers if isinstance(i, int) and 0 <= i < target_n})
+                if not valid_list and raw_layers:
+                    valid_list = [target_n - 1]
+                attn["layers"] = valid_list
+            elif isinstance(raw_layers, dict):
+                valid_dict: dict[Any, Any] = {}
+                first_item: tuple[Any, Any] | None = None
+                for k, v in raw_layers.items():
+                    if first_item is None:
+                        first_item = (k, v)
+                    if isinstance(k, int) and 0 <= k < target_n:
+                        valid_dict[k] = v
+                    elif isinstance(k, str) and k.isdigit() and 0 <= int(k) < target_n:
+                        valid_dict[k] = v
+                if not valid_dict and first_item is not None:
+                    k0, v0 = first_item
+                    clamped_k = str(target_n - 1) if isinstance(k0, str) else (target_n - 1)
+                    valid_dict[clamped_k] = v0
+                attn["layers"] = valid_dict
+
     for attr in ("n_routed_experts", "num_local_experts", "num_experts_per_tok"):
-        val = getattr(tiny, attr, None)
+        val = getattr(sub, attr, None)
         if isinstance(val, int) and val > 2:
-            setattr(tiny, attr, 2)
+            setattr(sub, attr, 2)
+
+
+def _meta_shrink_config(cfg: Any) -> Any:
+    """Clone a HF config with <=3 representative layers (descending into text_config/vision_config)."""
+    tiny = copy.deepcopy(cfg)
+    _shrink_single_config(tiny, max_layers=3)
+    for sub_attr in ("text_config", "vision_config"):
+        sub_cfg = getattr(tiny, sub_attr, None)
+        if sub_cfg is not None and sub_cfg is not tiny:
+            _shrink_single_config(sub_cfg, max_layers=3)
     return tiny
 
 
@@ -260,6 +479,7 @@ def _probe_config_and_model(
     check_meta_init: bool,
     post_init_check: PostInitCheck | None,
 ) -> tuple[bool, str, bool | None, str]:
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     import torch  # type: ignore[import-not-found]
     from transformers import AutoConfig, AutoModelForCausalLM  # type: ignore[import-not-found]
 
@@ -319,6 +539,7 @@ def check_model_config(
     endpoints: list[str | None] | None = None,
 ) -> ModelPreflightResult:
     """Verify `config.json` + AutoConfig + 2-layer meta CausalLM (+ optional custom hook) with 0 weight downloads."""
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     try:
         import transformers  # type: ignore[import-not-found]
 

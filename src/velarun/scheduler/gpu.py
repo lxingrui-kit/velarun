@@ -806,6 +806,12 @@ class EvalBatchController:
                     self.max_bs = self._sched_max_bs
                     self.oom_count = 0
                     self.solo_ooms = 0
+                    self.oom_phase = ""
+                    self.oom_lanes = 1
+                    self.oom_free_gb = 0.0
+                    self.peak_active_tokens = 0
+                    self.last_spd_s = None
+                    self.last_ctrl_alert = ""
                     self.min_vram_gb = 0.0
                     self.torch_reserved_gb = 0.0
                     self.torch_allocated_gb = 0.0
@@ -890,7 +896,7 @@ class EvalBatchController:
                     self.pending_target is not None
                     and ack_seq >= self.pending_seq
                     and self._pending_is_downshift
-                    and active != self.pending_target
+                    and active > self.pending_target
                 ):
                     msg = (
                         f"[ALERT][CTRL_IGNORED_DOWNSHIFT] job={self.job_name} "

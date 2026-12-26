@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.2.2"
+__version__ = "0.3.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -100,10 +100,13 @@ from velarun.preflight import (
     ModelPreflightResult,
     check_model_config,
     check_models,
+    detect_missing_fast_kernels,
     load_raw_config_json,
+    register_fla_if_needed,
 )
 from velarun.profiler import (
     AutoProfSampler,
+    begin_segment,
     build_perf_tickets,
     detect_profile_anomalies,
     record_counter,
@@ -171,6 +174,8 @@ from velarun.worker import (
     VelarunBypassError,
     atomic_write_json,
     atomic_write_text,
+    batched_gram_svdvals,
+    batched_top_r_left_singular,
     check_session_deadline,
     clear_cuda,
     collect_eos_ids,
@@ -181,6 +186,7 @@ from velarun.worker import (
     is_nogo_triggered,
     left_pad_encode,
     left_pad_token_ids,
+    load_causal_lm_safe,
     load_frozen_base_model,
     load_with_native_preferred,
     nogo_signal_path,
@@ -191,6 +197,7 @@ from velarun.worker import (
     probe_cuda_flash_attn,
     publish_artifact,
     read_nogo_signal,
+    reset_sdpa_guard_state,
     resolve_auto_batch_size,
     signal_nogo,
     strip_think_block,
@@ -274,6 +281,9 @@ __all__ = [
     "VelarunBypassError",
     "Versus",
     "append_partial_records",
+    "batched_gram_svdvals",
+    "batched_top_r_left_singular",
+    "begin_segment",
     "build_perf_tickets",
     "check_model_config",
     "check_models",
@@ -284,6 +294,7 @@ __all__ = [
     "cpu_single_core_bench",
     "cpu_single_core_info",
     "default_vram",
+    "detect_missing_fast_kernels",
     "detect_profile_anomalies",
     "eval_rung_eff",
     "evaluate_gates",
@@ -299,6 +310,7 @@ __all__ = [
     "lint_paths",
     "lint_source",
     "livelog",
+    "load_causal_lm_safe",
     "load_partial_records",
     "load_plugin",
     "load_raw_config_json",
@@ -323,8 +335,10 @@ __all__ = [
     "record_counter",
     "record_metric",
     "refuse_local",
+    "register_fla_if_needed",
     "render_perf_ticket_md",
     "reset_console_color",
+    "reset_sdpa_guard_state",
     "run_batch",
     "run_celeris_resumable_eval",
     "run_resumable_eval",

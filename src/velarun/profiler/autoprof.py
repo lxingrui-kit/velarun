@@ -15,6 +15,7 @@ from collections import Counter, deque
 from datetime import datetime, timezone
 import glob
 import json
+import linecache
 import os
 from pathlib import Path
 import re
@@ -81,6 +82,42 @@ def _atomic_write_text(path: str, text: str) -> None:
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
     os.replace(tmp, path)
+
+
+_ALL_BUCKETS = (
+    "torch_ops",
+    "cusolver_linalg",
+    "cuda_host_sync",
+    "numpy_cpu",
+    "pure_python",
+    "cpu_ser",
+    "io_wait",
+)
+
+_CUSOLVER_LINE_RE = re.compile(
+    r"(?:torch\.)?linalg\.(?:svd|svdvals|eigh|eigvalsh|qr|pinv|lstsq)\b|\btorch\.svd\b|\.(?:svdvals|eigvalsh|eigh|pinv|lstsq)\s*\("
+)
+_CUDA_SYNC_LINE_RE = re.compile(
+    r"\.item\s*\(|\.tolist\s*\(|\.cpu\s*\(|\.numpy\s*\(|cuda\.synchronize\s*\("
+)
+_TORCH_CEXT_LINE_RE = re.compile(r"\b(?:torch|F)\.[A-Za-z_][A-Za-z0-9_]*")
+
+
+def _classify_source_line(filename: str, lineno: int) -> str:
+    """Attribute C-extension leaf calls on project frames to cuSOLVER / host-sync / torch_ops."""
+    if not filename or filename.startswith("<") or lineno <= 0:
+        return "pure_python"
+    line = linecache.getline(filename, lineno)
+    if not line:
+        return "pure_python"
+    code_part = line.split("#", 1)[0]
+    if _CUSOLVER_LINE_RE.search(code_part):
+        return "cusolver_linalg"
+    if _CUDA_SYNC_LINE_RE.search(code_part):
+        return "cuda_host_sync"
+    if _TORCH_CEXT_LINE_RE.search(code_part):
+        return "torch_ops"
+    return "pure_python"
 
 
 def _classify_external_bucket(filename: str, func_name: str, mod_name: str) -> str:
@@ -181,6 +218,48 @@ def detect_profile_anomalies(
             })
 
     if is_gpu:
+        cusolver_pct = float(buckets_pct.get("cusolver_linalg", 0.0))
+        cusolver_est_s = elapsed_s * cusolver_pct / 100.0
+        if cusolver_pct >= 20.0 and cusolver_est_s >= max(15.0, min_elapsed_s * 0.5):
+            cusolver_cand = next(
+                (f for f in top_funcs if str(f.get("via") or "") == "cusolver_linalg"),
+                top_funcs[0] if top_funcs else None,
+            )
+            culprit = _short_func_label(str(cusolver_cand.get("hot_line") or cusolver_cand.get("func") or "unknown")) if cusolver_cand else "unknown"
+            anomalies.append({
+                "kind": "CUSOLVER_LINALG_STALL",
+                "severity": "WARN",
+                "target": culprit,
+                "pct": round(cusolver_pct, 1),
+                "est_s": round(cusolver_est_s, 1),
+                "via": "cusolver_linalg",
+                "summary": (
+                    f"GPU job spent {cusolver_pct:.0f}% (~{cusolver_est_s / 60.0:.1f}m) in small-batch cuSOLVER linalg "
+                    f"({culprit}); switch to `velarun.worker.linalg.batched_gram_svdvals`"
+                ),
+            })
+
+        sync_pct = float(buckets_pct.get("cuda_host_sync", 0.0))
+        sync_est_s = elapsed_s * sync_pct / 100.0
+        if sync_pct >= 25.0 and sync_est_s >= max(20.0, min_elapsed_s * 0.5):
+            sync_cand = next(
+                (f for f in top_funcs if str(f.get("via") or "") == "cuda_host_sync"),
+                top_funcs[0] if top_funcs else None,
+            )
+            culprit = _short_func_label(str(sync_cand.get("hot_line") or sync_cand.get("func") or "unknown")) if sync_cand else "unknown"
+            anomalies.append({
+                "kind": "CUDA_HOST_SYNC",
+                "severity": "WARN",
+                "target": culprit,
+                "pct": round(sync_pct, 1),
+                "est_s": round(sync_est_s, 1),
+                "via": "cuda_host_sync",
+                "summary": (
+                    f"GPU job spent {sync_pct:.0f}% (~{sync_est_s / 60.0:.1f}m) blocked on CUDA host syncs "
+                    f"(.item()/.tolist()/.cpu()/synchronize at {culprit})"
+                ),
+            })
+
         cpu_non_torch = (
             float(buckets_pct.get("pure_python", 0.0))
             + float(buckets_pct.get("numpy_cpu", 0.0))
@@ -227,11 +306,12 @@ def detect_profile_anomalies(
 _SLOW_KERNEL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"flash[-_]linear[-_]attention|\bfla\b.*not installed", re.IGNORECASE), "flash-linear-attention"),
     (re.compile(r"causal[-_]conv1d.*not installed|install\s+`?causal[-_]conv1d`?", re.IGNORECASE), "causal-conv1d"),
-    (re.compile(r"mamba[-_]ssm.*not installed|install\s+`?mamba[-_]ssm`?", re.IGNORECASE), "mamba-ssm"),
+    (re.compile(r"mamba[-_]ssm.*not installed|install\s+`?mamba[-_]ssm`?|mamba_chunk_scan_combined", re.IGNORECASE), "mamba-ssm"),
     (re.compile(r"flash[-_]attn.*not installed|install\s+`?flash[-_]attn`?", re.IGNORECASE), "flash-attn"),
 )
 _REF_FALLBACK_RE = re.compile(
-    r"falling back to its reference pytorch implementation|reference pytorch implementation because",
+    r"falling back to its reference pytorch implementation|reference pytorch implementation because"
+    r"|the fast path is not available|falling back to slow|mamba_chunk_scan_combined",
     re.IGNORECASE,
 )
 _LOG_OOM_ROLLBACK_RE = re.compile(
@@ -375,13 +455,14 @@ _CELERIS_ADDITIVE_COUNTERS = frozenset({
     "hybrid_prefix_hits",
 })
 _CELERIS_LIST_FIELDS = ("downgrades", "alerts", "missing_fast_kernels")
+_GRAPH_MODE_RANK = {"eager": 0, "piecewise": 1, "full": 2}
 
 
 def _merge_celeris_metrics(prev: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
     """Accumulate multi-call Celeris telemetry counters instead of clobbering earlier arms/tasks."""
     merged = dict(prev)
     for k, v in new.items():
-        if k in _CELERIS_ADDITIVE_COUNTERS or k in _CELERIS_LIST_FIELDS or k == "calls":
+        if k in _CELERIS_ADDITIVE_COUNTERS or k in _CELERIS_LIST_FIELDS or k in ("calls", "active_mode", "requested_mode"):
             continue
         if k == "max_active_tokens":
             try:
@@ -392,6 +473,24 @@ def _merge_celeris_metrics(prev: dict[str, Any], new: dict[str, Any]) -> dict[st
             merged[k] = bool(prev.get(k)) or bool(v)
         else:
             merged[k] = v
+    # Preserve worst-case `active_mode` (`eager` < `piecewise` < `full`), never last-call-wins!
+    prev_am = str(prev.get("active_mode") or "").strip().lower()
+    new_am = str(new.get("active_mode") or "").strip().lower()
+    if prev_am in _GRAPH_MODE_RANK and new_am in _GRAPH_MODE_RANK:
+        merged["active_mode"] = prev_am if _GRAPH_MODE_RANK[prev_am] <= _GRAPH_MODE_RANK[new_am] else new_am
+    elif new_am:
+        merged["active_mode"] = new_am
+    elif prev_am:
+        merged["active_mode"] = prev_am
+    # Preserve highest requested graph mode (`full` > `piecewise` > `eager`) so prior downgrades are never masked
+    prev_rm = str(prev.get("requested_mode") or "").strip().lower()
+    new_rm = str(new.get("requested_mode") or "").strip().lower()
+    if prev_rm in _GRAPH_MODE_RANK and new_rm in _GRAPH_MODE_RANK:
+        merged["requested_mode"] = prev_rm if _GRAPH_MODE_RANK[prev_rm] >= _GRAPH_MODE_RANK[new_rm] else new_rm
+    elif new_rm:
+        merged["requested_mode"] = new_rm
+    elif prev_rm:
+        merged["requested_mode"] = prev_rm
     for k in _CELERIS_ADDITIVE_COUNTERS:
         if k in prev or k in new:
             try:
@@ -463,6 +562,7 @@ class AutoProfSampler:
         self._metrics: dict[str, Any] = {}
         self._path_cache: dict[str, str | None] = {}
         self._code_cache: dict[Any, tuple[str | None, str]] = {}
+        self._line_bucket_cache: dict[tuple[str, int], str] = {}
         self._gpu_vram_gb: list[float] = []
         self._gpu_util_pct: list[float] = []
         self._gpu_mem_util_pct: list[float] = []
@@ -471,8 +571,54 @@ class AutoProfSampler:
         self._recent_buckets: deque[tuple[float, str, str]] = deque(maxlen=2000)
         self._recent_gpu_util: deque[tuple[float, float]] = deque(maxlen=120)
         self._py_overhead_alert_ts: float = 0.0
+        self._cusolver_alert_ts: float = 0.0
+        self._cuda_sync_alert_ts: float = 0.0
         self._py_overhead_alert_cooldown_s: float = 180.0
+        self._current_segment: str | None = None
+        self._segment_t0: float = 0.0
+        self._segment_samples: int = 0
+        self._segment_buckets: Counter[str] = Counter()
+        self._segment_self_func: Counter[str] = Counter()
+        self._segments: list[dict[str, Any]] = []
         self.alerts_emitted: list[str] = []
+
+    def _finalize_current_segment_locked(self, now: float) -> dict[str, Any] | None:
+        if self._current_segment is None:
+            return None
+        el = round(max(0.0, now - self._segment_t0), 2)
+        tot = int(self._segment_samples)
+        denom = float(max(1, tot))
+        bp = {
+            k: round(100.0 * float(self._segment_buckets.get(k, 0)) / denom, 1)
+            for k in _ALL_BUCKETS
+        }
+        top_f = [
+            {"func": fk, "self_pct": round(100.0 * float(c) / denom, 1)}
+            for fk, c in self._segment_self_func.most_common(5)
+        ]
+        return {
+            "name": self._current_segment,
+            "elapsed_s": el,
+            "samples": tot,
+            "buckets_pct": bp,
+            "top_funcs": top_f,
+        }
+
+    def begin_segment(self, name: str) -> None:
+        """Start a named profiling segment (e.g. per ResidentChainRunner task) storing per-segment buckets."""
+        seg_name = str(name or "").strip()
+        if not seg_name:
+            return
+        now = time.time()
+        with self._lock:
+            prev = self._finalize_current_segment_locked(now)
+            if prev is not None:
+                self._segments.append(prev)
+            self._current_segment = seg_name
+            self._segment_t0 = now
+            self._segment_samples = 0
+            self._segment_buckets = Counter()
+            self._segment_self_func = Counter()
 
     def inc_counter(self, name: str, delta: int = 1) -> None:
         with self._lock:
@@ -515,6 +661,7 @@ class AutoProfSampler:
 
         leaf_bucket: str | None = None
         innermost_proj: tuple[str, int] | None = None
+        innermost_proj_raw: tuple[str, int] | None = None
         seen_proj_funcs: set[str] = set()
 
         cur = frame
@@ -540,6 +687,7 @@ class AutoProfSampler:
             if fkey_cached is not None:
                 if innermost_proj is None:
                     innermost_proj = (fkey_cached, int(cur.f_lineno))
+                    innermost_proj_raw = (code.co_filename, int(cur.f_lineno))
                 seen_proj_funcs.add(fkey_cached)
             elif leaf_bucket is None and ext_bucket != "pure_python":
                 leaf_bucket = ext_bucket
@@ -547,7 +695,17 @@ class AutoProfSampler:
             cur = cur.f_back
             depth += 1
 
-        bucket = leaf_bucket or "pure_python"
+        if leaf_bucket is None and innermost_proj_raw is not None:
+            lb_cache = self._line_bucket_cache
+            line_bucket = lb_cache.get(innermost_proj_raw)
+            if line_bucket is None:
+                line_bucket = _classify_source_line(innermost_proj_raw[0], innermost_proj_raw[1])
+                if len(lb_cache) >= 8192:
+                    lb_cache.clear()
+                lb_cache[innermost_proj_raw] = line_bucket
+            bucket = line_bucket
+        else:
+            bucket = leaf_bucket or "pure_python"
         culprit_ref = (
             f"{innermost_proj[0]}:L{innermost_proj[1]}"
             if innermost_proj is not None
@@ -566,6 +724,11 @@ class AutoProfSampler:
             else:
                 ext_key = f"<external>:{bucket}"
                 self._self_func[ext_key] += 1
+            if self._current_segment is not None:
+                self._segment_samples += 1
+                self._segment_buckets[bucket] += 1
+                seg_k = innermost_proj[0] if innermost_proj is not None else f"<external>:{bucket}"
+                self._segment_self_func[seg_k] += 1
             for fkey in seen_proj_funcs:
                 self._incl_func[fkey] += 1
         return True
@@ -619,11 +782,15 @@ class AutoProfSampler:
             counters_copy = {k: int(v) for k, v in self._counters.items()}
             metrics_copy = dict(self._metrics)
             gpu_tel_copy = self._build_gpu_telemetry_locked(elapsed_s)
+            segments_copy = list(self._segments)
+            cur_seg = self._finalize_current_segment_locked(now)
+            if cur_seg is not None:
+                segments_copy.append(cur_seg)
 
         denom = float(max(1, total))
         buckets_pct = {
             k: round(100.0 * float(buckets_copy.get(k, 0)) / denom, 1)
-            for k in ("torch_ops", "numpy_cpu", "pure_python", "cpu_ser", "io_wait")
+            for k in _ALL_BUCKETS
         }
 
         top_funcs: list[dict[str, Any]] = []
@@ -660,9 +827,14 @@ class AutoProfSampler:
             if f["self_pct"] >= 5.0
         ]
         if top_bits:
+            extra_b = ""
+            if buckets_pct.get("cusolver_linalg", 0.0) > 0.0:
+                extra_b += f" cusolver={buckets_pct['cusolver_linalg']:.0f}%"
+            if buckets_pct.get("cuda_host_sync", 0.0) > 0.0:
+                extra_b += f" sync={buckets_pct['cuda_host_sync']:.0f}%"
             compact = (
                 f"top={' | '.join(top_bits)} "
-                f"[torch={buckets_pct['torch_ops']:.0f}% py={buckets_pct['pure_python']:.0f}% "
+                f"[torch={buckets_pct['torch_ops']:.0f}%{extra_b} py={buckets_pct['pure_python']:.0f}% "
                 f"np={buckets_pct['numpy_cpu']:.0f}% io={buckets_pct['io_wait']:.0f}%]"
             )
         else:
@@ -682,6 +854,7 @@ class AutoProfSampler:
             "top_funcs": top_funcs,
             "counters": counters_copy,
             "metrics": metrics_copy,
+            "segments": segments_copy,
             "gpu_telemetry": gpu_tel_copy,
             "anomalies": anomalies,
             "compact_line": compact,
@@ -713,16 +886,24 @@ class AutoProfSampler:
         # Evaluate steady-state recent sliding window (last 90s for stack samples, 60s for GPU util)
         # so one-time cold startup / model load / Triton JIT never poisons alerts minutes later.
         win_py_pct: float | None = None
+        win_cusolver_pct: float | None = None
+        win_sync_pct: float | None = None
         win_samples = 0
         win_gpu_util: float | None = None
         win_culprit: str | None = None
+        win_cusolver_culprit: str | None = None
+        win_sync_culprit: str | None = None
         with self._lock:
             cutoff_b = now - 90.0
             recent_rows = [row for row in self._recent_buckets if row[0] >= cutoff_b]
             if len(recent_rows) >= max(30, min_samples // 2):
                 win_samples = len(recent_rows)
                 py_rows = [row for row in recent_rows if row[1] in ("pure_python", "numpy_cpu", "cpu_ser")]
+                cs_rows = [row for row in recent_rows if row[1] == "cusolver_linalg"]
+                sy_rows = [row for row in recent_rows if row[1] == "cuda_host_sync"]
                 win_py_pct = 100.0 * float(len(py_rows)) / float(win_samples)
+                win_cusolver_pct = 100.0 * float(len(cs_rows)) / float(win_samples)
+                win_sync_pct = 100.0 * float(len(sy_rows)) / float(win_samples)
                 culprit_counts: Counter[str] = Counter()
                 for row in py_rows:
                     cref = row[2] if len(row) >= 3 else ""
@@ -730,30 +911,77 @@ class AutoProfSampler:
                         culprit_counts[cref] += 1
                 if culprit_counts:
                     win_culprit = culprit_counts.most_common(1)[0][0]
+                cs_counts = Counter(row[2] for row in cs_rows if len(row) >= 3 and row[2])
+                if cs_counts:
+                    win_cusolver_culprit = cs_counts.most_common(1)[0][0]
+                sy_counts = Counter(row[2] for row in sy_rows if len(row) >= 3 and row[2])
+                if sy_counts:
+                    win_sync_culprit = sy_counts.most_common(1)[0][0]
             cutoff_g = now - 60.0
             recent_g = [u for ts, u in self._recent_gpu_util if ts >= cutoff_g]
             if len(recent_g) >= 3:
                 win_gpu_util = sum(recent_g) / float(len(recent_g))
 
-        if win_py_pct is not None:
-            py_pct = win_py_pct
-            eff_samples = win_samples
-        else:
-            bp = snap.get("buckets_pct") or {}
-            py_pct = (
-                float(bp.get("pure_python", 0.0))
-                + float(bp.get("numpy_cpu", 0.0))
-                + float(bp.get("cpu_ser", 0.0))
-            )
-            eff_samples = samples
-        if py_pct < thresh_pct:
-            return None
-
+        bp = snap.get("buckets_pct") or {}
+        eff_samples = win_samples if win_py_pct is not None else samples
         gpu_tel = snap.get("gpu_telemetry") or {}
         cum_gpu_util = (gpu_tel.get("gpu_util_pct") or {}).get("mean")
         eff_gpu_util = win_gpu_util if win_gpu_util is not None else (
             float(cum_gpu_util) if cum_gpu_util is not None else None
         )
+        gpu_note = f", gpu_util={eff_gpu_util:.0f}%" if eff_gpu_util is not None else ""
+
+        # 1) Dedicated cuSOLVER small-batch stall alert (never misattributed as PYTHON_OVERHEAD)
+        cusolver_pct = win_cusolver_pct if win_cusolver_pct is not None else float(bp.get("cusolver_linalg", 0.0))
+        if cusolver_pct >= min(25.0, thresh_pct):
+            if self._cusolver_alert_ts == 0.0 or (now - self._cusolver_alert_ts) >= self._py_overhead_alert_cooldown_s:
+                top_funcs = snap.get("top_funcs") or []
+                cs_cand = next((f for f in top_funcs if str(f.get("via") or "") == "cusolver_linalg"), None)
+                cs_culprit = _short_func_label(
+                    win_cusolver_culprit
+                    or (str(cs_cand.get("hot_line") or cs_cand.get("func") or "?") if cs_cand else "?")
+                )
+                self._cusolver_alert_ts = now
+                msg = (
+                    f"[ALERT][CUSOLVER_SMALL_BATCH_STALL] job={self.job_name} cusolver_linalg={cusolver_pct:.1f}% "
+                    f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={cs_culprit})! "
+                    f"Use `velarun.worker.linalg.batched_gram_svdvals` / `batched_top_r_left_singular` to avoid GPU cuSOLVER stalls."
+                )
+                self.alerts_emitted.append(msg)
+                print(msg, flush=True)
+                return msg
+
+        # 2) Dedicated CUDA host-sync stall alert
+        sync_pct = win_sync_pct if win_sync_pct is not None else float(bp.get("cuda_host_sync", 0.0))
+        if sync_pct >= thresh_pct and not (eff_gpu_util is not None and eff_gpu_util >= 75.0):
+            if self._cuda_sync_alert_ts == 0.0 or (now - self._cuda_sync_alert_ts) >= self._py_overhead_alert_cooldown_s:
+                top_funcs = snap.get("top_funcs") or []
+                sy_cand = next((f for f in top_funcs if str(f.get("via") or "") == "cuda_host_sync"), None)
+                sy_culprit = _short_func_label(
+                    win_sync_culprit
+                    or (str(sy_cand.get("hot_line") or sy_cand.get("func") or "?") if sy_cand else "?")
+                )
+                self._cuda_sync_alert_ts = now
+                msg = (
+                    f"[ALERT][CUDA_HOST_SYNC] job={self.job_name} cuda_host_sync={sync_pct:.1f}% >= {thresh_pct:.0f}% "
+                    f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={sy_culprit})! "
+                    f"Eliminate per-step `.item()`/`.tolist()`/`.cpu()`/`cuda.synchronize()` host stalls inside GPU loops."
+                )
+                self.alerts_emitted.append(msg)
+                print(msg, flush=True)
+                return msg
+
+        if win_py_pct is not None:
+            py_pct = win_py_pct
+        else:
+            py_pct = (
+                float(bp.get("pure_python", 0.0))
+                + float(bp.get("numpy_cpu", 0.0))
+                + float(bp.get("cpu_ser", 0.0))
+            )
+        if py_pct < thresh_pct:
+            return None
+
         # If the GPU is actively saturated (>=75% recent util), Python is NOT stalling GPU compute
         # (often C-level torch/CUDAGraph calls that don't push a Python frame inside torch/).
         if eff_gpu_util is not None and eff_gpu_util >= 75.0:
@@ -781,7 +1009,6 @@ class AutoProfSampler:
             return None
 
         self._py_overhead_alert_ts = now
-        gpu_note = f", gpu_util={eff_gpu_util:.0f}%" if eff_gpu_util is not None else ""
         msg = (
             f"[ALERT][PYTHON_OVERHEAD] job={self.job_name} py+np+ser={py_pct:.1f}% >= {thresh_pct:.0f}% "
             f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={culprit})! "
@@ -886,6 +1113,16 @@ def record_metric(name: str, value: Any) -> None:
     if sampler is not None:
         try:
             sampler.set_metric(name, value)
+        except Exception:
+            pass
+
+
+def begin_segment(name: str) -> None:
+    """Begin a named profiling segment (e.g. per resident task) on the active `AutoProfSampler`."""
+    sampler = _get_active_sampler()
+    if sampler is not None:
+        try:
+            sampler.begin_segment(name)
         except Exception:
             pass
 
@@ -1099,7 +1336,16 @@ def build_perf_tickets(
         samples = int(j.get("samples", 0))
         has_compliance_anomaly = any(
             str(an.get("kind") or "")
-            in ("RESUME_OR_HEARTBEAT_DISABLED", "FORCED_EAGER_MODE", "SERIAL_PREFETCH_WAIT", "ENGINE_BYPASSED")
+            in (
+                "RESUME_OR_HEARTBEAT_DISABLED",
+                "FORCED_EAGER_MODE",
+                "SERIAL_PREFETCH_WAIT",
+                "ENGINE_BYPASSED",
+                "CELERIS_PARITY_FAILED",
+                "CELERIS_RUNTIME_ALERT",
+                "CELERIS_GRAPH_DOWNGRADED",
+                "SLOW_KERNEL_FALLBACK",
+            )
             for an in (j.get("anomalies") or ())
         )
         if (not has_compliance_anomaly) and (not is_gpu or elapsed_s < 30.0 or samples < 20):
@@ -1124,7 +1370,7 @@ def build_perf_tickets(
             if dedup_anomalies and kind in existing_codes:
                 continue
             via_an = str(an.get("via") or "")
-            if kind in ("SLOW_KERNEL_FALLBACK", "ENGINE_BYPASSED"):
+            if kind in ("SLOW_KERNEL_FALLBACK", "ENGINE_BYPASSED", "CELERIS_PARITY_FAILED"):
                 prio: Literal["P0", "P1", "P2"] = "P0"
             elif kind == "DOMINANT_HOTSPOT" and via_an == "torch_ops" and torch_pct >= 95.0 and sev != "HIGH":
                 prio = "P2"
@@ -1133,6 +1379,9 @@ def build_perf_tickets(
                 in (
                     "DOMINANT_HOTSPOT",
                     "PYTHON_CPU_BOTTLENECK",
+                    "CUSOLVER_LINALG_STALL",
+                    "CUDA_HOST_SYNC",
+                    "CELERIS_RUNTIME_ALERT",
                     "GPU_UNDERUTILIZED",
                     "OOM_THRASHING",
                     "RESUME_OR_HEARTBEAT_DISABLED",
@@ -1150,6 +1399,25 @@ def build_perf_tickets(
                 pkg_s = " ".join(str(p) for p in pkgs) if pkgs else "flash-linear-attention causal-conv1d"
                 default_action = (
                     f"Install optimized CUDA/Triton kernels (`pip install {pkg_s}`) to eliminate 5x-10x PyTorch reference fallback slowdown and VRAM blowup."
+                )
+            elif kind == "CELERIS_PARITY_FAILED":
+                default_action = (
+                    "Investigate Celeris numerical parity failure immediately before trusting any benchmark scores; "
+                    "re-run local HF vs Celeris parity gate with identical dtype/kernel stack."
+                )
+            elif kind == "CELERIS_RUNTIME_ALERT":
+                default_action = (
+                    "Inspect `metrics.celeris.alerts` in the profile JSON and resolve the flagged engine/cache/graph alert."
+                )
+            elif kind == "CUSOLVER_LINALG_STALL":
+                default_action = (
+                    "Replace GPU small-batch `torch.linalg.svd`/`svdvals`/`eigh`/`eigvalsh` calls with "
+                    "`velarun.worker.linalg.batched_gram_svdvals` or `batched_top_r_left_singular` (GPU Gram + CPU LAPACK, ~16x faster & zero cuSOLVER workspace OOM)."
+                )
+            elif kind == "CUDA_HOST_SYNC":
+                default_action = (
+                    "Remove per-step `.item()`/`.tolist()`/`.cpu()`/`.numpy()`/`cuda.synchronize()` calls from inner GPU loops; "
+                    "accumulate tensors on GPU and transfer once at batch/wave boundaries."
                 )
             elif kind == "ENGINE_BYPASSED":
                 default_action = (
@@ -1444,19 +1712,21 @@ def summarize_run_profiles(
             })
 
         if isinstance(cel_metrics, dict):
-            req_m = str(cel_metrics.get("requested_mode") or "")
-            act_m = str(cel_metrics.get("active_mode") or "")
+            req_m = str(cel_metrics.get("requested_mode") or "").lower()
+            act_m = str(cel_metrics.get("active_mode") or "").lower()
             eager_s = int(cel_metrics.get("eager_steps") or 0)
-            if req_m in ("full", "piecewise") and act_m == "eager" and eager_s >= 10:
-                dgs = cel_metrics.get("downgrades") or []
-                why = str(dgs[0]) if dgs else f"{req_m}->eager"
+            dgs = [d for d in (cel_metrics.get("downgrades") or ()) if str(d).strip()]
+            if dgs or (req_m in ("full", "piecewise") and eager_s >= 10):
+                why = str(dgs[0]) if dgs else f"{req_m}->{act_m or 'eager'}"
                 anomalies.append({
                     "kind": "CELERIS_GRAPH_DOWNGRADED",
                     "severity": "WARN",
                     "target": "celeris:StepExecutor",
                     "pct": None,
                     "est_s": round(elapsed_s, 1),
-                    "summary": f"Celeris downgraded {req_m} -> eager ({why}; {eager_s} eager steps)",
+                    "downgrades": dgs[:16],
+                    "eager_steps": eager_s,
+                    "summary": f"Celeris downgraded {req_m or '?'} -> {act_m or 'eager'} ({why}; {eager_s} eager steps)",
                 })
             elif req_m == "eager" and eager_s >= 10:
                 anomalies.append({
@@ -1466,6 +1736,31 @@ def summarize_run_profiles(
                     "pct": None,
                     "est_s": round(elapsed_s, 1),
                     "summary": f"Caller forced `perf_mode='eager'` ({eager_s} steps); verify if downgrade was intentional",
+                })
+
+            p_fail = int(cel_metrics.get("parity_checks_failed") or 0)
+            if p_fail > 0:
+                anomalies.append({
+                    "kind": "CELERIS_PARITY_FAILED",
+                    "severity": "HIGH",
+                    "target": "celeris:ParityCheck",
+                    "pct": None,
+                    "est_s": round(elapsed_s, 1),
+                    "parity_checks_failed": p_fail,
+                    "parity_checks_passed": int(cel_metrics.get("parity_checks_passed") or 0),
+                    "summary": f"Celeris numerical parity check FAILED ({p_fail} failure(s)) — outputs may diverge from HF reference!",
+                })
+
+            cel_alerts = [str(a).strip() for a in (cel_metrics.get("alerts") or ()) if str(a).strip()]
+            if cel_alerts:
+                anomalies.append({
+                    "kind": "CELERIS_RUNTIME_ALERT",
+                    "severity": "WARN",
+                    "target": "celeris:Runtime",
+                    "pct": None,
+                    "est_s": round(elapsed_s, 1),
+                    "alerts": cel_alerts[:16],
+                    "summary": f"Celeris emitted {len(cel_alerts)} runtime alert(s): {cel_alerts[0][:160]}",
                 })
 
         # Runtime anti-bypass & resilience compliance checks (resume / heartbeat / prefetch)
@@ -1549,6 +1844,7 @@ def summarize_run_profiles(
             "top_funcs": (data.get("top_funcs") or [])[:6],
             "counters": data.get("counters") or {},
             "metrics": data.get("metrics") or {},
+            "segments": data.get("segments") or [],
             "phases": phases,
             "gpu_telemetry": gpu_tel,
             "compliance": compliance,

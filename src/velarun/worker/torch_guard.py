@@ -228,6 +228,13 @@ def model_sdpa_head_dims(cfg: Any) -> tuple[int, int, int, int]:
     return h_q, h_kv, d_k, d_v
 
 
+def reset_sdpa_guard_state() -> None:
+    """Reset process-global SDPA guard probe flags cleanly across resident model switches."""
+    global _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED, _ACTIVE_SDPA_ALLOW_MATH_FALLBACK
+    _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED = False
+    _ACTIVE_SDPA_ALLOW_MATH_FALLBACK = False
+
+
 def probe_cuda_flash_attn(model: Any, device: Any) -> str:
     """Verify at startup that CUDA SDPA dispatches to Flash/cuDNN (unmasked) and fused (masked) kernels.
 
@@ -456,6 +463,114 @@ def load_frozen_base_model(
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
+    if verify_flash_attn:
+        probe_cuda_flash_attn(model, dev)
+    return model, tok
+
+
+def load_causal_lm_safe(
+    model_id: str,
+    *,
+    device: Any = None,
+    dtype: Any = None,
+    attn_implementation: str | None = None,
+    install_triton_kernels: bool = True,
+    verify_flash_attn: bool = False,
+    freeze: bool = True,
+    resolve_path_fn: Callable[[str], str] | None = None,
+    tokenizer_kwargs: dict[str, Any] | None = None,
+    **model_kwargs: Any,
+) -> tuple[Any, Any]:
+    """Load CausalLM + tokenizer safely: `USE_HUB_KERNELS=0`, dynamic FLA registration, native-preferred & Triton kernels."""
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
+    torch = _import_torch()
+    if torch is None:
+        raise RuntimeError("torch is required for load_causal_lm_safe")
+    from transformers import AutoModelForCausalLM, AutoTokenizer  # type: ignore[import-not-found]
+
+    load_source = str(model_id)
+    if not os.path.isdir(load_source) and _REPO_ID_RE.match(load_source):
+        if resolve_path_fn is not None:
+            load_source = resolve_path_fn(load_source)
+        else:
+            from velarun.models import resolve_model_path
+
+            load_source = resolve_model_path(load_source)
+
+    # Dynamically register FLA architectures (43+ models) before AutoConfig/AutoModel instantiation
+    try:
+        from velarun.preflight.model import load_raw_config_json, register_fla_if_needed
+
+        _, raw_cfg = load_raw_config_json(load_source, local_files_only=os.path.isdir(load_source))
+        mt = str(raw_cfg.get("model_type") or "")
+        if mt:
+            register_fla_if_needed(mt)
+        text_cfg = raw_cfg.get("text_config")
+        if isinstance(text_cfg, dict) and text_cfg.get("model_type"):
+            register_fla_if_needed(str(text_cfg["model_type"]))
+    except Exception:
+        pass
+
+    dev = (
+        torch.device(device)
+        if device is not None
+        else torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    if dev.type == "cuda":
+        from velarun.worker.batch_client import verify_scheduler_handshake
+
+        verify_scheduler_handshake(require_eval_ctrl=False, device=dev, context="load_causal_lm_safe")
+        if os.name == "nt":
+            enforce_wddm_vram_guard(dev)
+
+    if install_triton_kernels and dev.type == "cuda":
+        try:
+            from celeris.triton_conv1d import (  # type: ignore[import-not-found]
+                install_triton_causal_conv1d,
+                install_triton_mamba2_ssm,
+            )
+
+            install_triton_causal_conv1d(device=dev)
+            install_triton_mamba2_ssm(device=dev)
+        except Exception:
+            pass
+
+    tok_kw = dict(tokenizer_kwargs or {})
+    tok = load_with_native_preferred(AutoTokenizer.from_pretrained, load_source, **tok_kw)
+    if tok.pad_token_id is None:
+        tok.pad_token_id = tok.eos_token_id
+    tok.padding_side = "left"
+
+    kw = dict(model_kwargs)
+    if attn_implementation is not None:
+        kw.setdefault("attn_implementation", attn_implementation)
+    if dtype is not None:
+        kw.setdefault("torch_dtype", dtype)
+    elif "torch_dtype" not in kw and "dtype" not in kw:
+        kw["torch_dtype"] = (
+            torch.bfloat16
+            if (dev.type == "cuda" and torch.cuda.is_bf16_supported())
+            else (torch.float16 if dev.type == "cuda" else torch.float32)
+        )
+
+    model = load_with_native_preferred(AutoModelForCausalLM.from_pretrained, load_source, **kw)
+    if "device_map" not in kw:
+        model = model.to(dev)
+    model.eval()
+    if freeze:
+        for p in model.parameters():
+            p.requires_grad_(False)
+    if install_triton_kernels and dev.type == "cuda":
+        try:
+            from celeris.triton_conv1d import (  # type: ignore[import-not-found]
+                install_triton_causal_conv1d,
+                install_triton_mamba2_ssm,
+            )
+
+            install_triton_causal_conv1d(model, device=dev)
+            install_triton_mamba2_ssm(model, device=dev)
+        except Exception:
+            pass
     if verify_flash_attn:
         probe_cuda_flash_attn(model, dev)
     return model, tok
