@@ -1483,7 +1483,7 @@ def run_batch(
             else:
                 starve_since = None
 
-            # 7. Periodic heartbeat log (every 5th beat swaps to UTC+8 + mode + [phase elapsed] snapshot)
+            # 7. Periodic heartbeat log (every 10th beat by default swaps to UTC+8 + mode + [phase elapsed] snapshot)
             if heartbeat_s > 0 and (time.monotonic() - last_hb_log) >= heartbeat_s:
                 hb_tick_n += 1
                 print(

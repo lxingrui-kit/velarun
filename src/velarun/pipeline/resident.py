@@ -191,6 +191,46 @@ def _move_obj_to_cuda(obj: Any) -> Any:
     return _to_cuda(obj)
 
 
+def _clear_exception_frames(exc: BaseException | None) -> None:
+    """Recursively clear traceback frames across an exception and its `__cause__`/`__context__` chain."""
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc] if exc is not None else []
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        tb = getattr(cur, "__traceback__", None)
+        if tb is not None:
+            try:
+                traceback.clear_frames(tb)
+            except Exception:
+                pass
+            try:
+                cur.__traceback__ = None
+            except Exception:
+                pass
+        cause = getattr(cur, "__cause__", None)
+        context = getattr(cur, "__context__", None)
+        if isinstance(cause, BaseException):
+            stack.append(cause)
+        if isinstance(context, BaseException):
+            stack.append(context)
+        sub_excs = getattr(cur, "exceptions", None)
+        if isinstance(sub_excs, (tuple, list)):
+            for se in sub_excs:
+                if isinstance(se, BaseException):
+                    stack.append(se)
+        try:
+            cur.__cause__ = None
+        except Exception:
+            pass
+        try:
+            cur.__context__ = None
+        except Exception:
+            pass
+
+
 def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
     """Return compact descriptions of top-k remaining CUDA tensors and their referrer types."""
     found: list[tuple[int, str, str, list[str]]] = []
@@ -764,16 +804,24 @@ class ResidentChainRunner:
         last_idx_by_model: dict[str, int] = {}
         for pos, t in enumerate(pending):
             last_idx_by_model[t.model_id] = pos
+        failed_models: set[str] = set()
 
         def _make_model_pruner(done_model_id: str, last_pos: int) -> Callable[[Any], None]:
             future_models = sorted({pending[j].model_id for j in range(last_pos + 1, len(pending))})
 
             def _prune(_val: Any) -> None:
+                if done_model_id in failed_models:
+                    print(
+                        f"{self.log_prefix}[prune:{done_model_id}] Skipped disk prune because a task using this model failed",
+                        flush=True,
+                    )
+                    return
                 try:
                     from velarun.models.download import prune_unused_hf_models
 
+                    keep_models = sorted(set(future_models) | set(failed_models))
                     prune_unused_hf_models(
-                        keep_models=future_models,
+                        keep_models=keep_models,
                         current_model="",
                         min_free_gb=0.0,
                         tag=f"{self.log_prefix}[prune:{done_model_id}]",
@@ -955,26 +1003,34 @@ class ResidentChainRunner:
                         flush=True,
                     )
                 except (KeyboardInterrupt, SystemExit):
+                    if task.model_id:
+                        failed_models.add(task.model_id)
                     raise
-                except Exception as exc:
+                except BaseException as exc:
                     task_failed = True
-                    tb_s = traceback.format_exc()
-                    if getattr(exc, "__traceback__", None) is not None:
-                        traceback.clear_frames(exc.__traceback__)
-                    failed[task.name] = f"{type(exc).__name__}: {exc}"
+                    if task.model_id:
+                        failed_models.add(task.model_id)
+                    tb_str = traceback.format_exc()
+                    err_str = f"{type(exc).__name__}: {exc}"
+                    err_repr = repr(exc)
+                    failed[task.name] = err_str
                     task_telemetry.append({
                         "task": task.name,
                         "model_id": task.model_id,
                         "status": "failed",
-                        "error": f"{type(exc).__name__}: {exc}",
+                        "error": err_str,
                     })
-                    if self.on_task_error is not None:
-                        self.on_task_error(task, exc, tb_s)
                     if not self.isolate_errors:
+                        if self.on_task_error is not None:
+                            self.on_task_error(task, exc, tb_str)
                         raise
+                    _clear_exception_frames(exc)
+                    if self.on_task_error is not None:
+                        self.on_task_error(task, exc, tb_str)
+                    del exc
                     print(
-                        f"{self.log_prefix}[ERROR] Isolated failure in task={task.name}: {exc!r} "
-                        f"— continuing remaining tasks!\n{tb_s}",
+                        f"{self.log_prefix}[ERROR] Isolated failure in task={task.name}: {err_repr} "
+                        f"— continuing remaining tasks!\n{tb_str}",
                         flush=True,
                     )
                 finally:
@@ -987,6 +1043,8 @@ class ResidentChainRunner:
                     switching_model = next_task is None or next_task.model_id != task.model_id
                     if self.clear_cuda_between_tasks and (task_failed or switching_model):
                         clear_cuda(release_workspaces=bool(task_failed))
+                    elif task_failed:
+                        gc.collect()
         finally:
             if use_defer_gate:
                 prefetcher.resume_model_prefetch()

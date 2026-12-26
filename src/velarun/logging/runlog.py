@@ -21,6 +21,167 @@ def _max_console_width() -> int:
 MAX_CONSOLE_WIDTH = _max_console_width()
 
 
+def _effective_max_width(max_len: int | None) -> int:
+    if max_len is not None:
+        return max(16, int(max_len))
+    raw = (os.environ.get("VR_MAX_LINE_WIDTH") or "").strip()
+    if raw.isdigit() and int(raw) >= 40:
+        return int(raw)
+    return max(16, int(MAX_CONSOLE_WIDTH))
+
+
+def _apply_sgr(active: list[str], seq: str) -> None:
+    """Update active ANSI SGR escape stack for one `\\x1b[...m` sequence."""
+    params = seq[2:-1]
+    if not params or params == "0":
+        active.clear()
+    elif params.startswith("0;"):
+        active.clear()
+        rest = params[2:]
+        if rest:
+            active.append(f"\x1b[{rest}m")
+    else:
+        active.append(seq)
+
+
+def _wrap_single_line(body: str, lim: int, indent: str) -> str:
+    if len(_ANSI_RE.sub("", body)) <= lim:
+        return body
+
+    chars: list[str] = []
+    prefix_ansi: list[str] = []
+    state_before_prefix: list[str] = []
+    active: list[str] = []
+    pending_ansi: list[str] = []
+    state_at_pending_start = ""
+
+    pos = 0
+    for m in _ANSI_RE.finditer(body):
+        seg = body[pos : m.start()]
+        for ch in seg:
+            if pending_ansi:
+                prefix_ansi.append("".join(pending_ansi))
+                state_before_prefix.append(state_at_pending_start)
+                pending_ansi.clear()
+            else:
+                prefix_ansi.append("")
+                state_before_prefix.append("".join(active))
+            chars.append(ch)
+        if not pending_ansi:
+            state_at_pending_start = "".join(active)
+        seq = m.group(0)
+        pending_ansi.append(seq)
+        _apply_sgr(active, seq)
+        pos = m.end()
+
+    for ch in body[pos:]:
+        if pending_ansi:
+            prefix_ansi.append("".join(pending_ansi))
+            state_before_prefix.append(state_at_pending_start)
+            pending_ansi.clear()
+        else:
+            prefix_ansi.append("")
+            state_before_prefix.append("".join(active))
+        chars.append(ch)
+
+    trailing_ansi = "".join(pending_ansi)
+    state_after_all = "".join(active)
+    prefix_ansi.append(trailing_ansi)
+    state_before_prefix.append(state_at_pending_start if pending_ansi else state_after_all)
+
+    plain = "".join(chars)
+    n = len(plain)
+    if n <= lim:
+        return body
+
+    indent_vis = len(_ANSI_RE.sub("", indent))
+    eff_indent = indent if indent_vis < lim - 4 else ""
+    cont_lim = max(4, lim - (indent_vis if eff_indent else 0))
+
+    lines: list[str] = []
+    cur = 0
+    first = True
+    while cur < n:
+        budget = lim if first else cont_lim
+        if n - cur <= budget:
+            cut = n
+            next_cur = n
+        else:
+            min_cut = cur + max(1, budget // 3)
+            cut = -1
+            next_cur = -1
+            # 1) Prefer ' | ' (place '| ...' cleanly on the indented continuation line)
+            idx = plain.rfind(" | ", min_cut, min(n, cur + budget + 3))
+            if idx > cur and idx <= cur + budget:
+                cut = idx
+                next_cur = idx + 1
+            # 2) Next prefer ', ' or '; ' (keep punctuation on current line)
+            if cut < 0:
+                for delim in (", ", "; "):
+                    idx = plain.rfind(delim, min_cut, min(n, cur + budget + 1))
+                    if idx > cur and (idx + 1) <= cur + budget:
+                        cut = idx + 1
+                        next_cur = idx + 2
+                        break
+            # 3) Next prefer any space ' '
+            if cut < 0:
+                idx = plain.rfind(" ", cur + 1, min(n, cur + budget + 1))
+                if idx > cur and idx <= cur + budget:
+                    cut = idx
+                    next_cur = idx + 1
+            # 4) Hard column wrap fallback (zero characters dropped)
+            if cut < 0:
+                cut = cur + budget
+                next_cur = cut
+
+        buf: list[str] = []
+        if not first:
+            if eff_indent:
+                buf.append(eff_indent)
+            entry_sgr = state_before_prefix[cur]
+            if entry_sgr and not (
+                prefix_ansi[cur].startswith("\x1b[0m") or prefix_ansi[cur].startswith("\x1b[m")
+            ):
+                buf.append(entry_sgr)
+        for k in range(cur, cut):
+            if prefix_ansi[k]:
+                buf.append(prefix_ansi[k])
+            buf.append(chars[k])
+
+        if cut == n:
+            if trailing_ansi:
+                buf.append(trailing_ansi)
+            elif state_after_all:
+                buf.append("\x1b[0m")
+        else:
+            if state_before_prefix[cut]:
+                buf.append("\x1b[0m")
+        lines.append("".join(buf))
+        cur = next_cur
+        first = False
+
+    return "\n".join(lines)
+
+
+def wrap_line(text: str, max_len: int | None = None, *, indent: str = "  ") -> str:
+    """Wrap long console text onto indented continuation lines (ANSI-aware, zero truncation).
+
+    Measures visible width excluding ANSI escape codes, prefers clean split points
+    (` | `, `, `, `; `, ` `) before hard column wrapping, carries active SGR color codes
+    across wrapped lines with clean `\\x1b[0m` boundaries, and never drops characters or appends `...`.
+    """
+    lim = _effective_max_width(max_len)
+    raw = str(text)
+    if "\n" not in raw and "\r" not in raw and len(_ANSI_RE.sub("", raw)) <= lim:
+        return raw
+    trailing_nl = raw.endswith("\n")
+    body = raw[:-1] if trailing_nl else raw
+    if body.endswith("\r"):
+        body = body[:-1]
+    wrapped = "\n".join(_wrap_single_line(part.rstrip("\r"), lim, indent) for part in body.split("\n"))
+    return wrapped + ("\n" if trailing_nl else "")
+
+
 def clip_line(text: str, max_len: int | None = None) -> str:
     """Truncate a single console line to at most `max_len` visible chars (ANSI-escape aware)."""
     lim = MAX_CONSOLE_WIDTH if max_len is None else max(16, int(max_len))

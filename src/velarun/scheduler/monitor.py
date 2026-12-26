@@ -11,6 +11,40 @@ from typing import Any, Callable
 from velarun.logging import runlog
 from velarun.scheduler import gpu as gpu_mod
 
+_GRAPH_MODE_PRIORITY: dict[str, int] = {
+    "full": 1,
+    "piecewise": 2,
+    "eager": 3,
+}
+
+
+def _dominant_graph_mode(records: Any) -> str | None:
+    """Return highest-severity Celeris graph mode among `records` (`eager` > `piecewise` > `full` > `None`)."""
+    best_mode: str | None = None
+    best_prio = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        gm = str(rec.get("graph_mode") or "").strip().lower()
+        prio = _GRAPH_MODE_PRIORITY.get(gm, 0)
+        if prio > best_prio:
+            best_prio = prio
+            best_mode = gm
+    return best_mode
+
+
+def _status_heartbeat_every(status_every: int | None = None) -> int:
+    """Resolve periodic status-snapshot cadence (default 10 heartbeats, min 1, env `VR_STATUS_HEARTBEAT_EVERY`)."""
+    if status_every is not None:
+        return max(1, int(status_every))
+    raw = (os.environ.get("VR_STATUS_HEARTBEAT_EVERY") or "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return 10
+
 
 def learn_peaks(
     profile: dict[str, float],
@@ -357,13 +391,18 @@ class Monitor:
         pending_n: int,
         now_utc8: datetime | None = None,
     ) -> str:
-        """Format the 5th-beat snapshot line: UTC+8 timestamp, execution mode, `[phase elapsed]`, and `(done/total)`."""
+        """Format the periodic status snapshot line (default every 10th heartbeat): UTC+8 timestamp, execution mode, `[phase elapsed]`, and `(done/total)`."""
         now_m = time.monotonic()
         ts_dt = now_utc8 if now_utc8 is not None else datetime.now(timezone(timedelta(hours=8)))
         ts_str = ts_dt.strftime("%Y-%m-%d %H:%M:%S UTC+8")
         tag_s = runlog.paint("[vr-par]", "bold_blue")
-        ts_s = runlog.paint(f"[{ts_str}]", "cyan")
         with self._lock:
+            overall_mode = _dominant_graph_mode(self._active.values())
+            ts_s = (
+                runlog.paint_graph_mode(overall_mode, text=f"[{ts_str}]")
+                if overall_mode
+                else runlog.paint(f"[{ts_str}]", "cyan")
+            )
             parts: list[str] = []
             for nm, rec in sorted(self._active.items()):
                 gm = str(rec.get("graph_mode") or "").strip().lower()
@@ -372,8 +411,6 @@ class Monitor:
                 else:
                     mode_s = runlog.paint("[INIT]", "dim")
                 phase_s = str(rec.get("phase") or "").strip()
-                if len(phase_s) > 28:
-                    phase_s = phase_s[:13] + ".." + phase_s[-13:]
                 p_start = rec.get("phase_started") or rec.get("started")
                 dt_s = ""
                 if isinstance(p_start, (int, float)) and p_start > 0:
@@ -392,8 +429,8 @@ class Monitor:
                 parts.append(f"{nm} {mode_s}{ph_s}{prog_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
-            return runlog.clip_line(f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}")
-        return runlog.clip_line(f"{tag_s} {ts_s} {' | '.join(parts[:6])}")
+            return runlog.wrap_line(f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}")
+        return runlog.wrap_line(f"{tag_s} {ts_s} {' | '.join(parts[:6])}")
 
     def format_fill_line(
         self,
@@ -404,8 +441,11 @@ class Monitor:
         total_vram_by_card: dict[int, float],
         hb_tick: int = 1,
         now_utc8: datetime | None = None,
+        status_every: int | None = None,
     ) -> str:
-        if hb_tick > 0 and (hb_tick % 5 == 0):
+        """Format live heartbeat line; swaps to `format_status_line` every `status_every` beats (default 10)."""
+        cadence = _status_heartbeat_every(status_every)
+        if hb_tick > 0 and (hb_tick % cadence == 0):
             return self.format_status_line(
                 done_n=done_n,
                 fail_n=fail_n,
@@ -413,13 +453,28 @@ class Monitor:
                 now_utc8=now_utc8,
             )
         with self._lock:
-            gpu_bits = []
-            for g in sorted(total_vram_by_card):
+            sorted_cards = sorted(total_vram_by_card)
+            single_card = len(sorted_cards) == 1
+            gpu_bits: list[str] = []
+            card_modes: list[str | None] = []
+            for g in sorted_cards:
                 u = self.used_gb.get(g, 0.0)
                 t = total_vram_by_card[g]
                 ut = self.util_pct.get(g)
                 ut_s = f" {ut:.0f}%" if ut is not None else ""
                 gpu_bits.append(f"G{g}:{u:.1f}/{t:.0f}G{ut_s}")
+                card_recs = [
+                    rec
+                    for rec in self._active.values()
+                    if rec.get("gpu") == g or rec.get("gpu") is None
+                ]
+                if not card_recs and single_card:
+                    card_recs = [
+                        rec
+                        for rec in self._active.values()
+                        if not (isinstance(rec.get("gpu"), int) and rec.get("gpu") < 0)
+                    ]
+                card_modes.append(_dominant_graph_mode(card_recs))
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
@@ -433,9 +488,20 @@ class Monitor:
                     active_bits.append(runlog.paint(entry, "green"))
             tag_s = runlog.paint("[vr-par]", "bold_blue")
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
-            gpu_s = runlog.paint(f"[{' '.join(gpu_bits)}]", "cyan") if gpu_bits else "[]"
+            if not gpu_bits:
+                gpu_s = "[]"
+            elif len(set(card_modes)) == 1:
+                m0 = card_modes[0]
+                gpu_txt = f"[{' '.join(gpu_bits)}]"
+                gpu_s = runlog.paint_graph_mode(m0, text=gpu_txt) if m0 else runlog.paint(gpu_txt, "cyan")
+            else:
+                painted_segs = [
+                    runlog.paint_graph_mode(cm, text=bit) if cm else runlog.paint(bit, "cyan")
+                    for bit, cm in zip(gpu_bits, card_modes)
+                ]
+                gpu_s = f"[{' '.join(painted_segs)}]"
             active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
-            return runlog.clip_line(
+            return runlog.wrap_line(
                 f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "
                 f"run={len(self._active)} {gpu_s}{active_s}"
             )

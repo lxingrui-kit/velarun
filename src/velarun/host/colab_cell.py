@@ -987,30 +987,12 @@ sync_thr = threading.Thread(target=_sync_loop, daemon=True)
 sync_thr.start()
 
 # 7) 启动 velarun.Scheduler 主入口（独立进程组：点停止立刻 killpg 清理整棵子进程树且不 unassign；完成/异常自动 unassign）
-import re as _re_clip
-_ANSI_CLIP_RE = _re_clip.compile(r"\\x1b\\[[0-9;]*m")
 def _clip_console_line(s: str, max_len: int = 140) -> str:
-    nl = s.endswith("\\n")
-    body = s.rstrip("\\r\\n")
-    if len(_ANSI_CLIP_RE.sub("", body)) <= max_len:
+    try:
+        from velarun.logging.runlog import wrap_line
+        return wrap_line(s, max_len=max_len)
+    except Exception:
         return s
-    budget = max_len - 3
-    out, vis, saw_ansi, pos = [], 0, False, 0
-    for m in _ANSI_CLIP_RE.finditer(body):
-        seg = body[pos : m.start()]
-        if seg:
-            take = min(len(seg), budget - vis)
-            if take > 0:
-                out.append(seg[:take])
-                vis += take
-            if vis >= budget:
-                break
-        out.append(m.group(0))
-        saw_ansi = True
-        pos = m.end()
-    if vis < budget and pos < len(body):
-        out.append(body[pos : pos + (budget - vis)])
-    return "".join(out) + "..." + ("\\x1b[0m" if saw_ansi else "") + ("\\n" if nl else "")
 
 LOG_PATH = OUT_DIR / "run.log"
 cmd = [

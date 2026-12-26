@@ -1228,20 +1228,24 @@ def run_one(
                             try:
                                 from velarun.logging import runlog as _rl
 
-                                msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
-                                print(_rl.paint(msg_s, "orange_red"), flush=True)
+                                msg_s = _rl.wrap_line(
+                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "orange_red")
+                                )
+                                print(msg_s, flush=True)
                             except Exception:
-                                print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[NO-GO]" in plain_line:
                         if plain_line and plain_line not in seen_alerts:
                             seen_alerts.add(plain_line)
                             try:
                                 from velarun.logging import runlog as _rl
 
-                                msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
-                                print(_rl.paint(msg_s, "yellow"), flush=True)
+                                msg_s = _rl.wrap_line(
+                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "yellow")
+                                )
+                                print(msg_s, flush=True)
                             except Exception:
-                                print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[celeris]" in plain_line:
                         m_dg = _CELERIS_DOWNGRADE_MODE_RE.search(plain_line)
                         if m_dg:
@@ -1256,13 +1260,12 @@ def run_one(
                                 try:
                                     from velarun.logging import runlog as _rl
 
-                                    msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
-                                    print(
-                                        _rl.paint_graph_mode(new_gm, text=msg_s),
-                                        flush=True,
+                                    msg_s = _rl.wrap_line(
+                                        _rl.paint_graph_mode(new_gm, text=f"[vr-par] {name}: {plain_line}")
                                     )
+                                    print(msg_s, flush=True)
                                 except Exception:
-                                    print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                                    print(f"[vr-par] {name}: {plain_line}", flush=True)
                         else:
                             m_pm = _CELERIS_PLAN_MODE_RE.search(plain_line)
                             if m_pm:
@@ -1278,24 +1281,25 @@ def run_one(
                                     try:
                                         from velarun.logging import runlog as _rl
 
-                                        msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
-                                        print(
-                                            _rl.paint_graph_mode(gm, text=msg_s),
-                                            flush=True,
+                                        msg_s = _rl.wrap_line(
+                                            _rl.paint_graph_mode(gm, text=f"[vr-par] {name}: {plain_line}")
                                         )
+                                        print(msg_s, flush=True)
                                     except Exception:
-                                        print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                                        print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[prefetch] downloading " in plain_line or "[prefetch] model " in plain_line:
                         if plain_line and plain_line not in seen_alerts:
                             seen_alerts.add(plain_line)
                             try:
                                 from velarun.logging import runlog as _rl
 
-                                msg_s = _rl.clip_line(f"[vr-par] {name}: {plain_line}")
                                 color = "green" if "ready (" in plain_line else "cyan"
-                                print(_rl.paint(msg_s, color), flush=True)
+                                msg_s = _rl.wrap_line(
+                                    _rl.paint(f"[vr-par] {name}: {plain_line}", color)
+                                )
+                                print(msg_s, flush=True)
                             except Exception:
-                                print(f"[vr-par] {name}: {plain_line}"[:140], flush=True)
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

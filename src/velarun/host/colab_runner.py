@@ -11,7 +11,7 @@ Houses all pure-Python Colab orchestration logic that previously inflated notebo
   - Automatic `RUN_ID` resume with parallel Drive download (never clobbering larger local `.partial.jsonl`).
   - Background incremental parallel Drive uploader (`*.json`, `*.jsonl`, `*.partial.jsonl`, `*.md`, `*.log`,
     `_vr_state/<RUN_ID>/perf_probe.md`, `perf_ticket.json`, `vr_*.log`) with benign ENOENT race protection.
-  - ANSI-aware 140-char console clipping + full untruncated `run.log` tee.
+  - ANSI-aware 140-char console line wrapping (zero truncation) + full untruncated `run.log` tee.
   - Isolated process group (`start_new_session=True`): `KeyboardInterrupt` cleanly `killpg`s the worker tree
     and keeps the Colab runtime alive; normal completion or unhandled error flushes Drive and calls
     `google.colab.runtime.unassign()`.
@@ -38,38 +38,22 @@ import sys
 import tarfile
 import threading
 import time
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 _ANSI_CLIP_RE = re.compile(r"\x1b\[[0-9;]*m")
 _RETRY_HTTP_CODES = frozenset({429, 500, 502, 503, 504})
 
 
+def wrap_console_line(s: str, max_len: int = 140, *, indent: str = "  ") -> str:
+    """Wrap long console line(s) onto indented continuation lines (ANSI-aware, zero truncation)."""
+    from velarun.logging.runlog import wrap_line
+
+    return wrap_line(s, max_len=max_len, indent=indent)
+
+
 def clip_console_line(s: str, max_len: int = 140) -> str:
-    """Truncate a single console line to `max_len` visible characters while preserving ANSI codes."""
-    nl = s.endswith("\n")
-    body = s.rstrip("\r\n")
-    if len(_ANSI_CLIP_RE.sub("", body)) <= max_len:
-        return s
-    budget = max(1, int(max_len) - 3)
-    out: list[str] = []
-    vis = 0
-    saw_ansi = False
-    pos = 0
-    for m in _ANSI_CLIP_RE.finditer(body):
-        seg = body[pos : m.start()]
-        if seg:
-            take = min(len(seg), budget - vis)
-            if take > 0:
-                out.append(seg[:take])
-                vis += take
-            if vis >= budget:
-                break
-        out.append(m.group(0))
-        saw_ansi = True
-        pos = m.end()
-    if vis < budget and pos < len(body):
-        out.append(body[pos : pos + (budget - vis)])
-    return "".join(out) + "..." + ("\x1b[0m" if saw_ansi else "") + ("\n" if nl else "")
+    """Wrap long console line(s) to `max_len` visible characters per line without dropping information."""
+    return wrap_console_line(s, max_len=max_len)
 
 
 class PureDriveV3:
@@ -1262,6 +1246,32 @@ class DriveSyncThread:
         self.sync_once()
 
 
+def _has_resumed_result_files(out_dir: Path) -> bool:
+    """Return True if `out_dir` contains non-internal checkpoint/result files (`*.json` / `*.partial.jsonl`)."""
+    if not out_dir.is_dir():
+        return False
+    skip_dirs = {"_vr_state", "__pycache__", ".git", ".tmp"}
+    try:
+        for fp in out_dir.rglob("*"):
+            if not fp.is_file():
+                continue
+            try:
+                rel = fp.relative_to(out_dir)
+            except ValueError:
+                continue
+            parts = rel.parts
+            if any(p in skip_dirs or p.startswith(".") for p in parts[:-1]):
+                continue
+            name = fp.name
+            if name.startswith(".") or name == "run.log" or name.endswith(".tmp") or ".tmp." in name:
+                continue
+            if (name.endswith(".json") or name.endswith(".partial.jsonl") or name.endswith(".jsonl")) and fp.stat().st_size > 0:
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def run_colab_launcher(
     *,
     project: str,
@@ -1282,6 +1292,7 @@ def run_colab_launcher(
     skip_resume_names: Sequence[str] = (),
     auto_unassign: bool = True,
     early_prefetch_model: bool = True,
+    early_prefetch_model_fn: Callable[[Path], str | None] | None = None,
     triton_cache_sync: bool = True,
 ) -> int:
     """Execute the full managed Colab run lifecycle after the slim stub extracts the bundle."""
@@ -1325,16 +1336,8 @@ def run_colab_launcher(
             extra_setup_py=extra_setup_py,
         )
 
-        # Start early background model prefetch strictly AFTER `install_runtime_deps` (zero pip race),
-        # overlapping with Triton cache restore, AST preflight, and Drive checkpoint resume.
-        if early_prefetch_model:
-            importlib.invalidate_caches()
-            early_pf = _start_early_model_prefetch(model_id)
-        if want_triton_sync and importlib.util.find_spec("triton") is not None:
-            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
-
-        preflight_check_imports(wroot / proj)
-
+        # Resume Drive checkpoints BEFORE deciding whether to run early model prefetch so a resumed
+        # run never blindly re-downloads an already-completed default `model_id`!
         run_id, run_remote_fid, out_dir, uploaded_sig = resume_from_drive(
             drive,
             project=proj,
@@ -1344,6 +1347,43 @@ def run_colab_launcher(
             skip_resume_exts=skip_resume_exts,
             skip_resume_names=skip_resume_names,
         )
+
+        # Start early background model prefetch strictly AFTER `install_runtime_deps` and
+        # `resume_from_drive`, overlapping with Triton cache restore and AST preflight.
+        if early_prefetch_model:
+            importlib.invalidate_caches()
+            prefetch_mid: str | None = None
+            if early_prefetch_model_fn is not None:
+                try:
+                    prefetch_mid = early_prefetch_model_fn(out_dir)
+                except Exception as exc:
+                    print(
+                        f"[Prefetch] early_prefetch_model_fn note ({exc}); skipping early prefetch",
+                        flush=True,
+                    )
+                    prefetch_mid = None
+                if not prefetch_mid:
+                    print(
+                        "[Prefetch] Skipped early prefetch (early_prefetch_model_fn returned None)",
+                        flush=True,
+                    )
+            else:
+                has_resumed_ckpts = bool(uploaded_sig) or _has_resumed_result_files(out_dir)
+                if has_resumed_ckpts:
+                    print(
+                        f"[Prefetch] Skipped blind early prefetch of {model_id} on resumed run "
+                        "(letting worker fetch only pending models)",
+                        flush=True,
+                    )
+                else:
+                    prefetch_mid = model_id
+            if prefetch_mid:
+                early_pf = _start_early_model_prefetch(prefetch_mid)
+
+        if want_triton_sync and importlib.util.find_spec("triton") is not None:
+            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
+
+        preflight_check_imports(wroot / proj)
     except BaseException:
         if early_pf is not None:
             pf_thr, pf_cancel = early_pf
