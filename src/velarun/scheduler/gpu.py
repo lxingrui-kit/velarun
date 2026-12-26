@@ -845,7 +845,11 @@ class EvalBatchController:
                     self.oom_count = ack_oom_cnt
             worker_max = int(parsed.get("max_batch_size") or 0)
             if worker_max > 0:
-                self.max_bs = min(self.max_bs, worker_max) if self.max_bs > 0 else worker_max
+                self.max_bs = min(self._sched_max_bs, worker_max) if self._sched_max_bs > 0 else worker_max
+            elif self._sched_max_bs > 0:
+                self.max_bs = self._sched_max_bs
+            else:
+                self.max_bs = 0
             live_bs = int(parsed.get("live_bs") or 0)
             if bool(parsed.get("live_bs_reported")) or live_bs > 0:
                 self.live_bs_reported = True
@@ -1057,6 +1061,7 @@ def task_env(
     env.setdefault("VR_COLOR", "1" if runlog.ON else "0")
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
+    env.setdefault("USE_HUB_KERNELS", "0")
     if not cpu:
         if os.name == "posix":
             env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")

@@ -265,6 +265,8 @@ class EvalBatchClient:
         self.batch_size = self.initial_batch_size
         self.min_batch_size = max(1, int(min_batch_size or 1))
         self.max_batch_size = max(0, int(max_batch_size or 0))
+        self._user_max_batch_size = self.max_batch_size
+        self._engine_max_batch_size = 0
         self.tag = str(tag or "[eval]")
         self.backoff = backoff or OomBackoffConfig()
         self.ctrl_path = (
@@ -447,6 +449,31 @@ class EvalBatchClient:
         except OSError:
             pass
 
+    def set_hard_max_batch(self, max_bs: int, *, step: int = 0, phase: str = "") -> int:
+        """Apply or update an engine-enforced fixed-pool ceiling (e.g. `max_rec_slots`) and sync ack.
+
+        Pass `max_bs=0` to clear the engine ceiling (restoring user `max_batch_size`). Never overrides
+        a stricter user-supplied `max_batch_size`. Immediately emits an ack so `EvalBatchController`
+        never issues phantom upshifts above the physical pool capacity.
+        """
+        eng_cap = max(0, int(max_bs or 0))
+        self._engine_max_batch_size = eng_cap
+        if self._user_max_batch_size > 0 and eng_cap > 0:
+            eff_max = min(self._user_max_batch_size, eng_cap)
+        else:
+            eff_max = self._user_max_batch_size or eng_cap
+        prev_max = int(self.max_batch_size)
+        prev_bs = int(self.batch_size)
+        self.max_batch_size = eff_max
+        if eff_max > 0 and self.batch_size > eff_max:
+            self.batch_size = max(self.min_batch_size, eff_max)
+            if self._safe_prev_bs is not None and self._safe_prev_bs > self.batch_size:
+                self._safe_prev_bs = self.batch_size
+        if self.ack_path and (eff_max != prev_max or self.batch_size != prev_bs):
+            self._acked_initial = True
+            self._write_ack(max(0, int(step)), phase=str(phase or self.last_phase or ""))
+        return int(self.batch_size)
+
     def poll_batch(
         self,
         step: int,
@@ -571,15 +598,22 @@ class EvalBatchClient:
                         self.batch_size = upper_init
                         changed = True
                         print(f"{self.tag} B{old_bs} → B{upper_init}  (phase={phase_s} reset)", flush=True)
-                elif self._last_oom_was_capped or (
-                    self.batch_size <= self.min_batch_size and upper_init > self.min_batch_size
-                ):
-                    # Escaping a capped/B1 heavy phase (e.g. white-box cap=2 -> B1) back to normal eval
+                elif self._last_oom_was_capped:
+                    # Escaping an explicitly capped heavy phase (e.g. white-box cap=2 -> B1) back to normal eval
                     if self.batch_size < upper_init:
                         old_bs = self.batch_size
                         self.batch_size = upper_init
                         changed = True
                         print(f"{self.tag} B{old_bs} → B{upper_init}  (phase={phase_s} reset)", flush=True)
+                elif self.batch_size <= self.min_batch_size and upper_init > self.min_batch_size:
+                    # Escaping an uncapped B=1 OOM phase with unknown new prompt length: recover gently
+                    # (<=16) instead of jumping straight to B64 into a potentially long phase (e.g. mc_judge)!
+                    safe_recover = min(upper_init, max(self.min_batch_size * 2, min(16, upper_init)))
+                    if self.batch_size < safe_recover:
+                        old_bs = self.batch_size
+                        self.batch_size = safe_recover
+                        changed = True
+                        print(f"{self.tag} B{old_bs} → B{safe_recover}  (phase={phase_s} reset)", flush=True)
                 else:
                     # Unknown new prompt length after uncapped OOM: keep min(cur_bs, initial_bs) so we
                     # never blindly jump ABOVE an OOM-clamped BS into a potentially longer phase!
@@ -761,10 +795,9 @@ class EvalBatchClient:
         self._last_oom_step = step_i
         self.oom_count += 1
         self.last_oom_phase = str(phase or "")
-        self._last_oom_was_capped = bool(
-            (act_bs > 0 and act_bs < int(self.batch_size))
-            or (self._last_cap > 0 and self._last_cap < self.initial_batch_size)
-        )
+        # Only treat an OOM as externally capped when the caller passed an explicit `cap=` override
+        # (e.g. white-box `cap=2`), NOT when VRAM watermark/token-budget throttled `act_bs < batch_size`!
+        self._last_oom_was_capped = bool(self._last_cap > 0 and self._last_cap < self.initial_batch_size)
         self._ctrl_stat_sig = None
         self.oom_ceiling = failed_bs if self.oom_ceiling is None else min(self.oom_ceiling, failed_bs)
         self.batch_size = fallback_bs

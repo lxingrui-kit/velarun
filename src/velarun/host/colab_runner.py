@@ -1229,6 +1229,7 @@ def run_colab_launcher(
 
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    os.environ.setdefault("USE_HUB_KERNELS", "0")
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
     clean_gpu_orphans(reap_pat)
