@@ -115,7 +115,8 @@ def build_job_telemetry_summary(
     gpu_u = list(tel.get("gpu_util") or ())
     mem_u = list(tel.get("mem_util") or ())
     pwr_w = list(tel.get("power_w") or ())
-    n_samples = max(len(vram_s), len(gpu_u))
+    rss_s = list(tel.get("rss_gb") or ())
+    n_samples = max(len(vram_s), len(gpu_u), len(rss_s))
     if n_samples <= 0 and not scheduler_stats:
         return None
     payload: dict[str, Any] = {
@@ -129,6 +130,8 @@ def build_job_telemetry_summary(
     }
     if pwr_w:
         payload["power_w"] = _pct_summary(pwr_w)
+    if rss_s:
+        payload["rss_used_gb"] = _pct_summary(rss_s)
     if scheduler_stats:
         payload["scheduler"] = dict(scheduler_stats)
     return payload
@@ -240,6 +243,23 @@ class Monitor:
         ram = self._ram_probe() if self._ram_probe else None
         l1, ncpu = gpu_mod.cpu_load()
 
+        # Sample per-worker Host RAM (RSS) outside the lock so `/proc` / Win32 queries never stall callers.
+        with self._lock:
+            rss_targets = [
+                (nm, int(rec.get("pid") or 0), int(rec.get("sid") or 0))
+                for nm, rec in self._active.items()
+                if int(rec.get("pid") or 0) > 0 or int(rec.get("sid") or 0) > 0
+            ]
+        job_rss: dict[str, float] = {}
+        for nm, pid_i, sid_i in rss_targets:
+            rss_val = 0.0
+            if os.name == "posix" and sid_i > 0:
+                rss_val = gpu_mod.sid_rss_gb(sid_i)
+            if rss_val <= 0.0 and pid_i > 0:
+                rss_val = gpu_mod.pid_rss_gb(pid_i)
+            if rss_val > 0.0:
+                job_rss[nm] = rss_val
+
         with self._lock:
             self.used_gb = dict(used)
             for g, u in used.items():
@@ -252,6 +272,20 @@ class Monitor:
             self.load1 = l1
             self.n_cpu = ncpu
             self._last_sample_mono = time.monotonic()
+            for nm, rss_v in job_rss.items():
+                rec = self._active.get(nm)
+                if rec is None:
+                    continue
+                rec["live_rss_gb"] = round(float(rss_v), 3)
+                rec["peak_rss_gb"] = round(max(float(rec.get("peak_rss_gb") or 0.0), float(rss_v)), 3)
+                # Latch baseline RSS once worker has been alive >= 15s (post-import / model-load settling)
+                started_m = float(rec.get("started") or 0.0)
+                if rec.get("rss_baseline_gb") is None and started_m > 0.0 and (self._last_sample_mono - started_m) >= 15.0:
+                    rec["rss_baseline_gb"] = round(float(rss_v), 3)
+                tel = rec.setdefault("_tel", {"vram_gb": [], "gpu_util": [], "mem_util": [], "power_w": [], "rss_gb": []})
+                rss_list = tel.setdefault("rss_gb", [])
+                if len(rss_list) < 20000:
+                    rss_list.append(round(float(rss_v), 3))
             self._sync_live_vram_watermarks_locked(used, apps, util=util, mem_util=mem_u, power_w=pwr)
             snap_jobs = {
                 name: {
@@ -261,6 +295,8 @@ class Monitor:
                     "started_at": rec.get("started_wall") or rec.get("started"),
                     "vram_gb": round(float(rec.get("live_peak_gb") or rec.get("vram_est") or 0.0), 2),
                     "live_peak_gb": round(float(rec.get("live_peak_gb") or 0.0), 2),
+                    "live_rss_gb": round(float(rec.get("live_rss_gb") or 0.0), 2),
+                    "peak_rss_gb": round(float(rec.get("peak_rss_gb") or 0.0), 2),
                     "cur_bs": rec.get("cur_bs"),
                     "rung": f"B{rec['cur_bs']}" if rec.get("cur_bs") else "",
                     "graph_mode": rec.get("graph_mode", ""),

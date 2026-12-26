@@ -54,10 +54,12 @@ from velarun.worker.torch_guard import (
     peak_gb,
     preimport_dynamo_and_generation,
     probe_cuda_flash_attn,
+    process_rss_gb,
     reset_sdpa_guard_state,
     resolve_auto_batch_size,
     strip_think_block,
     sync_ms,
+    trim_host_heap,
 )
 
 __all__ = [
@@ -106,6 +108,7 @@ __all__ = [
     "peak_gb",
     "preimport_dynamo_and_generation",
     "probe_cuda_flash_attn",
+    "process_rss_gb",
     "publish_artifact",
     "read_nogo_signal",
     "replace_with_retry",
@@ -114,6 +117,7 @@ __all__ = [
     "signal_nogo",
     "strip_think_block",
     "sync_ms",
+    "trim_host_heap",
     "verify_scheduler_handshake",
     "wilson_ci",
 ]

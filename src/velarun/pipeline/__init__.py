@@ -16,6 +16,19 @@ from velarun.pipeline.eval_runner import (
     run_resumable_eval,
 )
 from velarun.pipeline.gates import Gate, Versus, clause_holds, evaluate_gates, parse_clause
+from velarun.pipeline.isolated_runner import (
+    IsolatedChainSummary,
+    IsolatedGroupResult,
+    IsolatedModelGroupRunner,
+    IsolatedTaskSpec,
+)
+from velarun.pipeline.isolation import (
+    TaintedWorkerExit,
+    TaskAuditReport,
+    TaskIsolationPolicy,
+    TaskSandbox,
+    reset_managed_engine,
+)
 from velarun.pipeline.prefetch import (
     AssetHandle,
     AssetSpec,
@@ -41,6 +54,10 @@ __all__ = [
     "AsyncAssetPool",
     "AsyncStagePrefetcher",
     "Gate",
+    "IsolatedChainSummary",
+    "IsolatedGroupResult",
+    "IsolatedModelGroupRunner",
+    "IsolatedTaskSpec",
     "PARTIAL_EXT",
     "PartialAppendSession",
     "PartialHeartbeatThread",
@@ -56,6 +73,10 @@ __all__ = [
     "Stage",
     "StagePrefetchSpec",
     "StageResult",
+    "TaintedWorkerExit",
+    "TaskAuditReport",
+    "TaskIsolationPolicy",
+    "TaskSandbox",
     "Versus",
     "append_partial_records",
     "clause_holds",
@@ -67,6 +88,7 @@ __all__ = [
     "parse_clause",
     "partial_path_for",
     "prewarm_safetensors_pagecache",
+    "reset_managed_engine",
     "run_celeris_resumable_eval",
     "run_resumable_eval",
 ]

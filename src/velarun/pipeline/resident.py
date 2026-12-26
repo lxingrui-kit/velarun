@@ -32,8 +32,15 @@ import traceback
 from typing import Any, Callable, Literal, Sequence
 
 from velarun.logging import runlog as _rl
+from velarun.pipeline.isolation import (
+    TaintedWorkerExit,
+    TaskAuditReport,
+    TaskIsolationPolicy,
+    TaskSandbox,
+    _cuda_allocated_gb,
+)
 from velarun.pipeline.prefetch import AsyncStagePrefetcher, StagePrefetchSpec
-from velarun.worker.torch_guard import clear_cuda, reset_sdpa_guard_state
+from velarun.worker.torch_guard import clear_cuda, process_rss_gb, reset_sdpa_guard_state, trim_host_heap
 
 _DBLBUF_WARMUP_LOCK = threading.Lock()
 _ACTIVE_DBLBUF_GATE: threading.Event | None = None
@@ -346,6 +353,7 @@ class _CpuDoubleBuffer:
         avail_ram_fn: Callable[[], float | None],
         log_prefix: str,
         warmup_wait_s: float = 60.0,
+        min_free_headroom_gb: float = 12.0,
     ) -> None:
         self._loader = loader
         self._enabled = bool(enabled) and (loader is not None)
@@ -353,6 +361,7 @@ class _CpuDoubleBuffer:
         self._avail_ram_fn = avail_ram_fn
         self._log_prefix = log_prefix
         self._warmup_wait_s = max(0.0, float(warmup_wait_s))
+        self._min_free_headroom_gb = max(0.0, float(min_free_headroom_gb))
         self._lock = threading.Lock()
         self._generation: int = 0
         self._target_model_id: str | None = None
@@ -430,7 +439,9 @@ class _CpuDoubleBuffer:
             return False
         est_gb = estimate_model_size_gb(model_id, local_path=local_path)
         disk_gb = float(est_gb) if est_gb is not None else 0.0
-        need_gb = max(8.0, disk_gb * self._ram_factor + 4.0)
+        # Require generous free RAM headroom above model load footprint so task-level CPU caches
+        # never collide with a 14-18 GiB background CPU model load on <=64 GiB VMs.
+        need_gb = max(8.0, disk_gb * self._ram_factor + max(4.0, self._min_free_headroom_gb))
         try:
             avail_gb = self._avail_ram_fn()
         except Exception:
@@ -489,9 +500,27 @@ class _CpuDoubleBuffer:
                 warmup_gate.wait(timeout=min(0.25, rem))
         if self._cancelled.is_set() or self._generation != expected_gen:
             return
+        # Re-check live Host RAM AFTER warmup wait: if the active GPU task already allocated
+        # large CPU caches during warmup, skip double-buffering instead of tipping the VM into OOM!
+        try:
+            live_avail = self._avail_ram_fn()
+        except Exception:
+            live_avail = avail_gb
+        if live_avail is not None and float(live_avail) < float(need_gb):
+            with self._lock:
+                self._skipped_models.add(model_id)
+                if self._generation == expected_gen and self._target_model_id == model_id:
+                    self._target_model_id = None
+                    self._started = False
+            _atomic_print(
+                f"{self._log_prefix} Skip host-RAM double-buffer for {model_id} after warmup "
+                f"(live avail_ram={float(live_avail):.1f}G < need={need_gb:.1f}G)"
+            )
+            return
+        eff_avail = float(live_avail) if live_avail is not None else float(avail_gb)
         _atomic_print(
             f"{self._log_prefix} Host-RAM double-buffering next model={model_id} in background "
-            f"(avail_ram={avail_gb:.1f}G >= need={need_gb:.1f}G)"
+            f"(avail_ram={eff_avail:.1f}G >= need={need_gb:.1f}G)"
         )
         t0 = time.perf_counter()
         try:
@@ -584,7 +613,14 @@ class _CpuDoubleBuffer:
 
 @dataclass
 class ResidentModelContext:
-    """Live per-model state held resident in GPU memory across consecutive same-model tasks."""
+    """Live per-model state held resident in GPU memory across consecutive same-model tasks.
+
+    Zero-Trust capability boundaries:
+      - `engine`: canonical managed inference engine slot (e.g. `celeris.Celeris`), owned and
+        cleaned up deterministically by `ResidentChainRunner` across hot-switches and unloads.
+      - `task_scratch`: per-task ephemeral dict wiped unconditionally after every task exits.
+      - `extras`: legacy per-model shared cache (kept synced with `engine` via `"celeris_engine"`).
+    """
 
     model_id: str
     model: Any
@@ -594,6 +630,48 @@ class ResidentModelContext:
     local_model_path: str | None = None
     load_s: float = 0.0
     current_assets: dict[str, Any] = field(default_factory=dict)
+    engine: Any = None
+    task_scratch: dict[str, Any] = field(default_factory=dict)
+
+    def get_or_create_engine(self, factory: Callable[[], Any]) -> Any:
+        """Return the managed resident engine (creating it once via `factory` if absent)."""
+        if self.engine is None and isinstance(self.extras, dict):
+            legacy = self.extras.get("celeris_engine")
+            if legacy is not None:
+                self.engine = legacy
+        if self.engine is None:
+            self.engine = factory()
+            if isinstance(self.extras, dict):
+                self.extras["celeris_engine"] = self.engine
+        return self.engine
+
+    def set_engine(self, engine: Any) -> Any:
+        """Bind a managed engine to this model context (closing any superseded engine cleanly)."""
+        if self.engine is not None and self.engine is not engine:
+            self.close_engine()
+        self.engine = engine
+        if isinstance(self.extras, dict):
+            if engine is None:
+                self.extras.pop("celeris_engine", None)
+            else:
+                self.extras["celeris_engine"] = engine
+        return engine
+
+    def close_engine(self) -> None:
+        """Deterministically close the managed engine (and clear legacy `"celeris_engine"` alias)."""
+        eng = self.engine
+        self.engine = None
+        if isinstance(self.extras, dict):
+            legacy = self.extras.pop("celeris_engine", None)
+            if eng is None:
+                eng = legacy
+        if eng is not None:
+            close_fn = getattr(eng, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 @dataclass
@@ -633,6 +711,12 @@ class ResidentChainSummary:
     model_loads: int = 0
     elapsed_s: float = 0.0
     prefetch_stats: dict[str, Any] = field(default_factory=dict)
+    audit_reports: list[dict[str, Any]] = field(default_factory=list)
+    taint_recycles: int = 0
+
+    @property
+    def ok(self) -> bool:
+        return not self.failed
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -643,6 +727,8 @@ class ResidentChainSummary:
             "model_loads": int(self.model_loads),
             "elapsed_s": float(self.elapsed_s),
             "prefetch_stats": dict(self.prefetch_stats),
+            "audit_reports": list(self.audit_reports),
+            "taint_recycles": int(self.taint_recycles),
         }
 
 
@@ -704,6 +790,8 @@ class ResidentChainRunner:
         host_ram_double_buffer: bool = True,
         double_buffer_ram_factor: float = 2.5,
         double_buffer_warmup_wait_s: float = 60.0,
+        double_buffer_min_free_gb: float = 12.0,
+        isolation_policy: TaskIsolationPolicy | None = None,
         on_task_start: Callable[[ResidentTaskSpec, int, int], None] | None = None,
         on_task_complete: Callable[[ResidentTaskSpec, float], None] | None = None,
         on_task_error: Callable[[ResidentTaskSpec, BaseException, str], None] | None = None,
@@ -731,6 +819,10 @@ class ResidentChainRunner:
         self.host_ram_double_buffer = bool(host_ram_double_buffer)
         self.double_buffer_ram_factor = float(double_buffer_ram_factor)
         self.double_buffer_warmup_wait_s = max(0.0, float(double_buffer_warmup_wait_s))
+        self.double_buffer_min_free_gb = max(0.0, float(double_buffer_min_free_gb))
+        self.isolation_policy: TaskIsolationPolicy = (
+            isolation_policy if isolation_policy is not None else TaskIsolationPolicy()
+        )
         self.on_task_start = on_task_start
         self.on_task_complete = on_task_complete
         self.on_task_error = on_task_error
@@ -744,9 +836,11 @@ class ResidentChainRunner:
         seen_ctls: set[int] = set()
         try:
             ctx.current_assets.clear()
+            ctx.task_scratch.clear()
             if self.model_unloader is not None:
                 self.model_unloader(ctx)
         finally:
+            ctx.close_engine()
             # Defensively close/release any engine-like objects & reset any EvalBatchClient in ctx.extras/meta
             for container in (ctx.extras, ctx.meta):
                 if not isinstance(container, dict):
@@ -965,17 +1059,24 @@ class ResidentChainRunner:
             avail_ram_fn=_host_avail_ram_gb,
             log_prefix=self.log_prefix,
             warmup_wait_s=self.double_buffer_warmup_wait_s,
+            min_free_headroom_gb=self.double_buffer_min_free_gb,
         )
+        sandbox = TaskSandbox(self.isolation_policy)
 
         cur_ctx: ResidentModelContext | None = None
+        steady_vram_gb: float | None = None
+        steady_rss_gb: float | None = None
         completed: list[str] = []
         failed: dict[str, str] = {}
         task_telemetry: list[dict[str, Any]] = []
+        audit_reports: list[dict[str, Any]] = []
         hot_switches = 0
         model_loads = 0
+        taint_recycles = 0
         pf_stats: dict[str, Any] = {}
         t_all0 = time.perf_counter()
         loader_accepts_cpu = _accepts_kwarg(self.model_loader, "cpu_preloaded")
+        tainted_exit_exc: TaintedWorkerExit | None = None
 
         try:
             for idx, task in enumerate(pending, start=1):
@@ -993,10 +1094,12 @@ class ResidentChainRunner:
                 did_hot_switch = False
                 task_failed = False
                 next_task = pending[idx] if idx < len(pending) else None
+                next_same_model = next_task is not None and next_task.model_id == task.model_id
                 next_diff_model = next(
                     (pending[j].model_id for j in range(idx, len(pending)) if pending[j].model_id != task.model_id),
                     None,
                 )
+                sb_snap = None
                 try:
                     pf_res = prefetcher.get(task.name, raise_on_error=False)
                     if pf_res is not None and pf_res.error:
@@ -1012,6 +1115,8 @@ class ResidentChainRunner:
                             )
                             old_ctx = cur_ctx
                             cur_ctx = None
+                            steady_vram_gb = None
+                            steady_rss_gb = None
                             self._unload_context(old_ctx)
                             del old_ctx
 
@@ -1052,6 +1157,8 @@ class ResidentChainRunner:
                             load_s=ld_dt,
                         )
                         raw_loaded = None
+                        steady_vram_gb = None
+                        steady_rss_gb = None
                         model_loads += 1
                         fold_s = float(pf_res.folded_s) if pf_res is not None else 0.0
                         src_tag = (
@@ -1081,6 +1188,12 @@ class ResidentChainRunner:
                         dbl_buf.schedule(next_diff_model, prefetcher, warmup_gate=task_warmup_gate)
 
                     cur_ctx.current_assets = dict(pf_res.assets) if (pf_res is not None and pf_res.assets) else {}
+                    cur_ctx.task_scratch.clear()
+                    # Sync legacy `extras["celeris_engine"]` into managed `ctx.engine` before snapshot
+                    if cur_ctx.engine is None and isinstance(cur_ctx.extras, dict) and cur_ctx.extras.get("celeris_engine") is not None:
+                        cur_ctx.engine = cur_ctx.extras["celeris_engine"]
+                    if self.isolation_policy.enabled:
+                        sb_snap = sandbox.snapshot(cur_ctx.model, had_engine=(cur_ctx.engine is not None))
                     if self.record_autoprof:
                         try:
                             from velarun.profiler import autoprof as _vr_prof  # type: ignore[import-not-found]
@@ -1140,15 +1253,86 @@ class ResidentChainRunner:
                     dbl_buf.release_warmup_gate()
                     if cur_ctx is not None:
                         cur_ctx.current_assets.clear()
+                        cur_ctx.task_scratch.clear()
+                        if cur_ctx.engine is None and isinstance(cur_ctx.extras, dict) and cur_ctx.extras.get("celeris_engine") is not None:
+                            cur_ctx.engine = cur_ctx.extras["celeris_engine"]
                     if pf_res is not None:
                         pf_res.release()
                         pf_res = None
+
+                    # Zero-Trust post-task audit, mechanical hook/patch restoration, heap trim & Taint-Recycle
+                    audit_rep: TaskAuditReport | None = None
+                    if self.isolation_policy.enabled and cur_ctx is not None and sb_snap is not None:
+                        audit_rep = sandbox.audit_and_cleanup(
+                            sb_snap,
+                            cur_ctx.model,
+                            task_name=task.name,
+                            engine=cur_ctx.engine,
+                            task_failed=task_failed,
+                            next_same_model=next_same_model,
+                            steady_vram_gb=steady_vram_gb,
+                            steady_rss_gb=steady_rss_gb,
+                        )
+                        audit_reports.append(audit_rep.to_dict())
+                        if not audit_rep.clean:
+                            notes = []
+                            if audit_rep.stripped_hooks:
+                                notes.append(f"stripped_hooks={audit_rep.stripped_hooks}")
+                            if audit_rep.restored_forward_patches:
+                                notes.append(f"restored_fwd={audit_rep.restored_forward_patches}")
+                            if audit_rep.restored_module_patches:
+                                notes.append(f"restored_mod={audit_rep.restored_module_patches}")
+                            if audit_rep.restored_globals:
+                                notes.append(f"restored_globals={audit_rep.restored_globals}")
+                            if audit_rep.taint_reasons:
+                                notes.append(f"taint={audit_rep.taint_reasons}")
+                            sev = "[ALERT][STATE_CONTAMINATION]" if audit_rep.tainted else "[WARN][ZERO_TRUST_CLEANUP]"
+                            _atomic_print(
+                                f"{self.log_prefix} {sev} task={task.name} ({', '.join(notes)}) "
+                                f"audit={audit_rep.audit_ms:.1f}ms"
+                            )
+                        # Latch steady-state baseline after first clean task establishes resident engine
+                        if not audit_rep.tainted and not task_failed and steady_vram_gb is None:
+                            steady_vram_gb = _cuda_allocated_gb()
+                            steady_rss_gb = process_rss_gb()
+
                     # Avoid empty_cache() allocator teardown on healthy same-model hot-switches!
                     switching_model = next_task is None or next_task.model_id != task.model_id
                     if self.clear_cuda_between_tasks and (task_failed or switching_model):
                         clear_cuda(release_workspaces=bool(task_failed))
                     elif task_failed:
                         gc.collect()
+                        trim_host_heap()
+
+                    # Taint-Recycle quarantine: NEVER carry a tainted worker state into the next task!
+                    has_more_tasks = any((not pending[j].is_done()) for j in range(idx, len(pending)))
+                    if audit_rep is not None and audit_rep.tainted and has_more_tasks:
+                        want_proc_exit = bool(
+                            self.isolation_policy.exit_on_taint
+                            or os.environ.get("VR_ZERO_TRUST_TAINT_EXIT", "0").strip() == "1"
+                        )
+                        taint_recycles += 1
+                        if want_proc_exit:
+                            _atomic_print(
+                                f"{self.log_prefix} [ALERT][TAINT_RECYCLE] task={task.name} tainted worker "
+                                f"({audit_rep.taint_reasons}) -> exiting with rc={TaintedWorkerExit(audit_rep).code} "
+                                "for clean OS process respawn!"
+                            )
+                            tainted_exit_exc = TaintedWorkerExit(audit_rep)
+                        elif self.isolation_policy.taint_recycle_in_process_reload and cur_ctx is not None:
+                            _atomic_print(
+                                f"{self.log_prefix} [WARN][TAINT_RECYCLE] task={task.name} tainted resident state "
+                                f"({audit_rep.taint_reasons}) -> forcing clean model reload before next task!"
+                            )
+                            old_t = cur_ctx
+                            cur_ctx = None
+                            steady_vram_gb = None
+                            steady_rss_gb = None
+                            self._unload_context(old_t)
+                            del old_t
+
+                if tainted_exit_exc is not None:
+                    raise tainted_exit_exc
         finally:
             with _DBLBUF_WARMUP_LOCK:
                 if _ACTIVE_DBLBUF_GATE is not None:
@@ -1171,7 +1355,9 @@ class ResidentChainRunner:
                             "failed": len(failed),
                             "model_loads": int(model_loads),
                             "hot_switches": int(hot_switches),
+                            "taint_recycles": int(taint_recycles),
                             "tasks": task_telemetry,
+                            "audits": audit_reports,
                         },
                     )
                 except Exception:
@@ -1187,6 +1373,7 @@ class ResidentChainRunner:
             f"\n{self.log_prefix} CHAIN DONE in {tot_s:.1f}s | completed={len(completed)} "
             f"| skipped={len(skipped)} | failed={len(failed)} "
             f"| model_loads={model_loads} | hot_switches={hot_switches}"
+            + (f" | taint_recycles={taint_recycles}" if taint_recycles else "")
         )
         return ResidentChainSummary(
             completed=completed,
@@ -1196,4 +1383,6 @@ class ResidentChainRunner:
             model_loads=model_loads,
             elapsed_s=tot_s,
             prefetch_stats=pf_stats,
+            audit_reports=audit_reports,
+            taint_recycles=taint_recycles,
         )

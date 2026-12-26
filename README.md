@@ -2,7 +2,7 @@
 
 > **Zero-dependency single-node (single- & multi-GPU) cloud GPU orchestration, persistent resident execution, live dynamic batching, item-level resumable eval, zero-touch profiling, anti-bypass linting, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+.**
 >
-> **Version**: `0.3.4` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
+> **Version**: `0.4.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
 
 ---
 
@@ -13,7 +13,11 @@
   - **Pure In-Memory JIT VRAM Tuning**: starts clean every run with live telemetry + thread-safe v2 IPC `hot_ctrl` upshifting and OOM bracket learning purely in memory (no cross-run profile pollution unless explicitly opted in via `--persist-vram-profile` / `--persist-perf-profile`).
   - **Live Dynamic Eval Batch Upshifting (`hot_ctrl` + `EvalBatchController`)**: headroom-scaled stabilization window (`18s–45s`), `8x/4x/2x/1.5x/1.25x` fast-jump + OOM bracket bisection, OLS empirical VRAM slope prediction, fixed-pool ceiling awareness (`hard_max_batch` / `fixed_pool`), demand-saturation gate, and sustained-headroom cooldown reprobe.
   - **Clean Console Telemetry & Single-Authority Heartbeat**: compact regular `[vr-par]` beats with mode-synced colors (`FULL` / `PIECEWISE` / `EAGER`), 10-beat timestamp/phase status cadence, ANSI-safe line wrapping, and exclusive `[step-hb]` ownership when paired with Celeris (`run_resumable_eval` owns global resumed+pending totals; `EvalBatchClient.report_progress` owns non-resumable runs).
-  - **Resilience & Budget Guards**: `rc=85` graceful session deadline drain (`VR_SESSION_DEADLINE_TS`), `rc=86` FlashAttention eviction solo retry, `rc=88` NO-GO preemption, `rc=137` Host-RAM SIGKILL rung step-down, `EtaOverrunGuard`, and 2-tier disk warn/abort (`rc=3`).
+  - **Resilience & Zero-Trust Budget Guards**: `rc=85` graceful session deadline drain (`VR_SESSION_DEADLINE_TS`), `rc=86` FlashAttention eviction solo retry, `rc=87` NO-GO preemption, `rc=88` Zero-Trust Taint-Recycle clean respawn (`TAINTED_RECYCLE_EXIT_CODE`), `rc=89` pre-OOM-kill Host-RAM Watchdog recycle (`RAM_PRESSURE_RECYCLE_EXIT_CODE`), `rc=137` SIGKILL rung step-down, per-attempt isolated `VR_WORKER_TMPDIR` auto-cleanup, unique per-attempt IPC nonces, `EtaOverrunGuard`, and 2-tier disk warn/abort (`rc=3`).
+- **4-Layer Zero-Trust Isolation Architecture (`IsolatedModelGroupRunner` + `TaskSandbox` + OS Allocator Hygiene)**:
+  - **L1 Process-Per-Model-Group Isolation (`velarun.pipeline.isolated_runner` / `IsolatedModelGroupRunner`)**: Zero-CUDA parent orchestrator owns `AsyncAssetPool` (model downloads + `posix_fadvise` OS Page Cache prewarm + post-group disk pruning) and spawns one fresh OS subprocess per `model_id` group. Cross-model switches get 100% OS-level VRAM/RAM/CUDA/heap reclamation while same-model tasks keep `0.0s` hot-switching; tainted (`rc=88`) or RAM-pressured (`rc=89`) children respawn cleanly for remaining pending tasks with zero-progress loop guards.
+  - **L2 Same-Model Zero-Trust Sandbox (`velarun.pipeline.isolation` / `TaskSandbox` & `TaskIsolationPolicy`)**: Mechanical post-task boundary audit inside `ResidentChainRunner` strips leaked PyTorch hooks, restores un-sanctioned `mod.forward` and recurrent kernel monkeypatches (preserving Celeris-sanctioned fused/graph-safe wrappers), restores PyTorch global flags & `os.environ` deltas, manages canonical `ctx.engine` & auto-wiped `ctx.task_scratch`, resets `hybrid_prefix_cache` without destroying fixed VRAM pools/CUDA Graphs, runs `trim_host_heap()`, and checks residual VRAM/RSS/`avail_ram`/sticky CUDA errors — triggering clean in-process reload or `TaintedWorkerExit(rc=88)`.
+  - **L3 OS Allocator Hygiene & Live Host-RAM Watchdog**: Automatic POSIX `MALLOC_ARENA_MAX=2` + `MALLOC_MMAP_THRESHOLD_=524288` (prevents Linux glibc 32 MiB threshold ratcheting from pinning multi-GB CPU tensor caches), `trim_host_heap()` (`malloc_trim(0)`), cross-platform `process_rss_gb()` / `pid_rss_gb()`, live `[ALERT][HOST_RAM_LOW]` / `[ALERT][HOST_RAM_GROWTH]` / `[ALERT][HOST_RAM_RECYCLE]`, and post-warmup live RAM re-checks in `_CpuDoubleBuffer`.
 - **Persistent Resident Chain Runner (`velarun.pipeline.resident` / `ResidentChainRunner`)**:
   - Runs multi-model / multi-suite evaluation chains inside a **single long-lived GPU worker process**: ~`0.0s` hot switching across consecutive same-model tasks (preserving live weights, tokenizer, `extras`, and compiled/fused engine state).
   - **Resume-Aware RAII Async Prefetch & `smallest_first` Ordering**: skips downloading models whose tasks are already finished on resume, overlaps next-model downloads/dataset prep with active GPU compute (`AsyncStagePrefetcher` / `AsyncAssetPool`), and supports `defer_next_model_until_loaded=True`.
@@ -21,7 +25,7 @@
   - **Deterministic Zero-Leak Teardown & Fault Isolation**: detaches GPU parameter/buffer storage on unload, clears Celeris/Accelerate/cuBLAS/cuFFT workspaces, recursively clears traceback frames on isolated task failures, and runs O(k) sort-first `_diagnose_cuda_leaks` (including `view._base` detection).
 - **Default-On Item-Level Resumable Eval & Dynamic NO-GO Gates (`velarun.pipeline.eval_runner`, `velarun.worker`)**:
   - `run_resumable_eval` and one-stop `run_celeris_resumable_eval` wire `EvalBatchClient`, `Celeris`, coalesced `*.partial.jsonl` atomic append/fsync (`config_sig`-tagged), `PartialHeartbeatThread` background push, and `check_session_deadline` out of the box.
-  - Dynamic per-arm early stopping via `ArmNoGoMonitor` & `DeltaPpGate` (`rc=88` scheduler IPC preemption), pure-Python `wilson_ci` / `exact_mcnemar_two_sided`, and `batched_gram_svdvals` / `batched_top_r_left_singular` (GPU Gram + CPU LAPACK `eigvalsh`/`eigh`, up to 16.5x faster than GPU cuSOLVER on small recurrent-state matrices, with `return_on_cpu=True`).
+  - Dynamic per-arm early stopping via `ArmNoGoMonitor` & `DeltaPpGate` (`rc=87` scheduler IPC preemption), pure-Python `wilson_ci` / `exact_mcnemar_two_sided`, and `batched_gram_svdvals` / `batched_top_r_left_singular` (GPU Gram + CPU LAPACK `eigvalsh`/`eigh`, up to 16.5x faster than GPU cuSOLVER on small recurrent-state matrices, with `return_on_cpu=True`).
 - **Zero-Touch Statistical Profiler & Live `[ALERT]` Detectors (`velarun.profiler` / `vr-prof`)**:
   - Subprocess `sitecustomize.py` hook (`VR_AUTOPROF=1`, 4 Hz main-thread stack sampler, `<0.1%` overhead, zero CUDA sync) with sliding-window live `[ALERT]` emission: `PYTHON_OVERHEAD`, `CUDA_HOST_SYNC`, `VRAM_MONOTONIC_LEAK`, and `GPU_UNDERUTILIZED`.
   - Attributes GPU small-matrix stalls to `cusolver_linalg`, tracks `[step-hb]` phase timelines, and emits machine-readable `perf_ticket.json` + Markdown summaries.
@@ -29,7 +33,7 @@
   - `vr-colab-cell --scan-dir <proj>` AST-scans all unconditional third-party imports (including lazy function imports) and generates a slim, regression-proof Colab single-cell runner with: startup GPU orphan reaper, `start_new_session=True` + `os.killpg` clean Ctrl+C cleanup (keeping runtime alive on manual Stop), automatic `runtime.unassign()` on finish/error, pure-Python Drive API v3 zero-mount sync & `RUN_ID` auto-resume, safe Triton accel stack + `--only-binary=:all:` zero-compile tries, and `HF_TOKEN` injection.
   - Reliable Vast.ai / RunPod CLI + REST API `destroy`/`stop` auto-shutdown (`vr-pod`), `/tmp` warm state (`vr-warm-state`), and single-core CPU responsiveness benchmark (`cpu_single_core_bench`).
 - **Strict Anti-Bypass AST Linter (`velarun.lint` / `vr-lint --strict`)**:
-  - Static pre-push / CI gate blocking silent inference regressions and agent shortcuts (`BYPASS_CELERIS_GENERATE`, `UNJUSTIFIED_DOWNGRADE`, `LOCKED_EVAL_BS_ONE`, `SERIAL_SINGLE_ITEM_DECODE`, `RAW_AUTOREGRESSIVE_LOOP`, `STATIC_BATCH_LOOP`, `OOM_SWALLOWED_IN_EXCEPT`, `MISSING_BATCH_CTL_WIRE`, `MISSING_EVAL_BATCH_CLIENT`, `BYPASSED_VELARUN_SCHEDULER`, `DISCARDED_POLL_BATCH_RESULT`, `PREFILL_FULL_VOCAB_LOGITS`, `GPU_SMALL_BATCH_CUSOLVER`, `FRAGILE_CACHE_ATTR_ACCESS`, `UNCLOSED_CELERIS_ENGINE`, `MISSING_ITEM_RESUME`).
+  - Static pre-push / CI gate blocking silent inference regressions and agent shortcuts (`BYPASS_CELERIS_GENERATE`, `UNJUSTIFIED_DOWNGRADE`, `LOCKED_EVAL_BS_ONE`, `SERIAL_SINGLE_ITEM_DECODE`, `RAW_AUTOREGRESSIVE_LOOP`, `STATIC_BATCH_LOOP`, `OOM_SWALLOWED_IN_EXCEPT`, `MISSING_BATCH_CTL_WIRE`, `MISSING_EVAL_BATCH_CLIENT`, `BYPASSED_VELARUN_SCHEDULER`, `DISCARDED_POLL_BATCH_RESULT`, `PREFILL_FULL_VOCAB_LOGITS`, `GPU_SMALL_BATCH_CUSOLVER`, `FRAGILE_CACHE_ATTR_ACCESS`, `UNCLOSED_CELERIS_ENGINE`, `BOUND_METHOD_CYCLE_RESTORE`, `UNBOUNDED_CPU_TENSOR_CACHE`, `UNMANAGED_RESIDENT_ENGINE`, `MISSING_ITEM_RESUME`).
 - **Fast Model Downloader, Dynamic FLA Preflight & Dual-Track Sync (`velarun.models`, `velarun.preflight`, `velarun.storage`)**:
   - `hf_xet` + `hf_transfer` with stall-guarded `SlowDownloadAbort`, disk-budgeted `AsyncModelPrefetcher`, and `prune_unused_hf_models`.
   - Zero-weight `meta`-device `vr-preflight` with dynamic 43-arch `fla` auto-registration and fast-kernel checks (avoiding false `causal-conv1d` warnings on token-shift architectures like RWKV-7).
@@ -44,10 +48,10 @@ Zero mandatory package dependencies (pure Python 3.10+ stdlib core):
 ```bash
 pip install git+https://github.com/lxingrui-kit/velarun.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui-kit/velarun.git@v0.3.4
+pip install git+https://github.com/lxingrui-kit/velarun.git@v0.4.0
 # optional extras:
-pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.4"
-pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.4"
+pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.4.0"
+pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.4.0"
 ```
 
 ---
@@ -107,6 +111,27 @@ summary = runner.run([
         done_file="out/suite_c.json",
         run_fn=run_suite_c,
     ),
+])
+```
+
+### 2b. Zero-Trust Process-Per-Model-Group Isolation (`IsolatedModelGroupRunner`)
+
+```python
+from velarun import IsolatedModelGroupRunner, IsolatedTaskSpec
+
+# Zero-CUDA parent owns downloads + OS Page Cache prewarm; each model_id group
+# runs in a fresh OS child process with automatic rc=88 (taint) / rc=89 (RAM) respawn.
+runner = IsolatedModelGroupRunner(
+    worker_entrypoint="my_pkg.worker:run_model_group",
+    order_policy="smallest_first",
+    prefetch_models=True,
+    prewarm_pagecache=True,
+    prune_completed_models=True,
+)
+summary = runner.run([
+    IsolatedTaskSpec(name="suite_a", model_id="Qwen/Qwen3.5-9B", done_file="out/suite_a.json"),
+    IsolatedTaskSpec(name="suite_b", model_id="Qwen/Qwen3.5-9B", done_file="out/suite_b.json"),
+    IsolatedTaskSpec(name="suite_c", model_id="fla-hub/RWKV7-G1j-7.2B-20260831", done_file="out/suite_c.json"),
 ])
 ```
 

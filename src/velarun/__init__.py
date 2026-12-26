@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.3.4"
+__version__ = "0.4.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -70,6 +70,10 @@ from velarun.pipeline import (
     AsyncAssetPool,
     AsyncStagePrefetcher,
     Gate,
+    IsolatedChainSummary,
+    IsolatedGroupResult,
+    IsolatedModelGroupRunner,
+    IsolatedTaskSpec,
     PartialAppendSession,
     PartialHeartbeatThread,
     Pipeline,
@@ -84,6 +88,10 @@ from velarun.pipeline import (
     Stage,
     StagePrefetchSpec,
     StageResult,
+    TaintedWorkerExit,
+    TaskAuditReport,
+    TaskIsolationPolicy,
+    TaskSandbox,
     Versus,
     append_partial_records,
     clause_holds,
@@ -93,6 +101,7 @@ from velarun.pipeline import (
     parse_clause,
     partial_path_for,
     prewarm_safetensors_pagecache,
+    reset_managed_engine,
     run_celeris_resumable_eval,
     run_resumable_eval,
 )
@@ -120,6 +129,8 @@ from velarun.scheduler import (
     DEADLINE_EXIT_CODE,
     FLASH_EVICT_EXIT_CODE,
     NOGO_EXIT_CODE,
+    RAM_PRESSURE_RECYCLE_EXIT_CODE,
+    TAINTED_RECYCLE_EXIT_CODE,
     AdaptiveTaskPlugin,
     DefaultTaskPlugin,
     EtaOverrunGuard,
@@ -143,6 +154,7 @@ from velarun.scheduler import (
     make_span,
     manage_dyn_eval_bs,
     perf,
+    pid_rss_gb,
     run_batch,
 )
 from velarun.storage import (
@@ -195,6 +207,7 @@ from velarun.worker import (
     peak_gb,
     preimport_dynamo_and_generation,
     probe_cuda_flash_attn,
+    process_rss_gb,
     publish_artifact,
     read_nogo_signal,
     reset_sdpa_guard_state,
@@ -202,6 +215,7 @@ from velarun.worker import (
     signal_nogo,
     strip_think_block,
     sync_ms,
+    trim_host_heap,
     verify_scheduler_handshake,
     wilson_ci,
 )
@@ -237,6 +251,10 @@ __all__ = [
     "IS_COLAB",
     "IS_LOCAL",
     "IS_VAST",
+    "IsolatedChainSummary",
+    "IsolatedGroupResult",
+    "IsolatedModelGroupRunner",
+    "IsolatedTaskSpec",
     "Job",
     "LintFinding",
     "LogSpamDeduplicator",
@@ -258,6 +276,7 @@ __all__ = [
     "PipelineContext",
     "PipelineError",
     "PrefetchResult",
+    "RAM_PRESSURE_RECYCLE_EXIT_CODE",
     "ReadOnlyB2Client",
     "ReadyRegistry",
     "ResidentChainRunner",
@@ -273,8 +292,13 @@ __all__ = [
     "StagePrefetchSpec",
     "StageResult",
     "SyncConfig",
+    "TAINTED_RECYCLE_EXIT_CODE",
+    "TaintedWorkerExit",
+    "TaskAuditReport",
     "TaskDataInterface",
+    "TaskIsolationPolicy",
     "TaskPlugin",
+    "TaskSandbox",
     "TieredStoreClient",
     "VALID_NOGO_SCOPES",
     "Variant",
@@ -325,10 +349,12 @@ __all__ = [
     "partial_path_for",
     "perf",
     "pick_hf_home",
+    "pid_rss_gb",
     "plan",
     "platform_name",
     "prewarm_safetensors_pagecache",
     "probe",
+    "process_rss_gb",
     "ram_gb",
     "read_nogo_signal",
     "reap",
@@ -338,6 +364,7 @@ __all__ = [
     "register_fla_if_needed",
     "render_perf_ticket_md",
     "reset_console_color",
+    "reset_managed_engine",
     "reset_sdpa_guard_state",
     "run_batch",
     "run_celeris_resumable_eval",
@@ -350,6 +377,7 @@ __all__ = [
     "summarize_chain_perf_tickets",
     "summarize_run_profiles",
     "term",
+    "trim_host_heap",
     "update_warm_state",
     "validate_perf_ticket_report",
     "vast_action",

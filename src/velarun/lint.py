@@ -26,6 +26,9 @@ every shortcut as P0 (hard failure):
   - `GPU_SMALL_BATCH_CUSOLVER` (P1): `torch.linalg.{svd,svdvals,eigh,eigvalsh}` on non-`.cpu()` tensor inside loops
   - `FRAGILE_CACHE_ATTR_ACCESS` (P1): direct `cache.layers[...].recurrent_states`/`conv_states` or `isinstance(..., DynamicCache)`
   - `UNCLOSED_CELERIS_ENGINE` (P1): `Celeris(...)` instantiated outside `with` without `.close()` in scope
+  - `BOUND_METHOD_CYCLE_RESTORE` (P1): `finally:` restoring `obj.method = orig` from `getattr(obj, "method")` (creates self-ref cycle leaking GPU caches!)
+  - `UNBOUNDED_CPU_TENSOR_CACHE` (P1): `HybridPrefixCache(max_cpu_mb=0/>8192)` or CPU cache cloning into a dict without byte-budget eviction
+  - `UNMANAGED_RESIDENT_ENGINE` (P1): `preloaded.get("engine")` alongside `Celeris(...)` instead of `ctx.get_or_create_engine(...)` / `resident_extras["celeris_engine"]`
   - `UNAUTHORIZED_RESUME_DISABLE` (P0) & `MISSING_ITEM_RESUME` (P1)
 
 Usage:
@@ -690,10 +693,12 @@ def _check_unclosed_celeris_in_scope(
                 cn = _call_name(sub)
                 if cn in ("Celeris", "InferenceEngine"):
                     all_celeris_calls.append((id(sub), getattr(sub, "lineno", 1), cn))
-                elif cn == "enter_context":
-                    for arg in sub.args:
+                elif cn in ("enter_context", "set_engine", "get_or_create_engine"):
+                    for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
                         if isinstance(arg, ast.Call) and _call_name(arg) in ("Celeris", "InferenceEngine"):
                             safe_call_ids.add(id(arg))
+                        elif isinstance(arg, ast.Lambda) and isinstance(arg.body, ast.Call) and _call_name(arg.body) in ("Celeris", "InferenceEngine"):
+                            safe_call_ids.add(id(arg.body))
             elif isinstance(sub, ast.Yield) and sub.value is not None:
                 for ysub in _iter_direct_returned_nodes(sub.value):
                     if isinstance(ysub, ast.Call) and _call_name(ysub) in ("Celeris", "InferenceEngine"):
@@ -743,7 +748,7 @@ def _check_unclosed_celeris_in_scope(
                 cn = _call_name(sub)
                 if cn in ("close", "__exit__") and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
                     closed_or_transferred.add(sub.func.value.id)
-                elif cn in ("append", "extend", "setdefault", "update", "enter_context"):
+                elif cn in ("append", "extend", "setdefault", "update", "enter_context", "set_engine", "get_or_create_engine"):
                     for arg in sub.args:
                         if isinstance(arg, ast.Name):
                             closed_or_transferred.add(arg.id)
@@ -769,6 +774,256 @@ def _check_unclosed_celeris_in_scope(
                     ),
                 )
             )
+
+
+_METHOD_CYCLE_ATTR_PREFIXES = (
+    "update_",
+    "forward",
+    "step",
+    "decode",
+    "prefill",
+    "apply_",
+    "crop",
+    "reorder",
+    "get_",
+    "set_",
+    "reset",
+)
+_METHOD_CYCLE_ATTR_SUFFIXES = (
+    "_forward",
+    "_state",
+    "_step",
+    "_fn",
+    "_update",
+)
+_CPU_CACHE_BUDGET_TOKENS = frozenset({
+    "max_cpu_mb",
+    "max_bytes",
+    "max_cache_bytes",
+    "max_entries",
+    "max_items",
+    "max_gb",
+    "max_mb",
+    "nbytes",
+    "element_size",
+    "evict",
+    "popitem",
+    "OrderedDict",
+    "lru_cache",
+    "maxsize",
+    "_evict",
+})
+
+
+def _collect_imported_names(tree: ast.Module) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                names.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    names.add(alias.asname or alias.name)
+    return names
+
+
+def _looks_like_bound_method_attr(attr: str) -> bool:
+    if not attr or attr.startswith("__"):
+        return False
+    return attr.startswith(_METHOD_CYCLE_ATTR_PREFIXES) or attr.endswith(_METHOD_CYCLE_ATTR_SUFFIXES)
+
+
+def _check_zero_trust_anti_bugs_in_scope(
+    stmts: Sequence[ast.stmt],
+    *,
+    imported_names: set[str],
+    lines: list[str],
+    path: str,
+    findings: list[LintFinding],
+    enclosing_names: set[str] | None = None,
+) -> None:
+    """Zero-Trust P1 checks: BOUND_METHOD_CYCLE_RESTORE, UNBOUNDED_CPU_TENSOR_CACHE, UNMANAGED_RESIDENT_ENGINE."""
+    scope_stmts = list(_iter_scope_stmts(stmts))
+
+    # --- 1) BOUND_METHOD_CYCLE_RESTORE ---
+    # Track `orig_var = getattr(obj, "method", ...)` or `orig_var = obj.method` on non-module objects.
+    bound_captures: dict[str, tuple[str, str]] = {}  # orig_var -> (obj_name, attr_name)
+    for stmt in scope_stmts:
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+            var = stmt.targets[0].id
+            val = stmt.value
+            if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+                obj_nm, attr_nm = val.value.id, val.attr
+                if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
+                    bound_captures[var] = (obj_nm, attr_nm)
+            elif (
+                isinstance(val, ast.Call)
+                and isinstance(val.func, ast.Name)
+                and val.func.id == "getattr"
+                and len(val.args) >= 2
+                and isinstance(val.args[0], ast.Name)
+                and isinstance(val.args[1], ast.Constant)
+                and isinstance(val.args[1].value, str)
+            ):
+                obj_nm, attr_nm = val.args[0].id, val.args[1].value
+                if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
+                    bound_captures[var] = (obj_nm, attr_nm)
+
+    if bound_captures:
+        for stmt in scope_stmts:
+            if not (isinstance(stmt, ast.Try) and stmt.finalbody):
+                continue
+            # Check if finally block already safely cleans up via delattr / __dict__
+            finally_safe = False
+            for fnode in stmt.finalbody:
+                for sub in ast.walk(fnode):
+                    if isinstance(sub, ast.Call) and _call_name(sub) == "delattr":
+                        finally_safe = True
+                        break
+                    if isinstance(sub, ast.Attribute) and sub.attr == "__dict__":
+                        finally_safe = True
+                        break
+                if finally_safe:
+                    break
+            if finally_safe:
+                continue
+            for fstmt in _iter_scope_stmts(stmt.finalbody):
+                restored: tuple[str, str, str, int] | None = None
+                if (
+                    isinstance(fstmt, ast.Assign)
+                    and len(fstmt.targets) == 1
+                    and isinstance(fstmt.targets[0], ast.Attribute)
+                    and isinstance(fstmt.targets[0].value, ast.Name)
+                    and isinstance(fstmt.value, ast.Name)
+                ):
+                    obj_nm = fstmt.targets[0].value.id
+                    attr_nm = fstmt.targets[0].attr
+                    val_nm = fstmt.value.id
+                    if bound_captures.get(val_nm) == (obj_nm, attr_nm):
+                        restored = (obj_nm, attr_nm, val_nm, getattr(fstmt, "lineno", 1))
+                elif (
+                    isinstance(fstmt, ast.Expr)
+                    and isinstance(fstmt.value, ast.Call)
+                    and isinstance(fstmt.value.func, ast.Name)
+                    and fstmt.value.func.id == "setattr"
+                    and len(fstmt.value.args) == 3
+                    and isinstance(fstmt.value.args[0], ast.Name)
+                    and isinstance(fstmt.value.args[1], ast.Constant)
+                    and isinstance(fstmt.value.args[1].value, str)
+                    and isinstance(fstmt.value.args[2], ast.Name)
+                ):
+                    obj_nm = fstmt.value.args[0].id
+                    attr_nm = fstmt.value.args[1].value
+                    val_nm = fstmt.value.args[2].id
+                    if bound_captures.get(val_nm) == (obj_nm, attr_nm):
+                        restored = (obj_nm, attr_nm, val_nm, getattr(fstmt, "lineno", 1))
+                if restored is not None:
+                    obj_nm, attr_nm, val_nm, ln = restored
+                    if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P1",
+                                code="BOUND_METHOD_CYCLE_RESTORE",
+                                message=(
+                                    f"Restoring `{obj_nm}.{attr_nm} = {val_nm}` in `finally:` after capturing a bound method "
+                                    f"stores `{obj_nm}` inside `{obj_nm}.__dict__`, creating a self-reference cycle that pins GPU "
+                                    f"caches in VRAM! Use `delattr({obj_nm}, {attr_nm!r})` (when not originally in `{obj_nm}.__dict__`) "
+                                    "or annotate `# vr-lint-allow: <reason>`."
+                                ),
+                            )
+                        )
+
+    # --- 2) UNMANAGED_RESIDENT_ENGINE ---
+    has_celeris_ctor = False
+    preloaded_engine_hits: list[int] = []
+    for stmt in scope_stmts:
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                if cn in ("Celeris", "InferenceEngine"):
+                    has_celeris_ctor = True
+                elif (
+                    cn == "get"
+                    and isinstance(sub.func, ast.Attribute)
+                    and len(sub.args) >= 1
+                    and isinstance(sub.args[0], ast.Constant)
+                    and sub.args[0].value == "engine"
+                ):
+                    recv = _root_attr_name(sub.func.value).lower()
+                    if "preloaded" in recv or "resident" in recv:
+                        preloaded_engine_hits.append(getattr(sub, "lineno", 1))
+            elif (
+                isinstance(sub, ast.Subscript)
+                and isinstance(sub.slice, ast.Constant)
+                and sub.slice.value == "engine"
+            ):
+                recv = _root_attr_name(sub.value).lower()
+                if "preloaded" in recv or "resident" in recv:
+                    preloaded_engine_hits.append(getattr(sub, "lineno", 1))
+    if has_celeris_ctor and preloaded_engine_hits:
+        for ln in preloaded_engine_hits:
+            if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P1",
+                        code="UNMANAGED_RESIDENT_ENGINE",
+                        message=(
+                            '`preloaded.get("engine")` alongside `Celeris(...)` misses VelaRun\'s managed resident engine '
+                            'slot (`ctx.get_or_create_engine(...)` / `resident_extras["celeris_engine"]`), risking duplicate '
+                            "fixed VRAM pool allocations! Use `ctx.get_or_create_engine(...)` or `# vr-lint-allow: <reason>`."
+                        ),
+                    )
+                )
+
+    # --- 3) UNBOUNDED_CPU_TENSOR_CACHE (dict storing CPU-cloned cache without byte budget) ---
+    cpu_clone_calls: list[int] = []
+    stores_into_cache_dict = False
+    scope_tokens: set[str] = set(enclosing_names) if enclosing_names else set()
+    for stmt in scope_stmts:
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Name):
+                scope_tokens.add(sub.id)
+            elif isinstance(sub, ast.Attribute):
+                scope_tokens.add(sub.attr)
+            elif isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                scope_tokens.add(cn)
+                if cn in ("_clone_hybrid_cache", "clone_hybrid_cache", "clone_cache"):
+                    for kw in sub.keywords:
+                        if (
+                            kw.arg == "device"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value.lower() == "cpu"
+                        ):
+                            cpu_clone_calls.append(getattr(sub, "lineno", 1))
+        if isinstance(stmt, ast.Assign):
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Subscript):
+                    base = _root_attr_name(tgt.value).lower()
+                    if "cache" in base or "store" in base or "hist" in base or "prefix" in base:
+                        stores_into_cache_dict = True
+    if cpu_clone_calls and stores_into_cache_dict and not (scope_tokens & _CPU_CACHE_BUDGET_TOKENS):
+        for ln in cpu_clone_calls:
+            if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P1",
+                        code="UNBOUNDED_CPU_TENSOR_CACHE",
+                        message=(
+                            "Cloning GPU cache tensors to CPU and storing into a dict without a byte-budget / LRU eviction "
+                            "cap risks Host-RAM OOM-kill via glibc arena pinning! Enforce a byte cap (`max_bytes`/`nbytes` + "
+                            "eviction) or use `HybridPrefixCache(max_cpu_mb=...)` (or `# vr-lint-allow: <reason>`)."
+                        ),
+                    )
+                )
 
 
 def _is_test_path(path: Path) -> bool:
@@ -1007,6 +1262,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
     is_gpu_helper = is_eval_script or bool(_GPU_HELPER_FILENAME_RE.search(fname))
     cpu_returning_fns, fn_cpu_params = _analyze_module_cpu_provenance(tree)
+    imported_names = _collect_imported_names(tree)
 
     def _visit_node(
         node: ast.AST,
@@ -1016,6 +1272,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         scope_cpu_vars: set[str],
         in_loop: bool = False,
         loop_ln: int = 0,
+        _skip_zt_check: bool = False,
     ) -> None:
         # 0) DISCARDED_POLL_BATCH_RESULT (P0): bare `ctl.poll_batch(...)` discarding returned batch size
         if (
@@ -1445,6 +1702,25 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
                     )
 
+            # 1g) UNBOUNDED_CPU_TENSOR_CACHE (P1): HybridPrefixCache(max_cpu_mb=0 or > 8192)
+            if not is_internal and not is_test and cname == "HybridPrefixCache":
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "max_cpu_mb" and ok_c and isinstance(val, (int, float)):
+                        if (val <= 0 or val > 8192) and not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=kln,
+                                    priority="P1",
+                                    code="UNBOUNDED_CPU_TENSOR_CACHE",
+                                    message=(
+                                        f"`HybridPrefixCache(max_cpu_mb={val})` disables or over-allocates the CPU prefix "
+                                        "cache budget (>8192 MiB risks Host-RAM OOM-kill on Colab/L4); keep `max_cpu_mb` "
+                                        "in `(0, 8192]` or annotate `# vr-lint-allow: <reason>`."
+                                    ),
+                                )
+                            )
+
             # 2) Unjustified Celeris/VelaRun downgrades & unauthorized resume/heartbeat disabling
             for kw_name, _vnode, ok_c, val, kln in eff_kws:
                 if not ok_c:
@@ -1593,7 +1869,34 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     )
 
         # Recurse with per-function scoped constant propagation, Celeris vars, len vars, CPU provenance & loop tracking
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, ast.ClassDef):
+            cls_tokens: set[str] = set()
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Name):
+                    cls_tokens.add(sub.id)
+                elif isinstance(sub, ast.Attribute):
+                    cls_tokens.add(sub.attr)
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and not is_internal and not is_test:
+                    _check_zero_trust_anti_bugs_in_scope(
+                        child.body,
+                        imported_names=imported_names,
+                        lines=lines,
+                        path=path,
+                        findings=findings,
+                        enclosing_names=cls_tokens,
+                    )
+                _visit_node(
+                    child,
+                    env,
+                    scope_celeris_vars,
+                    scope_len_vars,
+                    scope_cpu_vars,
+                    in_loop=False,
+                    loop_ln=0,
+                    _skip_zt_check=isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)),
+                )
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             pnames = _func_param_names(node)
             child_env = _collect_scope_consts(node.body, env)
             child_celeris = _collect_scope_celeris_vars(node.body, scope_celeris_vars, pnames)
@@ -1602,6 +1905,14 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             child_cpu = _collect_scope_cpu_vars(node.body, seeded_cpu, cpu_returning_fns, ())
             if not is_internal and not is_test:
                 _check_unclosed_celeris_in_scope(node.body, lines=lines, path=path, findings=findings)
+                if not _skip_zt_check:
+                    _check_zero_trust_anti_bugs_in_scope(
+                        node.body,
+                        imported_names=imported_names,
+                        lines=lines,
+                        path=path,
+                        findings=findings,
+                    )
             for child in ast.iter_child_nodes(node):
                 _visit_node(child, child_env, child_celeris, child_len, child_cpu, in_loop=False, loop_ln=0)
         elif isinstance(node, (ast.For, ast.While)):
@@ -1634,6 +1945,13 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns)
     if not is_internal and not is_test:
         _check_unclosed_celeris_in_scope(tree.body, lines=lines, path=path, findings=findings)
+        _check_zero_trust_anti_bugs_in_scope(
+            tree.body,
+            imported_names=imported_names,
+            lines=lines,
+            path=path,
+            findings=findings,
+        )
     for stmt in tree.body:
         _visit_node(stmt, mod_env, mod_celeris, mod_len, mod_cpu, in_loop=False, loop_ln=0)
 

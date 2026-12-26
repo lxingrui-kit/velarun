@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import ctypes
 import gc
 import importlib
 import os
 import re
+import sys
 import time
 from typing import Any, Callable, Sequence
 
@@ -40,6 +42,106 @@ _ACTIVE_SDPA_ALLOW_EFFICIENT_UNMASKED: bool = False
 _ACTIVE_SDPA_ALLOW_MATH_FALLBACK: bool = False
 _DXGI_BASELINE_NONLOCAL_GB: float | None = None
 _WDDM_GUARD_APPLIED: dict[int, float] = {}
+_LIBC_MALLOC_TRIM: Any = None
+_LIBC_MALLOC_TRIM_PROBED: bool = False
+
+
+def trim_host_heap() -> bool:
+    """Ask Linux `glibc` (`malloc_trim(0)`) to return freed heap pages immediately to the OS.
+
+    Prevents fragmented multi-GB CPU tensor/cache frees (e.g. 1-2 MiB recurrent state caches
+    caught under glibc's dynamic 32 MiB `M_MMAP_THRESHOLD` ratchet) from staying permanently
+    pinned in process RSS across tasks or model switches. Safe no-op on non-Linux platforms.
+    """
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED
+    if not sys.platform.startswith("linux"):
+        return False
+    if not _LIBC_MALLOC_TRIM_PROBED:
+        _LIBC_MALLOC_TRIM_PROBED = True
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            if fn is not None:
+                fn.argtypes = [ctypes.c_size_t]
+                fn.restype = ctypes.c_int
+                _LIBC_MALLOC_TRIM = fn
+        except Exception:
+            _LIBC_MALLOC_TRIM = None
+    if _LIBC_MALLOC_TRIM is None:
+        return False
+    try:
+        return bool(_LIBC_MALLOC_TRIM(0))
+    except Exception:
+        return False
+
+
+def process_rss_gb(pid: int | None = None) -> float:
+    """Return current (or `pid`) process resident Host RAM (RSS) in GiB with zero external deps."""
+    target_pid = os.getpid() if pid is None else int(pid)
+    if target_pid <= 0:
+        return 0.0
+    if sys.platform.startswith("linux"):
+        status_p = "/proc/self/status" if pid is None else f"/proc/{target_pid}/status"
+        try:
+            with open(status_p, encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    if ln.startswith("VmRSS:"):
+                        return round(int(ln.split()[1]) / (1024.0 * 1024.0), 4)
+        except (OSError, ValueError, IndexError):
+            pass
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            class _PMC_EX(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                    ("PrivateUsage", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = wintypes.HANDLE
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
+
+            close_needed = False
+            if pid is None or target_pid == os.getpid():
+                handle = k32.GetCurrentProcess()
+            else:
+                handle = k32.OpenProcess(0x1000 | 0x0010, False, target_pid)
+                if not handle:
+                    handle = k32.OpenProcess(0x1000, False, target_pid)
+                close_needed = bool(handle)
+            if handle:
+                try:
+                    pmc = _PMC_EX()
+                    pmc.cb = ctypes.sizeof(pmc)
+                    if k32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                        return round(float(pmc.WorkingSetSize) / float(1024 ** 3), 4)
+                finally:
+                    if close_needed:
+                        k32.CloseHandle(handle)
+        except Exception:
+            pass
+    try:
+        import psutil  # type: ignore[import-not-found]
+
+        return round(float(psutil.Process(target_pid).memory_info().rss) / float(1024 ** 3), 4)
+    except Exception:
+        return 0.0
 
 
 def enforce_wddm_vram_guard(
@@ -644,13 +746,14 @@ def clear_cuda(
     reset_peak: bool = False,
     on_clear: Callable[[], None] | None = None,
     release_workspaces: bool = False,
+    trim_host: bool | None = None,
 ) -> None:
-    """Run optional cache-clear callback, Python GC, and `torch.cuda.empty_cache()`.
+    """Run optional cache-clear callback, Python GC, `torch.cuda.empty_cache()`, and Linux heap trim.
 
     When `release_workspaces=True`, performs a deterministic zero-leak teardown across
-    model switches: double `gc.collect()`, `torch.cuda.synchronize()`, cuBLAS workspace
-    release (`_cuda_clearCublasWorkspaces`), cuFFT plan cache clear, `empty_cache()`,
-    and `ipc_collect()`.
+    model switches: double `gc.collect()`, Linux `malloc_trim(0)`, `torch.cuda.synchronize()`,
+    cuBLAS workspace release (`_cuda_clearCublasWorkspaces`), cuFFT plan cache clear,
+    `empty_cache()`, and `ipc_collect()`.
     """
     if on_clear is not None:
         try:
@@ -660,6 +763,9 @@ def clear_cuda(
     gc.collect()
     if release_workspaces:
         gc.collect()
+    should_trim = bool(release_workspaces) if trim_host is None else bool(trim_host)
+    if should_trim:
+        trim_host_heap()
     torch = _import_torch()
     if torch is not None and torch.cuda.is_available():
         if release_workspaces:

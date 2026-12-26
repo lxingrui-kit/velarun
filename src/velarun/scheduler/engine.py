@@ -22,6 +22,7 @@ import math
 import os
 import re
 import secrets
+import shutil
 import sys
 import threading
 import time
@@ -37,6 +38,8 @@ from velarun.scheduler.gpu import (
     FLASH_EVICT_EXIT_CODE,
     NOGO_EXIT_CODE,
     OOM_PAT,
+    RAM_PRESSURE_RECYCLE_EXIT_CODE,
+    TAINTED_RECYCLE_EXIT_CODE,
     EvalBatchController,
     dynamic_ram_reserve_gb,
     dynamic_vram_reserve_gb,
@@ -104,6 +107,11 @@ class SchedOptions:
     no_cpu_probe: bool = False
     no_ram_probe: bool = False
     ram_reserve_gb: float = 0.0
+    ram_warn_gb: float = 5.0
+    ram_recycle_gb: float = 2.5
+    ram_growth_alert_gb: float = 12.0
+    isolate_worker_tmpdir: bool = True
+    max_taint_recycles: int = 8
     total_vram_gb: float | None = None
     gpu_override: list[int] | None = None
     cpu_cap: int = 0
@@ -310,6 +318,11 @@ def run_batch(
     budget_ratio: float = 0.96,
     reserve_gb: float = 0.0,
     ram_reserve_gb: float = 0.0,
+    ram_warn_gb: float = 5.0,
+    ram_recycle_gb: float = 2.5,
+    ram_growth_alert_gb: float = 12.0,
+    isolate_worker_tmpdir: bool = True,
+    max_taint_recycles: int = 8,
     min_job_gb: float = 1.0,
     peak_margin: float = 1.05,
     max_per_card: int = 0,
@@ -360,6 +373,8 @@ def run_batch(
     st.setdefault("nogo_groups", [])
     st.setdefault("oom_events", 0)
     st.setdefault("hot_upshifts", 0)
+    st.setdefault("taint_recycles", 0)
+    st.setdefault("ram_recycles", 0)
 
     nogo_signal_path = os.path.join(log_dir, ".vr_nogo.json")
     nogo_verdict_path = os.path.join(log_dir, "nogo_verdict.json")
@@ -509,9 +524,14 @@ def run_batch(
     oom_attempts: dict[str, int] = {}
     err_attempts: dict[str, int] = {}
     evict_attempts: dict[str, int] = {}
+    taint_recycles: dict[str, int] = {}
     min_vram_floor: dict[str, float] = {}
     banned_rungs: dict[str, set[int]] = {}
     ready_after_ts: dict[str, float] = {}
+    ram_warned_jobs: set[str] = set()
+    ram_growth_alerted_jobs: set[str] = set()
+    low_ram_streak: int = 0
+    last_low_ram_ts: float = 0.0
 
     # Active futures
     # fut -> {name, gpu, variant, cost, started, ctrl, hot_state, lanes_at_start}
@@ -766,7 +786,16 @@ def run_batch(
                 hs_path = None
 
         autoprof_out = os.path.join(log_dir, f"{job.name}.prof.json") if enable_autoprof else None
+        worker_tmpdir: str | None = None
+        if isolate_worker_tmpdir and runner is None:
+            safe_tmp = re.sub(r"[^A-Za-z0-9._-]+", "_", job.name)[:48]
+            worker_tmpdir = os.path.join(log_dir, f".vr_tmp_{safe_tmp}_{secrets.token_hex(4)}")
+            try:
+                os.makedirs(worker_tmpdir, exist_ok=True)
+            except OSError:
+                worker_tmpdir = None
         cancel_ev = threading.Event()
+        ram_recycle_ev = threading.Event()
         env = task_env(
             device=None if job.cpu else dev,
             cpu=job.cpu,
@@ -781,6 +810,7 @@ def run_batch(
             autoprof_out=autoprof_out,
             autoprof_job=job.name,
             autoprof_root=root,
+            worker_tmpdir=worker_tmpdir,
         )
         if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
@@ -811,6 +841,10 @@ def run_batch(
             if m_clean:
                 monitor.update_job(jname, graph_mode=m_clean)
 
+        def _on_pid(jname: str, child_pid: int) -> None:
+            sid_v = gpu_mod.sid_of(child_pid) if os.name == "posix" else None
+            monitor.update_job(jname, pid=int(child_pid), sid=int(sid_v or 0))
+
         if runner is not None:
             fut = pool.submit(runner, job.name, launch_cmd, log_dir, timeout_s)
         else:
@@ -827,7 +861,9 @@ def run_batch(
                 eval_ctrl=ctrl,
                 on_heartbeat=_on_hb,
                 on_graph_mode=_on_graph_mode,
+                on_pid=_on_pid,
                 cancel_event=cancel_ev,
+                ram_recycle_event=ram_recycle_ev,
             )
 
         lanes_now = 1
@@ -854,7 +890,10 @@ def run_batch(
             "hot_state": hot_st,
             "lanes_at_start": lanes_now,
             "hs_path": hs_path,
+            "worker_tmpdir": worker_tmpdir,
             "cancel_event": cancel_ev,
+            "ram_recycle_event": ram_recycle_ev,
+            "ram_recycle_requested": False,
             "nogo_cancelled": False,
         }
         inflight[fut] = meta
@@ -937,6 +976,11 @@ def run_batch(
                             os.remove(hs_p)
                     except OSError:
                         pass
+                wtmp = meta.get("worker_tmpdir")
+                if wtmp:
+                    shutil.rmtree(wtmp, ignore_errors=True)
+                ram_warned_jobs.discard(job.name)
+                ram_growth_alerted_jobs.discard(job.name)
 
                 if not job.cpu:
                     tel_summary = build_job_telemetry_summary(
@@ -1069,6 +1113,36 @@ def run_batch(
                 # Failure handling
                 tail = _read_tail(log_path, max_bytes=32768)
                 siblings = [(v.micro_bs, v.profile_key) for v in variants_by_job.get(job.name, ())]
+
+                # A0. Zero-Trust worker recycle (rc=88 tainted isolation / rc=89 Host-RAM watchdog):
+                # Respawn a brand-new OS process with fresh IPC nonce & TMPDIR without banning batch rungs
+                # or consuming crash/OOM retry budgets — progress resumes from `.partial.jsonl` / `done_file`.
+                if rc in (TAINTED_RECYCLE_EXIT_CODE, RAM_PRESSURE_RECYCLE_EXIT_CODE):
+                    cur_recycles = taint_recycles.get(job.name, 0)
+                    if cur_recycles < max(0, int(max_taint_recycles)):
+                        taint_recycles[job.name] = cur_recycles + 1
+                        if rc == RAM_PRESSURE_RECYCLE_EXIT_CODE:
+                            st["ram_recycles"] = int(st.get("ram_recycles", 0)) + 1
+                            reason_lbl = "Host-RAM pressure watchdog"
+                        else:
+                            st["taint_recycles"] = int(st.get("taint_recycles", 0)) + 1
+                            reason_lbl = "Zero-Trust taint boundary"
+                        print(
+                            runlog.paint(
+                                f"[vr-par] Recycling worker {job.name} ({reason_lbl}, rc={rc}, "
+                                f"recycle {cur_recycles + 1}/{int(max_taint_recycles)}) -> respawning clean OS process",
+                                "yellow",
+                            ),
+                            flush=True,
+                        )
+                        ready_after_ts[job.name] = time.monotonic() + min(float(retry_backoff_s), 2.0)
+                        pending.insert(0, job.name)
+                        continue
+                    fail_list.append((job.name, f"exceeded max_taint_recycles={max_taint_recycles} (last rc={rc})"))
+                    fail_set.add(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
+                    continue
 
                 # A. FlashAttention eviction guard (rc=86) -> configurable abort vs solo retry
                 if rc == FLASH_EVICT_EXIT_CODE:
@@ -1324,6 +1398,81 @@ def run_batch(
                                 upd_fields["total"] = None
                     if upd_fields:
                         monitor.update_job(meta["name"], **upd_fields)
+
+            # 5b. Live Host-RAM Watchdog (Zero-Trust pre-OOM-kill safeguard for all inflight jobs)
+            if inflight and (ram_warn_gb > 0 or ram_recycle_gb > 0 or ram_growth_alert_gb > 0):
+                _, _, cur_avail_ram = _ensure_iter_telemetry()
+                active_snap = monitor.active_jobs()
+                all_inflight = list(inflight.values())
+                if all_inflight:
+                    for m_g in all_inflight:
+                        nm_g = m_g["name"]
+                        rec_g = active_snap.get(nm_g) or {}
+                        live_r = float(rec_g.get("live_rss_gb") or 0.0)
+                        base_r = rec_g.get("rss_baseline_gb")
+                        if (
+                            ram_growth_alert_gb > 0
+                            and base_r is not None
+                            and (live_r - float(base_r)) >= float(ram_growth_alert_gb)
+                            and nm_g not in ram_growth_alerted_jobs
+                        ):
+                            ram_growth_alerted_jobs.add(nm_g)
+                            print(
+                                runlog.paint(
+                                    f"[ALERT][HOST_RAM_GROWTH] job={nm_g} rss={live_r:.2f}GiB "
+                                    f"(+{live_r - float(base_r):.2f}GiB above baseline {float(base_r):.2f}GiB)!",
+                                    "orange_red",
+                                ),
+                                flush=True,
+                            )
+                    if cur_avail_ram is not None:
+                        if ram_warn_gb > 0 and cur_avail_ram < float(ram_warn_gb):
+                            for m_g in all_inflight:
+                                nm_g = m_g["name"]
+                                if nm_g not in ram_warned_jobs:
+                                    ram_warned_jobs.add(nm_g)
+                                    print(
+                                        runlog.paint(
+                                            f"[ALERT][HOST_RAM_LOW] job={nm_g} avail_ram={cur_avail_ram:.2f}GiB "
+                                            f"< warn={ram_warn_gb:.1f}GiB (recycle_floor={ram_recycle_gb:.1f}GiB)!",
+                                            "orange_red",
+                                        ),
+                                        flush=True,
+                                    )
+                        if ram_recycle_gb > 0 and cur_avail_ram < float(ram_recycle_gb):
+                            now_ram_m = time.monotonic()
+                            if (now_ram_m - last_low_ram_ts) >= max(0.25, min(2.0, float(sample_s or 1.0))):
+                                low_ram_streak += 1
+                                last_low_ram_ts = now_ram_m
+                            if low_ram_streak >= 2:
+                                # Pick the highest-RSS eligible worker to recycle cleanly before kernel OOM-kill
+                                elig = [
+                                    m_g
+                                    for m_g in all_inflight
+                                    if (not m_g.get("ram_recycle_requested"))
+                                    and taint_recycles.get(m_g["name"], 0) < max(0, int(max_taint_recycles))
+                                ]
+                                if elig:
+                                    victim = max(
+                                        elig,
+                                        key=lambda m_x: float((active_snap.get(m_x["name"]) or {}).get("live_rss_gb") or 0.0),
+                                    )
+                                    victim["ram_recycle_requested"] = True
+                                    low_ram_streak = 0
+                                    ev_rr = victim.get("ram_recycle_event")
+                                    if ev_rr is not None:
+                                        print(
+                                            runlog.paint(
+                                                f"[ALERT][HOST_RAM_RECYCLE] avail_ram={cur_avail_ram:.2f}GiB "
+                                                f"< {ram_recycle_gb:.1f}GiB — recycling {victim['name']} cleanly "
+                                                "to prevent VM OOM-kill!",
+                                                "orange_red",
+                                            ),
+                                            flush=True,
+                                        )
+                                        ev_rr.set()
+                        else:
+                            low_ram_streak = 0
 
             # 6. Admit ready jobs
             now_m = time.monotonic()
@@ -1636,6 +1785,11 @@ class Scheduler:
             budget_ratio=opts.budget_ratio,
             reserve_gb=opts.reserve_gb,
             ram_reserve_gb=opts.ram_reserve_gb,
+            ram_warn_gb=opts.ram_warn_gb,
+            ram_recycle_gb=opts.ram_recycle_gb,
+            ram_growth_alert_gb=opts.ram_growth_alert_gb,
+            isolate_worker_tmpdir=opts.isolate_worker_tmpdir,
+            max_taint_recycles=opts.max_taint_recycles,
             min_job_gb=opts.min_job_gb,
             peak_margin=opts.peak_margin,
             max_per_card=opts.max_per_card,

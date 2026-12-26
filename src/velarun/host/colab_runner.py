@@ -1309,6 +1309,9 @@ def run_colab_launcher(
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
     os.environ.setdefault("USE_HUB_KERNELS", "0")
+    if os.name == "posix" and os.environ.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
+        os.environ.setdefault("MALLOC_ARENA_MAX", "2")
+        os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "524288")
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
     clean_gpu_orphans(reap_pat)

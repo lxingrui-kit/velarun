@@ -46,6 +46,8 @@ from velarun.worker.nogo import (
 )
 
 FLASH_EVICT_EXIT_CODE = 86
+TAINTED_RECYCLE_EXIT_CODE = 88
+RAM_PRESSURE_RECYCLE_EXIT_CODE = 89
 
 _OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+memory in use", re.IGNORECASE)
 _OOM_ALLOC_RE = re.compile(r"([0-9.]+)\s*(GiB|MiB)\s+already allocated", re.IGNORECASE)
@@ -358,6 +360,15 @@ def cpu_quota() -> float:
     return float(n_cpu)
 
 
+def pid_rss_gb(pid: int) -> float:
+    """Return resident Host RAM (GiB) of process `pid` cross-platform (0.0 if unavailable)."""
+    if int(pid or 0) <= 0:
+        return 0.0
+    from velarun.worker.torch_guard import process_rss_gb
+
+    return process_rss_gb(int(pid))
+
+
 def sid_rss_gb(sid: int) -> float:
     """Sum `VmRSS` (GiB) across all `/proc/<pid>` processes belonging to session `sid`."""
     if not os.path.isdir("/proc") or sid <= 0:
@@ -639,7 +650,8 @@ class EvalBatchController:
         base_dir = ctrl_dir or tempfile.gettempdir()
         os.makedirs(base_dir, exist_ok=True)
         safe = re.sub(r"[^A-Za-z0-9._-]+", "_", self.job_name)[:64]
-        self.ctrl_path = os.path.join(base_dir, f"vr_eval_bs_{safe}_{os.getpid()}.json")
+        self._nonce: str = secrets.token_hex(4)
+        self.ctrl_path = os.path.join(base_dir, f"vr_eval_bs_{safe}_{os.getpid()}_{self._nonce}.json")
         self.ack_path = self.ctrl_path + ".ack"
         self._write_ctrl(self.cur_bs, reason="init")
 
@@ -1060,8 +1072,9 @@ def task_env(
     autoprof_out: str | None = None,
     autoprof_job: str | None = None,
     autoprof_root: str | None = None,
+    worker_tmpdir: str | None = None,
 ) -> dict[str, str]:
-    """Construct isolated child process environment (GPU visibility, thread cap, IPC, autoprof)."""
+    """Construct isolated child process environment (GPU visibility, allocator hygiene, tmpdir, IPC, autoprof)."""
     env = dict(os.environ if base is None else base)
     env["CUDA_VISIBLE_DEVICES"] = "" if cpu else ("" if device is None else str(device))
     env.setdefault("OMP_NUM_THREADS", "1")
@@ -1072,6 +1085,19 @@ def task_env(
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
     env.setdefault("USE_HUB_KERNELS", "0")
+    if os.name == "posix" and env.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
+        # Cap glibc per-thread malloc arenas and fix mmap threshold at 512 KiB so >=1 MiB
+        # CPU tensor/state buffers unmap back to Linux immediately on free() instead of
+        # ratcheting up to 32 MiB and pinning fragmented multi-GB heaps across tasks.
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+        env.setdefault("MALLOC_MMAP_THRESHOLD_", "524288")
+    if worker_tmpdir:
+        td_s = os.path.abspath(str(worker_tmpdir))
+        os.makedirs(td_s, exist_ok=True)
+        env["TMPDIR"] = td_s
+        env["TEMP"] = td_s
+        env["TMP"] = td_s
+        env["VR_WORKER_TMPDIR"] = td_s
     if not cpu:
         if os.name == "posix":
             env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
@@ -1166,7 +1192,9 @@ def run_one(
     eval_ctrl: EvalBatchController | None = None,
     on_heartbeat: Callable[[str, dict], None] | None = None,
     on_graph_mode: Callable[[str, str], None] | None = None,
+    on_pid: Callable[[str, int], None] | None = None,
     cancel_event: threading.Event | None = None,
+    ram_recycle_event: threading.Event | None = None,
 ) -> tuple[str, bool, float, str, int, int]:
     """Execute one job subprocess, streaming logs, watching `[step-hb]`, timeouts, and deadlines.
 
@@ -1204,6 +1232,11 @@ def run_one(
 
     proc = subprocess.Popen(cmd, **popen_kw)
     pid = int(proc.pid or 0)
+    if on_pid is not None and pid > 0:
+        try:
+            on_pid(name, pid)
+        except Exception:
+            pass
     last_hb_ts = time.monotonic()
     last_output_ts = last_hb_ts
     abort_note: list[str] = []
@@ -1333,6 +1366,13 @@ def run_one(
         if cancel_event is not None and cancel_event.is_set():
             abort_note.append(f"[vr-par] cancelled {name}")
             abort_rc.append(130)
+            _kill_proc_tree(proc)
+            break
+        if ram_recycle_event is not None and ram_recycle_event.is_set():
+            abort_note.append(
+                f"[vr-par] Host-RAM watchdog recycling {name} cleanly before OOM-kill (rc={RAM_PRESSURE_RECYCLE_EXIT_CODE})"
+            )
+            abort_rc.append(RAM_PRESSURE_RECYCLE_EXIT_CODE)
             _kill_proc_tree(proc)
             break
         if should_stop_for_deadline():

@@ -811,14 +811,18 @@ class AutoProfSampler:
                 "via": via,
             })
 
-        anomalies = detect_profile_anomalies(
-            elapsed_s=elapsed_s,
-            samples=total,
-            is_gpu=self.is_gpu,
-            buckets_pct=buckets_pct,
-            top_funcs=top_funcs,
-            min_elapsed_s=self.min_anomaly_elapsed_s,
-            min_samples=self.min_anomaly_samples,
+        anomalies = (
+            []
+            if getattr(self, "_is_orchestrator", False)
+            else detect_profile_anomalies(
+                elapsed_s=elapsed_s,
+                samples=total,
+                is_gpu=self.is_gpu,
+                buckets_pct=buckets_pct,
+                top_funcs=top_funcs,
+                min_elapsed_s=self.min_anomaly_elapsed_s,
+                min_samples=self.min_anomaly_samples,
+            )
         )
 
         top_bits = [
