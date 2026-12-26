@@ -549,11 +549,19 @@ def manage_dyn_eval_bs(
         state.saturated = True
         return None
 
+    is_fixed_pool = bool(getattr(ctrl, "fixed_pool", False))
+    raw_driver_free_gb = max(0.0, float(card_total_gb) - float(card_used_gb))
+
     free_gb = max(0.0, raw_free_gb - max(0.0, float(unalloc_other_gb)))
     if pending_peer_min_vram_gb is not None and pending_peer_min_vram_gb > 0:
         if free_gb >= float(pending_peer_min_vram_gb):
             free_gb = max(0.0, free_gb - float(pending_peer_min_vram_gb))
-    if free_gb <= 1.0:
+    if is_fixed_pool:
+        # In vLLM-style fixed-pool mode, KV/recurrent pools are pre-allocated at t=0 near `card_total_gb`.
+        # Do not deadlock upshifting on `eff_budget_gb - card_used_gb <= 1.0`; guard only against hard OOM wall.
+        if float(card_total_gb) > 0.0 and raw_driver_free_gb < 0.40:
+            return None
+    elif free_gb <= 1.0:
         return None
 
     # One-sided peak-rise stabilization with high-headroom jitter tolerance
@@ -567,7 +575,7 @@ def manage_dyn_eval_bs(
     eff_used_gb = max(float(card_used_gb), cur_window_peak)
     peak_free_gb = max(0.0, eff_budget_gb - eff_used_gb - max(0.0, float(unalloc_other_gb)))
     free_gb = min(free_gb, peak_free_gb)
-    if free_gb <= 1.0:
+    if (not is_fixed_pool) and free_gb <= 1.0:
         return None
 
     # Same-phase OOM thrashing circuit-breaker: after repeated solo OOMs in the same phase
@@ -576,34 +584,57 @@ def manage_dyn_eval_bs(
     if not allow_reprobe and ctrl.oom_cap_bs is not None:
         if state.oom_frozen:
             return None
-        if eff_budget_gb > 0.0:
+        if is_fixed_pool:
+            if phase_ooms >= 2:
+                state.oom_frozen = True
+                return None
+        elif eff_budget_gb > 0.0:
             used_frac = eff_used_gb / eff_budget_gb
             if (phase_ooms >= 2 and used_frac >= 0.78) or (phase_ooms >= 1 and used_frac >= 0.88):
                 state.oom_frozen = True
                 return None
 
-    eff_tol_gb = max(float(peak_rise_eps_gb), free_gb * 0.055)
+    eff_tol_gb = max(float(peak_rise_eps_gb), 0.75 if is_fixed_pool else (free_gb * 0.055))
     if float(card_used_gb) > prev_window_peak + eff_tol_gb:
         state.stable_since_ts = t
         return None
 
-    free_frac = free_gb / max(1.0, float(card_total_gb))
-    eff_min_window_s = float(min_window_s)
-    if (
-        state.upshifts == 0
-        and ctrl.oom_count == 0
-        and free_frac >= 0.45
-        and abs(float(min_window_s) - 18.0) < 1e-6
-    ):
-        # Fast-start cold upshift window on ample headroom (cuts first ramp-up wait 18s -> 8s)
-        eff_min_window_s = 8.0
+    eff_max_bs_pre = ctrl.max_bs
+    total_demand_pre = int(getattr(ctrl, "last_total_items", 0) or 0)
+    if total_demand_pre > 0:
+        eff_max_bs_pre = min(eff_max_bs_pre, total_demand_pre) if eff_max_bs_pre > 0 else total_demand_pre
 
-    win_s = stabilization_window_s(
-        free_gb,
-        card_total_gb,
-        min_window_s=eff_min_window_s,
-        max_window_s=max_window_s,
-    )
+    if is_fixed_pool:
+        if eff_max_bs_pre > 0:
+            slot_free_frac = max(0.0, min(1.0, float(eff_max_bs_pre - ctrl.cur_bs) / float(eff_max_bs_pre)))
+        else:
+            slot_free_frac = 0.50
+        eff_min_window_s = float(min_window_s)
+        if state.upshifts == 0 and ctrl.oom_count == 0 and abs(float(min_window_s) - 18.0) < 1e-6:
+            eff_min_window_s = 8.0
+        win_s = stabilization_window_s(
+            slot_free_frac * max(1.0, float(card_total_gb)),
+            card_total_gb,
+            min_window_s=eff_min_window_s,
+            max_window_s=max_window_s,
+        )
+    else:
+        free_frac = free_gb / max(1.0, float(card_total_gb))
+        eff_min_window_s = float(min_window_s)
+        if (
+            state.upshifts == 0
+            and ctrl.oom_count == 0
+            and free_frac >= 0.45
+            and abs(float(min_window_s) - 18.0) < 1e-6
+        ):
+            # Fast-start cold upshift window on ample headroom (cuts first ramp-up wait 18s -> 8s)
+            eff_min_window_s = 8.0
+        win_s = stabilization_window_s(
+            free_gb,
+            card_total_gb,
+            min_window_s=eff_min_window_s,
+            max_window_s=max_window_s,
+        )
     if (t - state.stable_since_ts) < win_s:
         return None
 
@@ -635,14 +666,23 @@ def manage_dyn_eval_bs(
     if total_demand > 0:
         eff_max_bs = min(eff_max_bs, total_demand) if eff_max_bs > 0 else total_demand
 
+    cand_free_gb = (
+        (slot_free_frac * max(1.0, float(card_total_gb)))
+        if is_fixed_pool
+        else free_gb
+    )
     cands = _candidate_batch_sizes(
         ctrl.cur_bs,
         max_bs=eff_max_bs,
         oom_cap_bs=ctrl.oom_cap_bs,
         allow_reprobe=allow_reprobe,
-        free_gb=free_gb,
+        free_gb=cand_free_gb,
         total_gb=card_total_gb,
     )
+    if is_fixed_pool and cands:
+        # Cap fixed-pool single-step jumps to <=2x so CUDA Graph bucket capture & KV pool demand ramp smoothly.
+        fp_step_cap = max(ctrl.cur_bs + 1, ctrl.cur_bs * 2)
+        cands = [c for c in cands if c <= fp_step_cap] or [min(fp_step_cap, cands[-1])]
     if cautious_reprobe and cands:
         # Cap cooldown reprobe conservatively: bisect untried [cur_bs, oom_cap_bs) first and
         # never jump strictly above known oom_cap_bs on a cooldown reprobe!
@@ -660,18 +700,21 @@ def manage_dyn_eval_bs(
 
     effective_budget = eff_used_gb + free_gb
     chosen: tuple[int, float] | None = None
-    for cand in cands:
-        pred = _predict_vram_gb(ctrl, eff_used_gb, cand)
-        if pred <= effective_budget:
-            chosen = (cand, pred)
-            break
+    if is_fixed_pool:
+        chosen = (cands[0], round(eff_used_gb, 2))
+    else:
+        for cand in cands:
+            pred = _predict_vram_gb(ctrl, eff_used_gb, cand)
+            if pred <= effective_budget:
+                chosen = (cand, pred)
+                break
     if chosen is None:
         return None
 
     cand_bs, pred_gb = chosen
     applied = ctrl.request_bs(
         cand_bs,
-        reason=f"hot_upshift_pred_{pred_gb:.1f}G",
+        reason=(f"hot_upshift_fixed_pool_{pred_gb:.1f}G" if is_fixed_pool else f"hot_upshift_pred_{pred_gb:.1f}G"),
         allow_reprobe=allow_reprobe,
     )
     if applied <= ctrl.cur_bs:

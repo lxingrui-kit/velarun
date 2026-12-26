@@ -268,9 +268,15 @@ def _clear_exception_frames(exc: BaseException | None) -> None:
 
 
 def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
-    """Return compact descriptions of top-k remaining CUDA tensors and their referrer types."""
-    found: list[tuple[int, str, str, list[str]]] = []
+    """Return compact descriptions of top-k remaining CUDA tensors and their referrer types.
+
+    Sorts CUDA tensors by size FIRST and only invokes `gc.get_referrers()` on the top-k tensors
+    (O(k) instead of O(N_tensors) full-heap scans, preventing multi-minute Python CPU stalls).
+    """
+    candidates: list[tuple[int, Any]] = []
     objs = gc.get_objects()
+    top_entries: list[tuple[int, Any]] = []
+    out: list[str] = []
     try:
         tensor_cls = torch_mod.Tensor
         for obj in objs:
@@ -282,12 +288,29 @@ def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
                 nbytes = int(obj.numel()) * int(obj.element_size())
                 if nbytes <= 0:
                     continue
+                candidates.append((nbytes, obj))
+            except Exception:
+                continue
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        top_entries = candidates[: max(0, int(top_k))]
+        top_ids = {id(o) for _, o in top_entries}
+        view_holders: set[int] = set()
+        for _, other in candidates:
+            try:
+                base_t = getattr(other, "_base", None)
+                if base_t is not None and id(base_t) in top_ids:
+                    view_holders.add(id(base_t))
+            except Exception:
+                continue
+        skip_ids = {id(objs), id(candidates), id(top_entries)}
+        for nbytes, obj in top_entries:
+            try:
                 shape_s = str(tuple(obj.shape))
                 dtype_s = str(obj.dtype).replace("torch.", "")
                 refs = gc.get_referrers(obj)
                 ref_types: list[str] = []
                 for r in refs:
-                    if r is objs or r is found:
+                    if id(r) in skip_ids or (isinstance(r, tuple) and len(r) == 2 and r[1] is obj):
                         continue
                     tn = type(r).__name__
                     if tn == "frame":
@@ -297,16 +320,18 @@ def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
                     if len(ref_types) >= 4:
                         break
                 del refs
-                found.append((nbytes, shape_s, dtype_s, ref_types))
+                if not ref_types and id(obj) in view_holders:
+                    ref_types.append("view._base")
+                out.append(
+                    f"shape={shape_s} dtype={dtype_s} size={nbytes / float(1024**2):.1f}MiB refs={ref_types}"
+                )
             except Exception:
                 continue
     finally:
+        top_entries.clear()
+        candidates.clear()
         del objs
-    found.sort(key=lambda x: x[0], reverse=True)
-    return [
-        f"shape={shape_s} dtype={dtype_s} size={nbytes / float(1024**2):.1f}MiB refs={ref_types}"
-        for nbytes, shape_s, dtype_s, ref_types in found[:top_k]
-    ]
+    return out
 
 
 class _CpuDoubleBuffer:

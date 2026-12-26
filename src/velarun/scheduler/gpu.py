@@ -626,6 +626,7 @@ class EvalBatchController:
         self.torch_reserved_gb: float = 0.0
         self.torch_allocated_gb: float = 0.0
         self.dxgi_nonlocal_gb: float = 0.0
+        self.fixed_pool: bool = False
         self.bs_vram_samples: list[tuple[int, float]] = []
         self.bs_peak_vram: dict[int, float] = {}
         self.bs_spd_samples: dict[int, float] = {}
@@ -816,6 +817,7 @@ class EvalBatchController:
                     self.torch_reserved_gb = 0.0
                     self.torch_allocated_gb = 0.0
                     self.dxgi_nonlocal_gb = 0.0
+                    self.fixed_pool = False
                     self._hb_base_done.clear()
                     self.last_phase = ""
                     new_init = int(
@@ -888,6 +890,8 @@ class EvalBatchController:
                 self.torch_allocated_gb = ta_gb
             if "dxgi_nonlocal_gb" in raw_ack or dx_nl > 0.0:
                 self.dxgi_nonlocal_gb = dx_nl
+            if "fixed_pool" in raw_ack or bool(parsed.get("fixed_pool")):
+                self.fixed_pool = bool(parsed.get("fixed_pool", False))
 
             active = int(parsed.get("active_bs") or 0)
             ack_seq = int(parsed.get("ack_seq") or 0)

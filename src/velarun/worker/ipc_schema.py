@@ -53,6 +53,7 @@ class EvalAckMsg(TypedDict, total=False):
     torch_reserved_gb: float
     torch_allocated_gb: float
     dxgi_nonlocal_gb: float
+    fixed_pool: bool
     ts: float
 
 
@@ -150,6 +151,7 @@ def build_ack_msg(
     torch_reserved_gb: float = 0.0,
     torch_allocated_gb: float = 0.0,
     dxgi_nonlocal_gb: float = 0.0,
+    fixed_pool: bool = False,
     ts: float | None = None,
 ) -> EvalAckMsg:
     """Build a schema-v2 worker ack message carrying both canonical and legacy keys."""
@@ -181,6 +183,7 @@ def build_ack_msg(
         "torch_reserved_gb": round(max(0.0, float(torch_reserved_gb or 0.0)), 3),
         "torch_allocated_gb": round(max(0.0, float(torch_allocated_gb or 0.0)), 3),
         "dxgi_nonlocal_gb": round(max(0.0, float(dxgi_nonlocal_gb or 0.0)), 4),
+        "fixed_pool": bool(fixed_pool),
         "ts": round(time.time() if ts is None else float(ts), 2),
     }
 
@@ -220,6 +223,7 @@ def parse_ack_msg(doc: Any) -> EvalAckMsg | None:
         "torch_reserved_gb": max(0.0, _as_float(doc.get("torch_reserved_gb"), 0.0)),
         "torch_allocated_gb": max(0.0, _as_float(doc.get("torch_allocated_gb"), 0.0)),
         "dxgi_nonlocal_gb": max(0.0, _as_float(doc.get("dxgi_nonlocal_gb"), 0.0)),
+        "fixed_pool": bool(doc.get("fixed_pool", False)),
         "ts": _as_float(doc.get("ts"), 0.0),
     }
 

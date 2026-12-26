@@ -269,6 +269,7 @@ class EvalBatchClient:
         self._user_max_batch_size = self.max_batch_size
         self._engine_max_batch_size = 0
         self._pre_engine_batch_size: int | None = None
+        self._fixed_pool: bool = False
         self.tag = str(tag or "[eval]")
         self.backoff = backoff or OomBackoffConfig()
         self.ctrl_path = (
@@ -443,6 +444,7 @@ class EvalBatchClient:
             torch_reserved_gb=torch_res_gb,
             torch_allocated_gb=torch_alloc_gb,
             dxgi_nonlocal_gb=dxgi_nl_gb,
+            fixed_pool=bool(self._fixed_pool),
         )
         try:
             atomic_write_json(self.ack_path, payload, indent=2)
@@ -451,7 +453,14 @@ class EvalBatchClient:
         except OSError:
             pass
 
-    def set_hard_max_batch(self, max_bs: int, *, step: int = 0, phase: str = "") -> int:
+    def set_hard_max_batch(
+        self,
+        max_bs: int,
+        *,
+        step: int = 0,
+        phase: str = "",
+        fixed_pool: bool | None = None,
+    ) -> int:
         """Apply or update an engine-enforced fixed-pool ceiling (e.g. `max_rec_slots`) and sync ack.
 
         Pass `max_bs=0` to clear the engine ceiling (restoring user `max_batch_size` AND restoring
@@ -462,7 +471,12 @@ class EvalBatchClient:
         """
         eng_cap = max(0, int(max_bs or 0))
         prev_eng_cap = int(self._engine_max_batch_size)
+        prev_fp = bool(self._fixed_pool)
         self._engine_max_batch_size = eng_cap
+        if fixed_pool is not None:
+            self._fixed_pool = bool(fixed_pool)
+        elif eng_cap <= 0:
+            self._fixed_pool = False
         if self._user_max_batch_size > 0 and eng_cap > 0:
             eff_max = min(self._user_max_batch_size, eng_cap)
         else:
@@ -485,7 +499,7 @@ class EvalBatchClient:
                 self._safe_prev_bs = self.batch_size
         elif prev_eng_cap > 0 and eng_cap > prev_eng_cap:
             self._pre_engine_batch_size = None
-        if self.ack_path and (eff_max != prev_max or self.batch_size != prev_bs):
+        if self.ack_path and (eff_max != prev_max or self.batch_size != prev_bs or self._fixed_pool != prev_fp):
             self._acked_initial = True
             step_i = int(step)
             eff_step = (
@@ -509,6 +523,7 @@ class EvalBatchClient:
         """Reset engine-cap, OOM ceiling, and phase state cleanly across resident model switches."""
         self._engine_max_batch_size = 0
         self._pre_engine_batch_size = None
+        self._fixed_pool = False
         self.max_batch_size = int(self._user_max_batch_size)
         self.oom_ceiling = None
         self._last_oom_was_capped = False
@@ -543,6 +558,7 @@ class EvalBatchClient:
         watermark_pauses: int = 0,
         prompt_len_hint: int = 0,
         tokens_per_sec: float = 0.0,
+        fixed_pool: bool | None = None,
         force: bool = False,
     ) -> int:
         """Read scheduler batch-size command at batch boundary and emit ack when state advances."""
@@ -602,8 +618,15 @@ class EvalBatchClient:
         self._last_watermark_pauses = max(prev_wp, wp_i)
         if tps_f > 0.0:
             self._last_tokens_per_sec = tps_f
+        fp_changed = False
+        if fixed_pool is not None:
+            new_fp = bool(fixed_pool)
+            if new_fp != self._fixed_pool:
+                self._fixed_pool = new_fp
+                fp_changed = True
         high_prio_demand = (
-            (self._last_live_bs > prev_live)
+            fp_changed
+            or (self._last_live_bs > prev_live)
             or (self._last_remaining_items > prev_rem)
             or (self._last_token_budget_pauses > prev_tp)
             or (self._last_watermark_pauses > prev_wp)
@@ -633,10 +656,13 @@ class EvalBatchClient:
             upper_init = self.initial_batch_size
             if self.max_batch_size > 0:
                 upper_init = min(upper_init, self.max_batch_size)
-            if new_plen > 0 and prev_plen > 0 and new_plen > prev_plen:
-                # Longer prompts in the new phase -> scale proportionally downward, never upward!
+            if (not self._fixed_pool) and new_plen > 0 and prev_plen > 0 and new_plen > prev_plen:
+                # Longer prompts in the new phase (dynamic KV pool only) -> scale proportionally downward,
+                # preserving proven high BS above `initial_batch_size` instead of chopping to `upper_init`.
                 scaled = int(self.batch_size * prev_plen / new_plen)
-                target_bs_p = max(self.min_batch_size, min(upper_init, scaled))
+                target_bs_p = max(self.min_batch_size, scaled)
+                if self.max_batch_size > 0:
+                    target_bs_p = min(target_bs_p, self.max_batch_size)
                 if target_bs_p < self.batch_size:
                     old_bs = self.batch_size
                     self.batch_size = target_bs_p

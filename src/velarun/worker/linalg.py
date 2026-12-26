@@ -18,24 +18,27 @@ def _import_torch() -> Any:
     return torch
 
 
-def batched_gram_svdvals(x: Any, *, cpu_threshold: int = 256) -> Any:
+def batched_gram_svdvals(x: Any, *, cpu_threshold: int = 256, return_on_cpu: bool = False) -> Any:
     """Compute exact descending singular values of `[..., M, N]` via GPU Gram + CPU LAPACK `eigvalsh`.
 
     When `min(M, N) <= cpu_threshold`, forms the smaller Gram matrix (`X @ X^T` if `M <= N` else
     `X^T @ X`) in FP32/FP64 on `x.device`, transfers only the compact `[..., k, k]` Gram matrix to
     CPU for `torch.linalg.eigvalsh(...).flip(-1).clamp(min=0.0).sqrt()`, and returns descending
-    singular values on `x.device`. Above `cpu_threshold`, falls back to `torch.linalg.svdvals`.
+    singular values on `x.device` (or directly on CPU when `return_on_cpu=True`, avoiding a
+    wasteful `CPU -> GPU -> CPU` round-trip when downstream statistics run on CPU).
+    Above `cpu_threshold`, falls back to `torch.linalg.svdvals`.
     """
     torch = _import_torch()
     if x.ndim < 2:
         raise ValueError(f"batched_gram_svdvals expects a tensor with ndim >= 2, got shape={tuple(x.shape)}")
     orig_device = x.device
+    out_device = torch.device("cpu") if return_on_cpu else orig_device
     work_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
     xf = x.detach().to(dtype=work_dtype)
     m, n = int(xf.shape[-2]), int(xf.shape[-1])
     k = min(m, n)
     if k == 0 or xf.numel() == 0:
-        return torch.empty((*xf.shape[:-2], k), dtype=work_dtype, device=orig_device)
+        return torch.empty((*xf.shape[:-2], k), dtype=work_dtype, device=out_device)
 
     if k <= int(cpu_threshold):
         if m <= n:
@@ -45,9 +48,12 @@ def batched_gram_svdvals(x: Any, *, cpu_threshold: int = 256) -> Any:
         gram = 0.5 * (gram + gram.transpose(-1, -2))
         evals = torch.linalg.eigvalsh(gram.to(device="cpu"))
         svals = evals.flip(-1).clamp(min=0.0).sqrt()
+        if return_on_cpu:
+            return svals.contiguous()
         return svals.to(device=orig_device).contiguous()
 
-    return torch.linalg.svdvals(xf).contiguous()
+    sv = torch.linalg.svdvals(xf)
+    return sv.to(device="cpu").contiguous() if return_on_cpu else sv.contiguous()
 
 
 def batched_top_r_left_singular(
