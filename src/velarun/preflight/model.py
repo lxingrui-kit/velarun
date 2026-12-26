@@ -147,17 +147,29 @@ def detect_missing_fast_kernels(raw_cfg: dict[str, Any]) -> list[str]:
     lt_raw = raw_cfg.get("layer_types") or text_cfg.get("layer_types") or []
     lt = [str(x).lower() for x in lt_raw] if isinstance(lt_raw, list) else []
 
+    needs_fla_no_conv = mt in (
+        "rwkv7",
+        "rwkv6",
+        "rwkv",
+        "retnet",
+        "hgrn",
+        "hgrn2",
+    )
     needs_fla = any(t in ("linear_attention", "gated_delta", "deltanet") for t in lt) or mt in (
         "qwen3_5",
         "qwen3_5_text",
         "qwen3_next",
         "gla",
+        "delta_net",
         "gated_deltanet",
     )
     needs_mamba = any("mamba" in t or "ssm" in t for t in lt) or any(k in mt for k in ("mamba", "jamba", "zamba"))
 
     missing: list[str] = []
-    if needs_fla:
+    if needs_fla_no_conv:
+        if importlib.util.find_spec("fla") is None:
+            missing.append("flash-linear-attention")
+    elif needs_fla:
         if importlib.util.find_spec("fla") is None:
             missing.append("flash-linear-attention")
         if importlib.util.find_spec("causal_conv1d") is None:
@@ -168,6 +180,33 @@ def detect_missing_fast_kernels(raw_cfg: dict[str, Any]) -> list[str]:
         if importlib.util.find_spec("causal_conv1d") is None:
             missing.append("causal-conv1d")
     return missing
+
+
+_FLA_REGISTERED_MODEL_TYPES = frozenset({
+    "rwkv7",
+    "rwkv6",
+    "gla",
+    "delta_net",
+    "gated_deltanet",
+    "hgrn",
+    "hgrn2",
+    "retnet",
+    "abc",
+    "gsa",
+    "nsa",
+    "pa",
+    "forgetting_transformer",
+})
+
+
+def _maybe_register_fla_model_type(model_type: str) -> None:
+    """Import `fla` when probing an FLA-registered architecture (`rwkv7`, `gla`, etc.) with `auto_map=None`."""
+    mt = str(model_type or "").strip().lower()
+    if mt in _FLA_REGISTERED_MODEL_TYPES and importlib.util.find_spec("fla") is not None:
+        try:
+            importlib.import_module("fla")
+        except Exception:
+            pass
 
 
 def _is_native_supported(model_type: str, architectures: list[str]) -> bool:
@@ -308,6 +347,7 @@ def check_model_config(
     res.model_type = str(raw.get("model_type") or "")
     res.architectures = [str(a) for a in (raw.get("architectures") or [])]
     res.missing_fast_kernels = detect_missing_fast_kernels(raw)
+    _maybe_register_fla_model_type(res.model_type)
     auto_map = raw.get("auto_map")
     if isinstance(auto_map, dict) and auto_map:
         res.has_auto_map = True
