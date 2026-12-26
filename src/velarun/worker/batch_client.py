@@ -368,6 +368,8 @@ class EvalBatchClient:
         self._last_ack_mono: float = 0.0
         self._last_acked_step: int = -1
         self._ack_throttle_s: float = 2.0
+        self._last_prog_hb_mono: float = 0.0
+        self._last_prog_hb_phase: str = ""
         self._min_bs_retried_keys: set[tuple[str, int]] = set()
 
     def _read_ctrl_cached(self, *, force: bool = False) -> dict[str, Any] | None:
@@ -534,6 +536,8 @@ class EvalBatchClient:
         self._spiral_alerted_bs = None
         self._min_bs_retried_keys.clear()
         self._last_phase_prompt_len = 0
+        self._last_prog_hb_mono = 0.0
+        self._last_prog_hb_phase = ""
         restored_bs = max(self.min_batch_size, int(self.initial_batch_size))
         if self.max_batch_size > 0:
             restored_bs = min(restored_bs, self.max_batch_size)
@@ -779,6 +783,66 @@ class EvalBatchClient:
         if int(cap or 0) > 0:
             out_bs = min(out_bs, int(cap))
         return max(self.min_batch_size, out_bs)
+
+    def report_progress(
+        self,
+        *,
+        phase: str = "",
+        done: int = 0,
+        total: int = 0,
+        initial_done: int = 0,
+        cur_bs: int = 0,
+        elapsed_s: float = 0.0,
+        force: bool = False,
+        min_interval_s: float = 5.0,
+    ) -> bool:
+        """Single-authority VelaRun heartbeat handler invoked by inference engines (e.g. Celeris).
+
+        - When an outer `run_resumable_eval` session is active, that outer session owns `[step-hb]`
+          exclusively (with global resumed+pending totals); we suppress inner sub-batch heartbeats
+          and only trigger an outer-total keepalive if deferred-emit work stayed silent >= 20s.
+        - Otherwise (non-resumable VelaRun + Celeris worker), emits the standardized `[step-hb]`
+          directly with current `bs=` (throttled to `min_interval_s` unless `force=True`).
+        """
+        total_i = int(total or 0)
+        if total_i <= 0:
+            return False
+        eval_mod = sys.modules.get("velarun.pipeline.eval_runner")
+        if eval_mod is not None:
+            is_act_fn = getattr(eval_mod, "is_resumable_eval_active", None)
+            if callable(is_act_fn) and bool(is_act_fn()):
+                ka_fn = getattr(eval_mod, "maybe_emit_resumable_keepalive", None)
+                if callable(ka_fn):
+                    try:
+                        return bool(ka_fn())
+                    except Exception:
+                        return False
+                return False
+
+        phase_s = str(phase or self.last_phase or "eval")
+        now_m = time.monotonic()
+        phase_sw = bool(phase_s != self._last_prog_hb_phase)
+        if (not force) and (not phase_sw) and (now_m - self._last_prog_hb_mono) < float(min_interval_s):
+            return False
+        self._last_prog_hb_mono = now_m
+        self._last_prog_hb_phase = phase_s
+
+        done_i = max(0, int(done or 0))
+        new_done = max(0, done_i - max(0, int(initial_done or 0)))
+        el = max(1e-6, float(elapsed_s or 0.0))
+        spd = (el / float(new_done)) if new_done > 0 else 0.0
+        rem = max(0, total_i - done_i)
+        eta_m = (float(rem) * spd) / 60.0 if spd > 0.0 else 0.0
+        eff_bs = int(cur_bs or 0) if int(cur_bs or 0) > 0 else int(self.batch_size or 0)
+        bs_part = f" bs={eff_bs}" if eff_bs > 0 else ""
+        line = f"[step-hb] phase={phase_s} done={done_i}/{total_i} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}"
+        try:
+            from velarun.logging import runlog as _rl
+
+            _rl.atomic_print(line)
+        except Exception:
+            print(line, flush=True)
+        return True
 
     def handle_batch_oom(
         self,

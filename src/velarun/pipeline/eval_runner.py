@@ -23,7 +23,7 @@ import threading
 import time
 from typing import Any, Callable, Sequence
 
-from velarun.logging import term
+from velarun.logging import runlog as _rl, term
 from velarun.pipeline.checkpoint import (
     PartialAppendSession,
     append_partial_records,
@@ -36,6 +36,46 @@ from velarun.worker.io import atomic_write_json
 
 
 _LAST_RESUMABLE_HB_TS: float = 0.0
+_RESUMABLE_STATE_LOCK = threading.Lock()
+_ACTIVE_RESUMABLE_DEPTH: int = 0
+_ACTIVE_RESUMABLE_STACK: list[dict[str, Any]] = []
+
+
+def is_resumable_eval_active() -> bool:
+    """Return True while `run_resumable_eval` currently owns `[step-hb]` in this process."""
+    return _ACTIVE_RESUMABLE_DEPTH > 0
+
+
+def maybe_emit_resumable_keepalive(*, min_silence_s: float = 20.0) -> bool:
+    """Emit an outer-total keepalive `[step-hb]` if deferred-emit work stayed silent >= `min_silence_s`.
+
+    Preserves the outer global `(done/total)` denominator (e.g. `475/760`) so long deferred-emit
+    phases (such as MultiChallenge judge batches) keep `step_timeout_s` alive without ever leaking
+    an inner sub-batch denominator (e.g. `68/285`) into `[vr-par]`.
+    """
+    with _RESUMABLE_STATE_LOCK:
+        if not _ACTIVE_RESUMABLE_STACK:
+            return False
+        ctx = _ACTIVE_RESUMABLE_STACK[-1]
+    lock = ctx["lock"]
+    last_hb_ref = ctx["last_hb_ref"]
+    now_m = time.monotonic()
+    with lock:
+        if (now_m - float(last_hb_ref[0])) < float(min_silence_s):
+            return False
+        cur_done = int(ctx["get_done"]())
+        total_n = int(ctx["total"])
+        if total_n <= 0:
+            return False
+        last_hb_ref[0] = now_m
+    _emit_resumable_step_hb(
+        str(ctx["phase"]),
+        cur_done,
+        total_n,
+        float(ctx["t0"]),
+        int(ctx["resumed"]),
+    )
+    return True
 
 
 def _try_clear_cuda() -> None:
@@ -59,9 +99,8 @@ def _emit_resumable_step_hb(phase: str, done_n: int, total_n: int, t0: float, re
     spd = (el / new_done) if new_done > 0 else 0.0
     rem = max(0, total_n - done_n)
     eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
-    print(
-        f"[step-hb] phase={phase} done={done_n}/{total_n} spd={spd:.2f}s/item eta={eta_m:.1f}m",
-        flush=True,
+    _rl.atomic_print(
+        f"[step-hb] phase={phase} done={done_n}/{total_n} spd={spd:.2f}s/item eta={eta_m:.1f}m"
     )
 
 
@@ -507,10 +546,27 @@ def run_resumable_eval(
         )
         hb.start()
 
+    global _ACTIVE_RESUMABLE_DEPTH
+    _resumable_ctx = {
+        "phase": phase,
+        "get_done": lambda: len(done_map),
+        "total": total_count,
+        "resumed": resumed_count,
+        "t0": _t_eval_start,
+        "last_hb_ref": _last_hb_emit,
+        "lock": _emit_lock,
+    }
+    with _RESUMABLE_STATE_LOCK:
+        _ACTIVE_RESUMABLE_DEPTH += 1
+        _ACTIVE_RESUMABLE_STACK.append(_resumable_ctx)
     try:
         if pending_items:
             run_fn(pending_items, _emit_record)
     finally:
+        with _RESUMABLE_STATE_LOCK:
+            _ACTIVE_RESUMABLE_DEPTH = max(0, _ACTIVE_RESUMABLE_DEPTH - 1)
+            if _resumable_ctx in _ACTIVE_RESUMABLE_STACK:
+                _ACTIVE_RESUMABLE_STACK.remove(_resumable_ctx)
         # Flush, fsync & close persistent partial handle BEFORE final heartbeat push & cleanup_partial()
         if partial_sess is not None:
             partial_sess.close()

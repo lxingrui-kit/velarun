@@ -2,7 +2,7 @@
 
 > **Zero-dependency single-node (single- & multi-GPU) cloud GPU orchestration, persistent resident execution, live dynamic batching, item-level resumable eval, zero-touch profiling, anti-bypass linting, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+.**
 >
-> **Version**: `0.3.3` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
+> **Version**: `0.3.4` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
 
 ---
 
@@ -12,7 +12,7 @@
   - **Pareto Beam-Search Vector Bin-Packing (`beam_width=128`)**: schedules across live zero-fork `ctypes` NVML/DXGI VRAM (per-SID attribution + Windows WDDM shared-memory spill guard), Host RAM (cgroup v1/v2 with reclaimable `inactive_file`), CPU core quota, HBM contention curve, `exclusive=1` cards, `group_caps`, and model co-residency affinity.
   - **Pure In-Memory JIT VRAM Tuning**: starts clean every run with live telemetry + thread-safe v2 IPC `hot_ctrl` upshifting and OOM bracket learning purely in memory (no cross-run profile pollution unless explicitly opted in via `--persist-vram-profile` / `--persist-perf-profile`).
   - **Live Dynamic Eval Batch Upshifting (`hot_ctrl` + `EvalBatchController`)**: headroom-scaled stabilization window (`18s–45s`), `8x/4x/2x/1.5x/1.25x` fast-jump + OOM bracket bisection, OLS empirical VRAM slope prediction, fixed-pool ceiling awareness (`hard_max_batch` / `fixed_pool`), demand-saturation gate, and sustained-headroom cooldown reprobe.
-  - **Clean Console Telemetry**: compact regular `[vr-par]` beats with mode-synced colors (`FULL` / `PIECEWISE` / `EAGER`), 10-beat timestamp/phase status cadence, and ANSI-safe line wrapping (never silently truncating diagnostics).
+  - **Clean Console Telemetry & Single-Authority Heartbeat**: compact regular `[vr-par]` beats with mode-synced colors (`FULL` / `PIECEWISE` / `EAGER`), 10-beat timestamp/phase status cadence, ANSI-safe line wrapping, and exclusive `[step-hb]` ownership when paired with Celeris (`run_resumable_eval` owns global resumed+pending totals; `EvalBatchClient.report_progress` owns non-resumable runs).
   - **Resilience & Budget Guards**: `rc=85` graceful session deadline drain (`VR_SESSION_DEADLINE_TS`), `rc=86` FlashAttention eviction solo retry, `rc=88` NO-GO preemption, `rc=137` Host-RAM SIGKILL rung step-down, `EtaOverrunGuard`, and 2-tier disk warn/abort (`rc=3`).
 - **Persistent Resident Chain Runner (`velarun.pipeline.resident` / `ResidentChainRunner`)**:
   - Runs multi-model / multi-suite evaluation chains inside a **single long-lived GPU worker process**: ~`0.0s` hot switching across consecutive same-model tasks (preserving live weights, tokenizer, `extras`, and compiled/fused engine state).
@@ -44,10 +44,10 @@ Zero mandatory package dependencies (pure Python 3.10+ stdlib core):
 ```bash
 pip install git+https://github.com/lxingrui-kit/velarun.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui-kit/velarun.git@v0.3.3
+pip install git+https://github.com/lxingrui-kit/velarun.git@v0.3.4
 # optional extras:
-pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.3"
-pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.3"
+pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.4"
+pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.3.4"
 ```
 
 ---
