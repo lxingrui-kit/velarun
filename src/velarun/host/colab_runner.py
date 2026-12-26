@@ -1412,10 +1412,13 @@ def run_colab_launcher(
     syncer.start()
 
     log_path = out_dir / "run.log"
+    entry_path = wroot / entry_relpath
+    if not entry_path.is_file() and (wroot / proj / entry_relpath).is_file():
+        entry_path = wroot / proj / entry_relpath
     cmd = [
         sys.executable,
         "-u",
-        str(wroot / entry_relpath),
+        str(entry_path),
         "--model-id",
         str(model_id),
         "--out-dir",
