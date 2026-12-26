@@ -30,6 +30,7 @@ from velarun.pipeline.resident import (
     ResidentChainSummary,
     ResidentModelContext,
     ResidentTaskSpec,
+    notify_resident_compute_active,
 )
 from velarun.pipeline.resumable import ResumableLog
 from velarun.pipeline.stage import Stage
@@ -62,6 +63,7 @@ __all__ = [
     "evaluate_gates",
     "iter_partial_search_dirs",
     "load_partial_records",
+    "notify_resident_compute_active",
     "parse_clause",
     "partial_path_for",
     "prewarm_safetensors_pagecache",

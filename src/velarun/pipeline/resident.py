@@ -31,8 +31,44 @@ import time
 import traceback
 from typing import Any, Callable, Literal, Sequence
 
+from velarun.logging import runlog as _rl
 from velarun.pipeline.prefetch import AsyncStagePrefetcher, StagePrefetchSpec
 from velarun.worker.torch_guard import clear_cuda, reset_sdpa_guard_state
+
+_DBLBUF_WARMUP_LOCK = threading.Lock()
+_ACTIVE_DBLBUF_GATE: threading.Event | None = None
+
+
+def _atomic_print(msg: str) -> None:
+    """Thread-safe single-write line print preventing mid-line interleaving with `[prefetch]` threads."""
+    _rl.atomic_print(msg)
+
+
+def notify_resident_compute_active() -> None:
+    """Signal that the active resident GPU model finished Triton JIT / first-step warmup.
+
+    Called by `celeris` immediately after its first decode step completes so any deferred
+    Host-RAM double-buffering thread wakes up with zero CPU/GIL contention during cold JIT!
+    """
+    with _DBLBUF_WARMUP_LOCK:
+        gate = _ACTIVE_DBLBUF_GATE
+    if gate is not None:
+        gate.set()
+
+
+def _is_cuda_model(model_obj: Any) -> bool:
+    """Return True iff `model_obj` looks like a live CUDA `nn.Module` (skips warmup wait in CPU mocks)."""
+    params_fn = getattr(model_obj, "parameters", None)
+    if not callable(params_fn):
+        return False
+    try:
+        for p in params_fn():
+            if getattr(p, "is_cuda", False):
+                return True
+            return False
+    except Exception:
+        return False
+    return False
 
 
 def _host_avail_ram_gb() -> float | None:
@@ -284,12 +320,14 @@ class _CpuDoubleBuffer:
         ram_factor: float,
         avail_ram_fn: Callable[[], float | None],
         log_prefix: str,
+        warmup_wait_s: float = 60.0,
     ) -> None:
         self._loader = loader
         self._enabled = bool(enabled) and (loader is not None)
         self._ram_factor = max(0.5, float(ram_factor))
         self._avail_ram_fn = avail_ram_fn
         self._log_prefix = log_prefix
+        self._warmup_wait_s = max(0.0, float(warmup_wait_s))
         self._lock = threading.Lock()
         self._generation: int = 0
         self._target_model_id: str | None = None
@@ -299,6 +337,7 @@ class _CpuDoubleBuffer:
         self._error: str | None = None
         self._load_s: float = 0.0
         self._cancelled = threading.Event()
+        self._warmup_gate: threading.Event | None = None
         self._skipped_models: set[str] = set()
 
     def _resolve_ready_disk_path(self, model_id: str, prefetcher: AsyncStagePrefetcher) -> str | None:
@@ -318,7 +357,13 @@ class _CpuDoubleBuffer:
                 pass
         return None
 
-    def schedule(self, next_model_id: str, prefetcher: AsyncStagePrefetcher) -> bool:
+    def schedule(
+        self,
+        next_model_id: str,
+        prefetcher: AsyncStagePrefetcher,
+        *,
+        warmup_gate: threading.Event | None = None,
+    ) -> bool:
         if not self._enabled or not next_model_id:
             return False
         with self._lock:
@@ -327,6 +372,7 @@ class _CpuDoubleBuffer:
             self._generation += 1
             gen = self._generation
             self._cancelled.clear()
+            self._warmup_gate = warmup_gate
         ready_path = self._resolve_ready_disk_path(next_model_id, prefetcher)
         if ready_path is not None:
             return self._try_launch(next_model_id, ready_path, expected_gen=gen)
@@ -370,10 +416,9 @@ class _CpuDoubleBuffer:
                 if self._generation == expected_gen and self._target_model_id == model_id:
                     self._target_model_id = None
             avail_s = f"{float(avail_gb):.1f}G" if avail_gb is not None else "unknown"
-            print(
+            _atomic_print(
                 f"{self._log_prefix} Skip host-RAM double-buffer for {model_id} "
-                f"(avail_ram={avail_s} < need={need_gb:.1f}G)",
-                flush=True,
+                f"(avail_ram={avail_s} < need={need_gb:.1f}G)"
             )
             return False
 
@@ -385,23 +430,44 @@ class _CpuDoubleBuffer:
             self._result = None
             self._error = None
             self._load_s = 0.0
+            gate = self._warmup_gate
             thr = threading.Thread(
                 target=self._worker,
-                args=(model_id, local_path, expected_gen),
+                args=(model_id, local_path, expected_gen, gate, float(avail_gb), float(need_gb)),
                 name=f"vr-cpu-dblbuf-{model_id.split('/')[-1][:20]}",
                 daemon=True,
             )
             self._thread = thr
             thr.start()
-        print(
-            f"{self._log_prefix} Host-RAM double-buffering next model={model_id} in background "
-            f"(avail_ram={float(avail_gb):.1f}G >= need={need_gb:.1f}G)",
-            flush=True,
-        )
         return True
 
-    def _worker(self, model_id: str, local_path: str, expected_gen: int) -> None:
+    def _worker(
+        self,
+        model_id: str,
+        local_path: str,
+        expected_gen: int,
+        warmup_gate: threading.Event | None,
+        avail_gb: float,
+        need_gb: float,
+    ) -> None:
         assert self._loader is not None
+        # Hold background Host-RAM load until current GPU model finishes Triton JIT / first-step warmup
+        # (prevents 18 GB safetensors CPU reads from contending on CPU cores & GIL during cold compile!).
+        if warmup_gate is not None and self._warmup_wait_s > 0.0 and not warmup_gate.is_set():
+            deadline = time.monotonic() + self._warmup_wait_s
+            while not warmup_gate.is_set():
+                if self._cancelled.is_set() or self._generation != expected_gen:
+                    return
+                rem = deadline - time.monotonic()
+                if rem <= 0.0:
+                    break
+                warmup_gate.wait(timeout=min(0.25, rem))
+        if self._cancelled.is_set() or self._generation != expected_gen:
+            return
+        _atomic_print(
+            f"{self._log_prefix} Host-RAM double-buffering next model={model_id} in background "
+            f"(avail_ram={avail_gb:.1f}G >= need={need_gb:.1f}G)"
+        )
         t0 = time.perf_counter()
         try:
             obj = self._loader(model_id, local_path)
@@ -420,10 +486,18 @@ class _CpuDoubleBuffer:
                     self._error = f"{type(exc).__name__}: {exc}"
                     self._result = None
 
+    def release_warmup_gate(self) -> None:
+        with self._lock:
+            g = self._warmup_gate
+        if g is not None:
+            g.set()
+
     def take(self, model_id: str) -> tuple[Any | None, float]:
         thr: threading.Thread | None = None
         matched = False
+        gate_to_wake: threading.Event | None = None
         with self._lock:
+            gate_to_wake = self._warmup_gate
             if self._target_model_id == model_id and self._started:
                 thr = self._thread
                 matched = True
@@ -433,6 +507,8 @@ class _CpuDoubleBuffer:
                 self._generation += 1
                 self._cancelled.set()
                 thr = self._thread
+        if gate_to_wake is not None:
+            gate_to_wake.set()
         if thr is not None and thr.is_alive():
             thr.join()
         with self._lock:
@@ -448,10 +524,9 @@ class _CpuDoubleBuffer:
                 self._started = False
                 self._thread = None
                 if err is not None:
-                    print(
+                    _atomic_print(
                         f"{self._log_prefix}[WARN] Host-RAM double-buffer failed for {model_id}: {err} "
-                        "(falling back to direct load)",
-                        flush=True,
+                        "(falling back to direct load)"
                     )
                     return None, 0.0
                 return res, dt
@@ -470,11 +545,15 @@ class _CpuDoubleBuffer:
         with self._lock:
             self._generation += 1
             self._cancelled.set()
+            g = self._warmup_gate
+            self._warmup_gate = None
             self._result = None
             self._error = None
             self._target_model_id = None
             self._started = False
             self._thread = None
+        if g is not None:
+            g.set()
         gc.collect()
 
 
@@ -599,6 +678,7 @@ class ResidentChainRunner:
         cpu_model_loader: Callable[[str, str | None], Any] | None = None,
         host_ram_double_buffer: bool = True,
         double_buffer_ram_factor: float = 2.5,
+        double_buffer_warmup_wait_s: float = 60.0,
         on_task_start: Callable[[ResidentTaskSpec, int, int], None] | None = None,
         on_task_complete: Callable[[ResidentTaskSpec, float], None] | None = None,
         on_task_error: Callable[[ResidentTaskSpec, BaseException, str], None] | None = None,
@@ -625,6 +705,7 @@ class ResidentChainRunner:
         self.cpu_model_loader = cpu_model_loader
         self.host_ram_double_buffer = bool(host_ram_double_buffer)
         self.double_buffer_ram_factor = float(double_buffer_ram_factor)
+        self.double_buffer_warmup_wait_s = max(0.0, float(double_buffer_warmup_wait_s))
         self.on_task_start = on_task_start
         self.on_task_complete = on_task_complete
         self.on_task_error = on_task_error
@@ -749,17 +830,15 @@ class ResidentChainRunner:
                 free_b, tot_b = _torch_diag.cuda.mem_get_info()
                 free_gb = float(free_b) / float(1024**3)
                 tot_gb = float(tot_b) / float(1024**3)
-                print(
+                _atomic_print(
                     f"{self.log_prefix} Unloaded {model_id} -> "
-                    f"VRAM alloc={alloc_gb:.2f}G res={res_gb:.2f}G free={free_gb:.2f}/{tot_gb:.2f}G",
-                    flush=True,
+                    f"VRAM alloc={alloc_gb:.2f}G res={res_gb:.2f}G free={free_gb:.2f}/{tot_gb:.2f}G"
                 )
                 if alloc_gb > 0.25:
                     top_leaks = _diagnose_cuda_leaks(_torch_diag, top_k=3)
-                    print(
+                    _atomic_print(
                         f"{self.log_prefix}[WARN] Residual CUDA VRAM after unload of {model_id} "
-                        f"(alloc={alloc_gb:.2f}G > 0.25G)! Top remaining tensors: {top_leaks}",
-                        flush=True,
+                        f"(alloc={alloc_gb:.2f}G > 0.25G)! Top remaining tensors: {top_leaks}"
                     )
             except Exception:
                 pass
@@ -776,12 +855,11 @@ class ResidentChainRunner:
                 pending.append(t)
 
         if skipped:
-            print(
-                f"{self.log_prefix} Skipping {len(skipped)} already-completed task(s): {skipped}",
-                flush=True,
+            _atomic_print(
+                f"{self.log_prefix} Skipping {len(skipped)} already-completed task(s): {skipped}"
             )
         if not pending:
-            print(f"{self.log_prefix} All planned tasks already complete — exiting cleanly.", flush=True)
+            _atomic_print(f"{self.log_prefix} All planned tasks already complete — exiting cleanly.")
             return ResidentChainSummary(skipped=skipped)
 
         if self.order_policy == "smallest_first" and len(pending) > 1:
@@ -789,9 +867,8 @@ class ResidentChainRunner:
             pending = _reorder_tasks_smallest_first(pending)
             new_names = [t.name for t in pending]
             if new_names != orig_names:
-                print(
-                    f"{self.log_prefix} order_policy=smallest_first reordered tasks -> {new_names}",
-                    flush=True,
+                _atomic_print(
+                    f"{self.log_prefix} order_policy=smallest_first reordered tasks -> {new_names}"
                 )
 
         prefetcher = AsyncStagePrefetcher(
@@ -811,9 +888,8 @@ class ResidentChainRunner:
 
             def _prune(_val: Any) -> None:
                 if done_model_id in failed_models:
-                    print(
-                        f"{self.log_prefix}[prune:{done_model_id}] Skipped disk prune because a task using this model failed",
-                        flush=True,
+                    _atomic_print(
+                        f"{self.log_prefix}[prune:{done_model_id}] Skipped disk prune because a task using this model failed"
                     )
                     return
                 try:
@@ -863,6 +939,7 @@ class ResidentChainRunner:
             ram_factor=self.double_buffer_ram_factor,
             avail_ram_fn=_host_avail_ram_gb,
             log_prefix=self.log_prefix,
+            warmup_wait_s=self.double_buffer_warmup_wait_s,
         )
 
         cur_ctx: ResidentModelContext | None = None
@@ -881,9 +958,8 @@ class ResidentChainRunner:
                     skipped.append(task.name)
                     continue
 
-                print(
-                    f"\n{self.log_prefix} ({idx}/{len(pending)}) Task={task.name} | model={task.model_id}",
-                    flush=True,
+                _atomic_print(
+                    f"\n{self.log_prefix} ({idx}/{len(pending)}) Task={task.name} | model={task.model_id}"
                 )
                 if self.on_task_start is not None:
                     self.on_task_start(task, idx, len(pending))
@@ -899,17 +975,15 @@ class ResidentChainRunner:
                 try:
                     pf_res = prefetcher.get(task.name, raise_on_error=False)
                     if pf_res is not None and pf_res.error:
-                        print(
+                        _atomic_print(
                             f"{self.log_prefix}[WARN] Prefetch note for {task.name}: {pf_res.error} "
-                            "(falling back to direct load)",
-                            flush=True,
+                            "(falling back to direct load)"
                         )
 
                     if cur_ctx is None or cur_ctx.model_id != task.model_id:
                         if cur_ctx is not None:
-                            print(
-                                f"{self.log_prefix} Unloading resident model={cur_ctx.model_id} -> switching to {task.model_id}",
-                                flush=True,
+                            _atomic_print(
+                                f"{self.log_prefix} Unloading resident model={cur_ctx.model_id} -> switching to {task.model_id}"
                             )
                             old_ctx = cur_ctx
                             cur_ctx = None
@@ -960,22 +1034,26 @@ class ResidentChainRunner:
                             if used_cpu_preload
                             else ("local_prefetch" if local_path else "direct")
                         )
-                        print(
+                        _atomic_print(
                             f"{self.log_prefix} Loaded resident model={task.model_id} in {ld_dt:.1f}s "
-                            f"(src={src_tag}, folded_prefetch={fold_s:.1f}s)",
-                            flush=True,
+                            f"(src={src_tag}, folded_prefetch={fold_s:.1f}s)"
                         )
                     else:
                         did_hot_switch = True
                         hot_switches += 1
-                        print(
+                        _atomic_print(
                             f"{self.log_prefix} HOT-SWITCH -> {task.name} on resident model={cur_ctx.model_id} "
-                            "(0.0s model reload, live engine caches preserved)",
-                            flush=True,
+                            "(0.0s model reload, live engine caches preserved)"
                         )
 
+                    global _ACTIVE_DBLBUF_GATE
+                    task_warmup_gate: threading.Event | None = None
                     if next_diff_model is not None:
-                        dbl_buf.schedule(next_diff_model, prefetcher)
+                        if (not did_hot_switch) and self.double_buffer_warmup_wait_s > 0.0 and _is_cuda_model(cur_ctx.model):
+                            task_warmup_gate = threading.Event()
+                            with _DBLBUF_WARMUP_LOCK:
+                                _ACTIVE_DBLBUF_GATE = task_warmup_gate
+                        dbl_buf.schedule(next_diff_model, prefetcher, warmup_gate=task_warmup_gate)
 
                     cur_ctx.current_assets = dict(pf_res.assets) if (pf_res is not None and pf_res.assets) else {}
                     if self.record_autoprof:
@@ -998,10 +1076,7 @@ class ResidentChainRunner:
                     })
                     if self.on_task_complete is not None:
                         self.on_task_complete(task, task_dt)
-                    print(
-                        f"{self.log_prefix} Completed {task.name} in {task_dt:.1f}s",
-                        flush=True,
-                    )
+                    _atomic_print(f"{self.log_prefix} Completed {task.name} in {task_dt:.1f}s")
                 except (KeyboardInterrupt, SystemExit):
                     if task.model_id:
                         failed_models.add(task.model_id)
@@ -1028,12 +1103,16 @@ class ResidentChainRunner:
                     if self.on_task_error is not None:
                         self.on_task_error(task, exc, tb_str)
                     del exc
-                    print(
+                    _atomic_print(
                         f"{self.log_prefix}[ERROR] Isolated failure in task={task.name}: {err_repr} "
-                        f"— continuing remaining tasks!\n{tb_str}",
-                        flush=True,
+                        f"— continuing remaining tasks!\n{tb_str}"
                     )
                 finally:
+                    with _DBLBUF_WARMUP_LOCK:
+                        if _ACTIVE_DBLBUF_GATE is not None:
+                            _ACTIVE_DBLBUF_GATE.set()
+                            _ACTIVE_DBLBUF_GATE = None
+                    dbl_buf.release_warmup_gate()
                     if cur_ctx is not None:
                         cur_ctx.current_assets.clear()
                     if pf_res is not None:
@@ -1046,6 +1125,10 @@ class ResidentChainRunner:
                     elif task_failed:
                         gc.collect()
         finally:
+            with _DBLBUF_WARMUP_LOCK:
+                if _ACTIVE_DBLBUF_GATE is not None:
+                    _ACTIVE_DBLBUF_GATE.set()
+                    _ACTIVE_DBLBUF_GATE = None
             if use_defer_gate:
                 prefetcher.resume_model_prefetch()
             dbl_buf.cancel_and_clear()
@@ -1075,11 +1158,10 @@ class ResidentChainRunner:
             prefetcher.close()
 
         tot_s = time.perf_counter() - t_all0
-        print(
+        _atomic_print(
             f"\n{self.log_prefix} CHAIN DONE in {tot_s:.1f}s | completed={len(completed)} "
             f"| skipped={len(skipped)} | failed={len(failed)} "
-            f"| model_loads={model_loads} | hot_switches={hot_switches}",
-            flush=True,
+            f"| model_loads={model_loads} | hot_switches={hot_switches}"
         )
         return ResidentChainSummary(
             completed=completed,

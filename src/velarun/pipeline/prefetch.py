@@ -413,7 +413,9 @@ class AsyncAssetPool:
                     already_cached = False
             if not already_cached and self._model_resolver is None:
                 try:
-                    print(f"[prefetch] downloading {spec.key} ...", flush=True)
+                    from velarun.logging import runlog as _rl
+
+                    _rl.atomic_print(f"[prefetch] downloading {spec.key} ...")
                 except Exception:
                     pass
             dl_kw = {"quiet": True, **dict(spec.model_download_kwargs)}
@@ -507,7 +509,7 @@ class AsyncAssetPool:
             try:
                 from velarun.logging import runlog as _rl
 
-                print(_rl.ok(f"[prefetch] {spec.kind} {key} ready ({dt:.1f}s)"), flush=True)
+                _rl.atomic_print(_rl.ok(f"[prefetch] {spec.kind} {key} ready ({dt:.1f}s)"))
             except Exception:
                 pass
             return val
@@ -525,7 +527,7 @@ class AsyncAssetPool:
             try:
                 from velarun.logging import runlog as _rl
 
-                print(_rl.fail(f"[prefetch] {spec.kind} {key}: {err_msg}"), file=sys.stderr, flush=True)
+                _rl.atomic_print(_rl.fail(f"[prefetch] {spec.kind} {key}: {err_msg}"), file=sys.stderr)
             except Exception:
                 pass
             raise

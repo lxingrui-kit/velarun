@@ -7,8 +7,19 @@ from __future__ import annotations
 import os
 import re
 import sys
+import threading
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+_PRINT_LOCK = threading.Lock()
+
+
+def atomic_print(msg: str, *, file: object | None = None) -> None:
+    """Write a complete line + newline atomically under a lock so concurrent threads never interleave mid-line."""
+    stream = sys.stdout if file is None else file
+    payload = f"{msg}\n"
+    with _PRINT_LOCK:
+        stream.write(payload)  # type: ignore[union-attr]
+        stream.flush()  # type: ignore[union-attr]
 
 
 def _max_console_width() -> int:
