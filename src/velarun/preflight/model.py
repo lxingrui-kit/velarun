@@ -35,6 +35,7 @@ class ModelPreflightResult:
     trust_remote_code: bool = True
     transformers_version: str = ""
     model_type: str = ""
+    modality: str = "llm"
     architectures: list[str] = field(default_factory=list)
     has_auto_map: bool = False
     auto_map_keys: list[str] = field(default_factory=list)
@@ -55,6 +56,7 @@ class ModelPreflightResult:
             "trust_remote_code": self.trust_remote_code,
             "transformers_version": self.transformers_version,
             "model_type": self.model_type,
+            "modality": self.modality,
             "architectures": list(self.architectures),
             "has_auto_map": self.has_auto_map,
             "auto_map_keys": list(self.auto_map_keys),
@@ -77,7 +79,7 @@ class ModelPreflightResult:
         warn_s = f" WARN_MISSING_KERNELS={','.join(self.missing_fast_kernels)}" if self.missing_fast_kernels else ""
         base = (
             f"[{status}] {self.model}{src} "
-            f"(type={self.model_type or '?'}, trc={int(self.trust_remote_code)}, "
+            f"(type={self.model_type or '?'}, mod={self.modality}, trc={int(self.trust_remote_code)}, "
             f"native={int(self.native_supported)},{auto_s}{cls_s}{hook_s}){warn_s}"
         )
         if self.ok:
@@ -471,6 +473,86 @@ def _preimport_dynamo_and_generation() -> None:
         pass
 
 
+def load_raw_model_index_json(
+    model_source: str,
+    *,
+    local_files_only: bool = False,
+    endpoints: list[str | None] | None = None,
+    candidate_repos: list[str] | None = None,
+) -> tuple[str, dict[str, Any], dict[str, Any] | None] | None:
+    """Fetch `model_index.json` (plus optional `transformer/config.json`) for diffusers / causal Video-DiT repos."""
+    src = str(model_source).strip()
+    local_idx = Path(src) / "model_index.json"
+    if local_idx.is_file():
+        idx_doc = json.loads(local_idx.read_text(encoding="utf-8"))
+        sub_cfg: dict[str, Any] | None = None
+        for sub in ("transformer", "unet", "dit"):
+            p_sub = Path(src) / sub / "config.json"
+            if p_sub.is_file():
+                try:
+                    sub_cfg = json.loads(p_sub.read_text(encoding="utf-8"))
+                except Exception:
+                    sub_cfg = None
+                break
+        return str(Path(src)), idx_doc, sub_cfg
+    if os.path.isdir(src):
+        return None
+
+    from huggingface_hub import hf_hub_download  # type: ignore[import-not-found]
+
+    cands = list(candidate_repos) if candidate_repos else [src]
+    eps = [None] if local_files_only else list(endpoints if endpoints is not None else _hf_endpoints())
+    for repo in cands:
+        for ep in eps:
+            try:
+                kw: dict[str, Any] = {
+                    "repo_id": repo,
+                    "filename": "model_index.json",
+                    "local_files_only": local_files_only,
+                }
+                if ep is not None:
+                    kw["endpoint"] = ep
+                idx_path = hf_hub_download(**kw)
+                idx_doc = json.loads(Path(idx_path).read_text(encoding="utf-8"))
+                sub_cfg = None
+                for sub in ("transformer", "unet"):
+                    if sub in idx_doc:
+                        try:
+                            kw_s = dict(kw, filename=f"{sub}/config.json")
+                            sub_p = hf_hub_download(**kw_s)
+                            sub_cfg = json.loads(Path(sub_p).read_text(encoding="utf-8"))
+                        except Exception:
+                            sub_cfg = None
+                        break
+                return repo, idx_doc, sub_cfg
+            except Exception:
+                if local_files_only:
+                    break
+    return None
+
+
+def _detect_modality(raw: dict[str, Any], *, is_diffusers: bool = False) -> str:
+    """Classify repository modality (`vlm`, `video_dit`, `diffusion`, `audio_lm`, `llm`) from config metadata."""
+    if is_diffusers:
+        cls_n = str(raw.get("_class_name") or "").lower()
+        if "video" in cls_n or "sana" in cls_n or "wan" in cls_n or "cogvideo" in cls_n:
+            return "video_dit"
+        return "diffusion"
+    mt = str(raw.get("model_type") or "").lower()
+    archs = " ".join(str(a) for a in (raw.get("architectures") or [])).lower()
+    if (
+        isinstance(raw.get("vision_config"), dict)
+        or "forconditionalgeneration" in archs
+        or "forimagetexttotext" in archs
+        or "forvision2seq" in archs
+        or any(k in mt for k in ("_vl", "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "qwen3_5", "llava", "internvl"))
+    ):
+        return "vlm"
+    if any(k in mt for k in ("whisper", "wav2vec", "wavlm", "hubert", "musicgen", "encodec", "speech", "audio", "mimi", "moshi")):
+        return "audio_lm"
+    return "llm"
+
+
 def _probe_config_and_model(
     resolved_source: str,
     *,
@@ -478,9 +560,11 @@ def _probe_config_and_model(
     local_files_only: bool,
     check_meta_init: bool,
     post_init_check: PostInitCheck | None,
+    modality: str = "llm",
 ) -> tuple[bool, str, bool | None, str]:
     os.environ.setdefault("USE_HUB_KERNELS", "0")
     import torch  # type: ignore[import-not-found]
+    import transformers  # type: ignore[import-not-found]
     from transformers import AutoConfig, AutoModelForCausalLM  # type: ignore[import-not-found]
 
     try:
@@ -495,18 +579,46 @@ def _probe_config_and_model(
         _preimport_dynamo_and_generation()
         tiny_cfg = _meta_shrink_config(cfg)
         auto_map = getattr(tiny_cfg, "auto_map", None)
-        has_remote_lm = (
+
+        # Pick appropriate AutoModel class for VLM (AutoModelForImageTextToText) vs CausalLM
+        auto_cls = AutoModelForCausalLM
+        auto_key = "AutoModelForCausalLM"
+        if modality == "vlm":
+            vlm_auto = getattr(transformers, "AutoModelForImageTextToText", None) or getattr(
+                transformers, "AutoModelForVision2Seq", None
+            )
+            if vlm_auto is not None:
+                vlm_map = getattr(vlm_auto, "_model_mapping", None)
+                has_remote_vlm = (
+                    bool(trust_remote_code)
+                    and isinstance(auto_map, dict)
+                    and any(k in auto_map for k in ("AutoModelForImageTextToText", "AutoModelForVision2Seq"))
+                )
+                in_native_vlm = False
+                if vlm_map is not None:
+                    try:
+                        from transformers.models.auto import auto_factory as _auto_factory  # type: ignore[import-not-found]
+
+                        _auto_factory._get_model_class(tiny_cfg, vlm_map)
+                        in_native_vlm = True
+                    except Exception:
+                        in_native_vlm = False
+                if has_remote_vlm or in_native_vlm:
+                    auto_cls = vlm_auto
+                    auto_key = vlm_auto.__name__
+
+        has_remote_cls = (
             bool(trust_remote_code)
             and isinstance(auto_map, dict)
-            and ("AutoModelForCausalLM" in auto_map)
+            and (auto_key in auto_map or "AutoModelForCausalLM" in auto_map)
         )
-        if not has_remote_lm:
+        if not has_remote_cls:
             from transformers.models.auto import auto_factory as _auto_factory  # type: ignore[import-not-found]
 
-            _auto_factory._get_model_class(tiny_cfg, AutoModelForCausalLM._model_mapping)
+            _auto_factory._get_model_class(tiny_cfg, auto_cls._model_mapping)
 
         with torch.device("meta"):
-            model = AutoModelForCausalLM.from_config(
+            model = auto_cls.from_config(
                 tiny_cfg,
                 trust_remote_code=trust_remote_code,
             )
@@ -561,11 +673,36 @@ def check_model_config(
             candidate_repos=candidate_repos,
         )
     except Exception as exc:
+        # Fallback: diffusers / causal Video-DiT repos use `model_index.json` instead of top-level `config.json`.
+        diff_info = load_raw_model_index_json(
+            model_source,
+            local_files_only=local_files_only,
+            endpoints=endpoints,
+            candidate_repos=candidate_repos,
+        )
+        if diff_info is not None:
+            d_resolved, idx_doc, sub_cfg = diff_info
+            res.resolved_source = d_resolved
+            cls_n = str(idx_doc.get("_class_name") or "DiffusionPipeline")
+            res.model_type = str((sub_cfg or {}).get("_class_name") or cls_n)
+            res.modality = _detect_modality(idx_doc, is_diffusers=True)
+            res.architectures = [cls_n]
+            res.loaded_class = cls_n
+            has_diffusers = importlib.util.find_spec("diffusers") is not None
+            res.native_supported = has_diffusers
+            if not has_diffusers:
+                res.missing_fast_kernels = ["diffusers"]
+                res.ok = False
+                res.error = "Package `diffusers` is required for this pipeline repo (model_index.json)"
+            else:
+                res.ok = True
+            return res
         res.error = f"{type(exc).__name__}: {str(exc)[:240]}"
         return res
 
     res.resolved_source = resolved
     res.model_type = str(raw.get("model_type") or "")
+    res.modality = _detect_modality(raw, is_diffusers=False)
     res.architectures = [str(a) for a in (raw.get("architectures") or [])]
     res.missing_fast_kernels = detect_missing_fast_kernels(raw)
     _maybe_register_fla_model_type(res.model_type)
@@ -584,6 +721,7 @@ def check_model_config(
         local_files_only=local_files_only,
         check_meta_init=check_meta_init,
         post_init_check=post_init_check,
+        modality=res.modality,
     )
     if (not ok) and native_preferred and res.has_auto_map:
         err_low = err.lower()
@@ -594,6 +732,7 @@ def check_model_config(
                 local_files_only=local_files_only,
                 check_meta_init=check_meta_init,
                 post_init_check=post_init_check,
+                modality=res.modality,
             )
             res.trust_remote_code = True
             ok, cls_name, hook_ok, err = rc_ok, rc_cls, rc_hook, rc_err
@@ -610,6 +749,7 @@ def check_model_config(
             local_files_only=local_files_only,
             check_meta_init=check_meta_init,
             post_init_check=post_init_check,
+            modality=res.modality,
         )
         res.native_fallback_ok = fb_ok
         res.native_fallback_class = fb_cls

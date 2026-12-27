@@ -56,7 +56,11 @@ _ALLOW_NO_RESUME_RE = re.compile(r"#\s*user-approved-no-resume\s*:\s*(\S.+)")
 
 _MODEL_OBJ_NAMES = frozenset({
     "model", "llm", "vlm", "base_model", "hf_model", "causal_lm", "net", "m",
-    "backbone", "qwen", "lm", "policy_model", "ref_model",
+    "backbone", "qwen", "lm", "policy_model", "ref_model", "audio_lm", "speech_lm",
+})
+_NON_LLM_SCORER_OWNERS = frozenset({
+    "whisper", "whisper_model", "asr", "asr_model", "stt", "transcriber",
+    "wavlm", "ecapa", "codec", "vocoder", "wavtokenizer",
 })
 _NON_DECODE_RUN_OWNERS = frozenset({
     "subprocess", "os", "asyncio", "pytest", "sched", "scheduler",
@@ -1614,7 +1618,12 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             # 1) Raw HF `model.generate(...)` or `getattr(model, "generate")(...)` bypassing Celeris
             if isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
                 owner = _root_attr_name(node.func.value).lower()
-                if owner in model_var_names and owner not in scope_celeris_vars and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                if (
+                    owner in model_var_names
+                    and owner not in _NON_LLM_SCORER_OWNERS
+                    and owner not in scope_celeris_vars
+                    and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                ):
                     findings.append(
                         LintFinding(
                             path=path,
