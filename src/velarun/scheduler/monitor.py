@@ -369,6 +369,10 @@ class Monitor:
                     "sub_total": rec.get("sub_total"),
                     "gen_tokens": rec.get("gen_tokens"),
                     "tps": rec.get("tps"),
+                    "chain_idx": rec.get("chain_idx"),
+                    "chain_total": rec.get("chain_total"),
+                    "chain_task": rec.get("chain_task"),
+                    "chain_fail": rec.get("chain_fail"),
                 }
                 for name, rec in self._active.items()
             }
@@ -528,7 +532,16 @@ class Monitor:
                     ph_s = ""
                 prog_inner = _format_job_progress(rec, now_m=now_m)
                 prog_s = f" {prog_inner}" if prog_inner else ""
-                parts.append(f"{nm} {mode_s}{ph_s}{prog_s}")
+                c_tot = int(rec.get("chain_total") or 0)
+                c_idx = int(rec.get("chain_idx") or 0)
+                c_task = str(rec.get("chain_task") or "").strip()
+                c_fail = int(rec.get("chain_fail") or 0)
+                if c_tot > 1 and c_task:
+                    cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
+                    lbl = f"task={c_idx}/{c_tot}{cf_seg} {c_task}"
+                else:
+                    lbl = nm
+                parts.append(f"{lbl} {mode_s}{ph_s}{prog_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             return runlog.wrap_line(f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}")
@@ -578,18 +591,35 @@ class Monitor:
                     ]
                 card_modes.append(_dominant_graph_mode(card_recs))
             now_m_fill = time.monotonic()
+            only_rec = next(iter(self._active.values())) if len(self._active) == 1 else None
+            is_single_chain = (
+                done_n == 0
+                and fail_n == 0
+                and pending_n == 0
+                and only_rec is not None
+                and int(only_rec.get("chain_total") or 0) > 1
+                and bool(str(only_rec.get("chain_task") or "").strip())
+            )
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
                 gm = str(rec.get("graph_mode") or "").strip().lower()
                 prog = _format_job_progress(rec, now_m=now_m_fill)
-                entry = f"{nm}{bs_s}{prog}"
+                c_tot = int(rec.get("chain_total") or 0)
+                c_idx = int(rec.get("chain_idx") or 0)
+                c_task = str(rec.get("chain_task") or "").strip()
+                if is_single_chain:
+                    disp_nm = c_task
+                elif c_tot > 1 and c_task:
+                    disp_nm = f"{c_task}[{c_idx}/{c_tot}]"
+                else:
+                    disp_nm = nm
+                entry = f"{disp_nm}{bs_s}{prog}"
                 if gm in ("full", "piecewise", "eager"):
                     active_bits.append(runlog.paint_graph_mode(gm, text=entry))
                 else:
                     active_bits.append(runlog.paint(entry, "green"))
             tag_s = runlog.paint("[vr-par]", "bold_blue")
-            fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             if not gpu_bits:
                 gpu_s = "[]"
             elif len(set(card_modes)) == 1:
@@ -602,6 +632,14 @@ class Monitor:
                     for bit, cm in zip(gpu_bits, card_modes)
                 ]
                 gpu_s = f"[{' '.join(painted_segs)}]"
+            if is_single_chain and only_rec is not None:
+                c_idx = int(only_rec.get("chain_idx") or 0)
+                c_tot = int(only_rec.get("chain_total") or 0)
+                c_fail = int(only_rec.get("chain_fail") or 0)
+                cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
+                active_tail = f" {active_bits[0]}" if active_bits else ""
+                return runlog.wrap_line(f"{tag_s} task={c_idx}/{c_tot}{cf_seg} {gpu_s}{active_tail}")
+            fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
             return runlog.wrap_line(
                 f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "

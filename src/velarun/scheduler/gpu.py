@@ -61,6 +61,12 @@ _CELERIS_DOWNGRADE_MODE_RE = re.compile(
     r"\[celeris\]\s+auto-downgrade\s+\S+\s*->\s*(full|piecewise|eager)\b",
     re.IGNORECASE,
 )
+_CHAIN_TASK_RE = re.compile(
+    r"\[(?:ResidentWorker|IsolatedRunner)\]\s+\((\d+)/(\d+)\)\s+Task=([A-Za-z0-9_.-]+)"
+)
+_CHAIN_FAIL_RE = re.compile(
+    r"\[(?:ResidentWorker|IsolatedRunner)\]\[ERROR\]\s+Isolated failure in task=([A-Za-z0-9_.-]+)"
+)
 
 
 def _to_gb(val: str, unit: str) -> float:
@@ -1215,6 +1221,7 @@ def run_one(
     eval_ctrl: EvalBatchController | None = None,
     on_heartbeat: Callable[[str, dict], None] | None = None,
     on_graph_mode: Callable[[str, str], None] | None = None,
+    on_chain_task: Callable[[str, int, int, str, bool], None] | None = None,
     on_pid: Callable[[str, int], None] | None = None,
     cancel_event: threading.Event | None = None,
     ram_recycle_event: threading.Event | None = None,
@@ -1360,6 +1367,20 @@ def run_one(
                                 print(msg_s, flush=True)
                             except Exception:
                                 print(f"[vr-par] {name}: {plain_line}", flush=True)
+                    if on_chain_task is not None and ("ResidentWorker]" in plain_line or "IsolatedRunner]" in plain_line):
+                        m_ct = _CHAIN_TASK_RE.search(plain_line)
+                        if m_ct:
+                            try:
+                                on_chain_task(name, int(m_ct.group(1)), int(m_ct.group(2)), str(m_ct.group(3)), False)
+                            except Exception:
+                                pass
+                        else:
+                            m_cf = _CHAIN_FAIL_RE.search(plain_line)
+                            if m_cf:
+                                try:
+                                    on_chain_task(name, 0, 0, str(m_cf.group(1)), True)
+                                except Exception:
+                                    pass
                     hb = parse_step_hb(line)
                     if hb is not None:
                         last_hb_ts = now_m

@@ -866,6 +866,30 @@ def run_batch(
             if m_clean:
                 monitor.update_job(jname, graph_mode=m_clean)
 
+        def _on_chain_task(jname: str, idx: int, total: int, task_name: str, is_fail: bool) -> None:
+            cur_rec = monitor.active_jobs().get(jname) or {}
+            if is_fail:
+                monitor.update_job(jname, chain_fail=int(cur_rec.get("chain_fail") or 0) + 1)
+                return
+            monitor.update_job(
+                jname,
+                chain_idx=int(idx),
+                chain_total=int(total),
+                chain_task=str(task_name),
+                phase="",
+                phase_started=time.monotonic(),
+                done=None,
+                total=None,
+                done_phase="",
+                sub_done=0,
+                sub_total=0,
+                sub_open=False,
+                sub_unit="",
+                gen_tokens=0,
+                decode_steps=0,
+                tps=0.0,
+            )
+
         def _on_pid(jname: str, child_pid: int) -> None:
             sid_v = gpu_mod.sid_of(child_pid) if os.name == "posix" else None
             monitor.update_job(jname, pid=int(child_pid), sid=int(sid_v or 0))
@@ -886,6 +910,7 @@ def run_batch(
                 eval_ctrl=ctrl,
                 on_heartbeat=_on_hb,
                 on_graph_mode=_on_graph_mode,
+                on_chain_task=_on_chain_task,
                 on_pid=_on_pid,
                 cancel_event=cancel_ev,
                 ram_recycle_event=ram_recycle_ev,
