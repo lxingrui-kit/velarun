@@ -275,6 +275,7 @@ import importlib, inspect, os, random, subprocess, sys, tarfile, time
 from pathlib import Path
 import requests
 
+_CELL_T0 = time.perf_counter()
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 WORK_ROOT = Path("/content/{proj.lower()}_work")
 WORK_ROOT.mkdir(parents=True, exist_ok=True)
@@ -342,6 +343,7 @@ importlib.invalidate_caches()
 from velarun.host.colab_runner import run_colab_launcher
 run_colab_launcher(
 {cfg_body}
+    cell_t0=_CELL_T0,
 )
 '''
 

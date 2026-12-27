@@ -580,6 +580,14 @@ class AutoProfSampler:
         self._segment_buckets: Counter[str] = Counter()
         self._segment_self_func: Counter[str] = Counter()
         self._segments: list[dict[str, Any]] = []
+        self._startup_done: bool = False
+        self._startup_end_ts: float = 0.0
+        self._startup_reason: str = ""
+        self._startup_samples: int = 0
+        self._startup_buckets: Counter[str] = Counter()
+        self._startup_funcs: Counter[str] = Counter()
+        self._startup_func_leaves: dict[str, Counter[str]] = {}
+        self._startup_profile_dict: dict[str, Any] | None = None
         self.alerts_emitted: list[str] = []
 
     def _finalize_current_segment_locked(self, now: float) -> dict[str, Any] | None:
@@ -660,6 +668,7 @@ class AutoProfSampler:
             return False
 
         leaf_bucket: str | None = None
+        leaf_ext_label: str | None = None
         innermost_proj: tuple[str, int] | None = None
         innermost_proj_raw: tuple[str, int] | None = None
         seen_proj_funcs: set[str] = set()
@@ -678,19 +687,26 @@ class AutoProfSampler:
                     cached = (f"{rel}:{fn_name}", "")
                 else:
                     mod_name = str(cur.f_globals.get("__name__", "")) if cur.f_globals else ""
-                    cached = (None, _classify_external_bucket(fname, fn_name, mod_name))
+                    top_m = mod_name.split(".", 1)[0] if mod_name else ""
+                    ext_b = _classify_external_bucket(fname, fn_name, mod_name)
+                    ext_lbl = f"{top_m}:{fn_name}" if top_m else f"{os.path.basename(fname or '?')}:{fn_name}"
+                    cached = (None, f"{ext_b}\t{ext_lbl}")
                 if len(code_cache) >= 4096:
                     code_cache.clear()
                 code_cache[code] = cached
 
-            fkey_cached, ext_bucket = cached
+            fkey_cached, ext_meta = cached
             if fkey_cached is not None:
                 if innermost_proj is None:
                     innermost_proj = (fkey_cached, int(cur.f_lineno))
                     innermost_proj_raw = (code.co_filename, int(cur.f_lineno))
                 seen_proj_funcs.add(fkey_cached)
-            elif leaf_bucket is None and ext_bucket != "pure_python":
-                leaf_bucket = ext_bucket
+            else:
+                ext_bucket, _, ext_lbl = ext_meta.partition("\t")
+                if leaf_ext_label is None and ext_lbl and not ext_lbl.startswith(("threading:", "selectors:", "queue:")):
+                    leaf_ext_label = ext_lbl
+                if leaf_bucket is None and ext_bucket != "pure_python":
+                    leaf_bucket = ext_bucket
 
             cur = cur.f_back
             depth += 1
@@ -729,9 +745,79 @@ class AutoProfSampler:
                 self._segment_buckets[bucket] += 1
                 seg_k = innermost_proj[0] if innermost_proj is not None else f"<external>:{bucket}"
                 self._segment_self_func[seg_k] += 1
+            if not self._startup_done:
+                self._startup_samples += 1
+                self._startup_buckets[bucket] += 1
+                if innermost_proj is not None:
+                    sf_key = f"{innermost_proj[0]}:L{innermost_proj[1]}"
+                elif leaf_ext_label:
+                    sf_key = leaf_ext_label
+                else:
+                    sf_key = f"<external>:{bucket}"
+                self._startup_funcs[sf_key] += 1
+                leaf_tag = leaf_ext_label or bucket
+                self._startup_func_leaves.setdefault(sf_key, Counter())[leaf_tag] += 1
             for fkey in seen_proj_funcs:
                 self._incl_func[fkey] += 1
         return True
+
+    def mark_startup_done(self, reason: str = "", *, emit: bool = True, top_k: int = 5) -> dict[str, Any] | None:
+        """Freeze the startup profiling window and emit a compact Top-K `[StartupProfile]` line once."""
+        now = time.time()
+        with self._lock:
+            if self._startup_done:
+                return self._startup_profile_dict
+            self._startup_done = True
+            self._startup_end_ts = now
+            self._startup_reason = str(reason or "")
+            boot_s = max(0.0, now - self._t0)
+            tot = int(self._startup_samples)
+            buckets_copy = dict(self._startup_buckets)
+            top_items = self._startup_funcs.most_common(max(1, int(top_k)))
+            leaves_copy = {
+                k: (self._startup_func_leaves[k].most_common(1)[0][0] if self._startup_func_leaves.get(k) else "")
+                for k, _ in top_items
+            }
+        denom = float(max(1, tot))
+        bp = {k: round(100.0 * float(buckets_copy.get(k, 0)) / denom, 1) for k in _ALL_BUCKETS}
+        top_list: list[dict[str, Any]] = []
+        top_bits: list[str] = []
+        for fk, cnt in top_items:
+            pct = 100.0 * float(cnt) / denom
+            est_s = boot_s * float(cnt) / denom
+            leaf = leaves_copy.get(fk) or ""
+            short_fk = _short_func_label(fk)
+            top_list.append({
+                "target": fk,
+                "est_s": round(est_s, 1),
+                "pct": round(pct, 1),
+                "leaf": leaf,
+            })
+            if pct >= 3.0 or len(top_bits) < 3:
+                via_s = f",{leaf}" if (leaf and leaf != fk and leaf != short_fk) else ""
+                top_bits.append(f"{short_fk}={est_s:.1f}s({pct:.0f}%{via_s})")
+        prof = {
+            "job": self.job_name,
+            "boot_s": round(boot_s, 2),
+            "samples": tot,
+            "reason": str(reason or ""),
+            "buckets_pct": bp,
+            "top": top_list,
+        }
+        with self._lock:
+            self._startup_profile_dict = prof
+        min_emit_s = 0.0 if os.environ.get("VR_STARTUP_PROFILE_ALL", "0").strip() == "1" else 3.0
+        if emit and boot_s >= min_emit_s and tot >= 2:
+            b_line = (
+                f"io={bp['io_wait']:.0f}% torch={bp['torch_ops']:.0f}% "
+                f"py={bp['pure_python']:.0f}% ser={bp['cpu_ser']:.0f}%"
+            )
+            top_s = ", ".join(top_bits) if top_bits else "none"
+            print(
+                f"[StartupProfile] job={self.job_name} boot={boot_s:.1f}s [{b_line}] | top: {top_s}",
+                flush=True,
+            )
+        return prof
 
     def sample_gpu_telemetry_once(self) -> bool:
         """Capture one non-blocking GPU hardware sample (independent of outer scheduler)."""
@@ -859,6 +945,7 @@ class AutoProfSampler:
             "counters": counters_copy,
             "metrics": metrics_copy,
             "segments": segments_copy,
+            "startup_profile": self._startup_profile_dict,
             "gpu_telemetry": gpu_tel_copy,
             "anomalies": anomalies,
             "compact_line": compact,
@@ -1059,6 +1146,11 @@ class AutoProfSampler:
                 t.join(timeout=1.0)
             except Exception:
                 pass
+        if not self._startup_done and self.is_gpu:
+            try:
+                self.mark_startup_done("exit", emit=True)
+            except Exception:
+                pass
         if self.is_gpu and not self._gpu_vram_gb:
             try:
                 self.sample_gpu_telemetry_once()
@@ -1129,6 +1221,17 @@ def begin_segment(name: str) -> None:
             sampler.begin_segment(name)
         except Exception:
             pass
+
+
+def mark_startup_done(reason: str = "") -> dict[str, Any] | None:
+    """Signal that job startup/model-load finished and emit the one-time `[StartupProfile]` top-K line."""
+    sampler = _get_active_sampler()
+    if sampler is not None:
+        try:
+            return sampler.mark_startup_done(reason=reason, emit=True)
+        except Exception:
+            pass
+    return None
 
 
 def _env_any(*keys: str, default: str = "") -> str:

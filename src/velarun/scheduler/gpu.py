@@ -1345,6 +1345,18 @@ def run_one(
                                 print(msg_s, flush=True)
                             except Exception:
                                 print(f"[vr-par] {name}: {plain_line}", flush=True)
+                    elif "[StartupProfile]" in plain_line or "[celeris] init=" in plain_line:
+                        if plain_line and plain_line not in seen_alerts:
+                            seen_alerts.add(plain_line)
+                            try:
+                                from velarun.logging import runlog as _rl
+
+                                msg_s = _rl.wrap_line(
+                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "cyan")
+                                )
+                                print(msg_s, flush=True)
+                            except Exception:
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[celeris]" in plain_line:
                         m_dg = _CELERIS_DOWNGRADE_MODE_RE.search(plain_line)
                         if m_dg:

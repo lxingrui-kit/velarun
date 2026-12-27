@@ -316,6 +316,7 @@ class EvalBatchClient:
                 _WARM_EVAL_BS_CONSUMED = True
 
         self._client_id = f"{os.getpid()}:{time.monotonic_ns()}"
+        self._startup_marked = False
         self.oom_ceiling: int | None = None
         self.oom_count = 0
         self.last_oom_phase = ""
@@ -818,6 +819,14 @@ class EvalBatchClient:
                         self._last_legacy_bs = raw_bs
 
         need_step1_ack = step_i >= 1 and not self._acked_step1
+        if not self._startup_marked and (step_i >= 1 or live_i > 0):
+            self._startup_marked = True
+            try:
+                from velarun.profiler.autoprof import mark_startup_done
+
+                mark_startup_done("first_batch")
+            except Exception:
+                pass
         throttled_low_prio = low_prio_demand and (
             (time.monotonic() - float(self._last_ack_mono)) >= float(self._ack_throttle_s)
         )

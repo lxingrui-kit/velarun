@@ -56,6 +56,33 @@ def clip_console_line(s: str, max_len: int = 140) -> str:
     return wrap_console_line(s, max_len=max_len)
 
 
+def _cprint(msg: str) -> None:
+    """Print console message wrapped to terminal width (zero truncation)."""
+    print(wrap_console_line(str(msg)), flush=True)
+
+
+class _StartupTimer:
+    """Lightweight phase timer for `[StartupProfile]` top-K startup breakdown."""
+
+    def __init__(self, *, t0: float | None = None) -> None:
+        self.t0: float = float(t0) if t0 is not None else time.perf_counter()
+        self.phases: dict[str, float] = {}
+
+    def record(self, name: str, dt_s: float) -> None:
+        k = str(name)
+        self.phases[k] = self.phases.get(k, 0.0) + max(0.0, float(dt_s))
+
+    def format_summary(self, *, label: str = "pre_launch", top_k: int = 6) -> str:
+        total_s = max(0.001, time.perf_counter() - self.t0)
+        items = sorted(self.phases.items(), key=lambda kv: -kv[1])
+        shown = [(k, v) for k, v in items if v >= 0.05][: max(1, int(top_k))]
+        if not shown and items:
+            shown = items[: max(1, int(top_k))]
+        bits = [f"{k}={v:.1f}s({100.0 * v / total_s:.0f}%)" for k, v in shown]
+        top_s = ", ".join(bits) if bits else "none"
+        return f"[StartupProfile] {label}={total_s:.1f}s | top: {top_s}"
+
+
 class PureDriveV3:
     """Thread-safe pure-Python Google Drive REST API v3 client (zero `drive.mount`, zero `rclone`)."""
 
@@ -200,7 +227,7 @@ class PureDriveV3:
                 "q": " and ".join(q),
                 "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
                 "orderBy": "modifiedTime desc",
-                "pageSize": 500,
+                "pageSize": 1000,
             }
             if tok:
                 params["pageToken"] = tok
@@ -414,8 +441,11 @@ def _reap_pattern_safe(reap_pattern: str) -> list[int]:
     return killed
 
 
-def clean_gpu_orphans(reap_pattern: str) -> None:
-    """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely."""
+def clean_gpu_orphans(reap_pattern: str) -> str | None:
+    """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely.
+
+    Returns cached GPU compute capability tag (e.g. `'sm89'`) probed in the same `nvidia-smi` call.
+    """
     killed_any = bool(_reap_pattern_safe(reap_pattern))
     gpu_pids = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
@@ -435,13 +465,24 @@ def clean_gpu_orphans(reap_pattern: str) -> None:
     if killed_any:
         time.sleep(1.0)
     smi = subprocess.run(
-        ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"],
+        ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,compute_cap", "--format=csv,noheader"],
         capture_output=True,
         text=True,
         check=False,
     )
-    if smi.stdout.strip():
-        print("[GPU Clean Check]", smi.stdout.strip(), flush=True)
+    sm_tag: str | None = None
+    out_s = smi.stdout.strip()
+    if out_s:
+        first_ln = out_s.splitlines()[0].strip()
+        parts = [p.strip() for p in first_ln.split(",")]
+        if len(parts) >= 4 and "." in parts[3]:
+            maj, min_ = parts[3].split(".", 1)
+            if maj.isdigit() and min_.isdigit():
+                sm_tag = f"sm{maj}{min_}"
+            _cprint(f"[GPU Clean Check] {', '.join(parts[:3])}")
+        else:
+            _cprint(f"[GPU Clean Check] {out_s}")
+    return sm_tag
 
 
 def inject_hf_token() -> None:
@@ -614,24 +655,25 @@ def _check_triton_mamba2_ok() -> bool:
         return False
 
 
-def _probe_triton_cache_env_tag() -> str | None:
+def _probe_triton_cache_env_tag(*, sm_tag_hint: str | None = None) -> str | None:
     """Compute compact Triton cache env tag `<sm>_pt<torch_mm>_tr<triton_ver>` with zero parent CUDA memory."""
-    sm_tag = ""
-    try:
-        r_smi = subprocess.run(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        lines = [ln.strip() for ln in (r_smi.stdout or "").splitlines() if ln.strip()]
-        if lines and "." in lines[0]:
-            parts = lines[0].split(".", 1)
-            if parts[0].isdigit() and parts[1].isdigit():
-                sm_tag = f"sm{parts[0]}{parts[1]}"
-    except Exception:
-        pass
+    sm_tag = str(sm_tag_hint or "").strip()
+    if not sm_tag:
+        try:
+            r_smi = subprocess.run(
+                ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            lines = [ln.strip() for ln in (r_smi.stdout or "").splitlines() if ln.strip()]
+            if lines and "." in lines[0]:
+                parts = lines[0].split(".", 1)
+                if parts[0].isdigit() and parts[1].isdigit():
+                    sm_tag = f"sm{parts[0]}{parts[1]}"
+        except Exception:
+            pass
 
     torch_mm = ""
     triton_ver = ""
@@ -715,10 +757,19 @@ def _restore_triton_cache(
     work_root: Path,
     *,
     env_tag: str | None = None,
+    sm_tag_hint: str | None = None,
 ) -> dict[str, Any] | None:
     """Restore Drive-backed `TRITON_CACHE_DIR` archive `<project>/_triton_cache/<env_tag>.tar.gz` (best-effort)."""
     try:
-        tag = env_tag or _probe_triton_cache_env_tag()
+        if env_tag:
+            tag = env_tag
+        elif sm_tag_hint:
+            try:
+                tag = _probe_triton_cache_env_tag(sm_tag_hint=sm_tag_hint)
+            except TypeError:
+                tag = _probe_triton_cache_env_tag()
+        else:
+            tag = _probe_triton_cache_env_tag()
         if not tag:
             return None
         cache_root = Path(work_root) / "_triton_cache"
@@ -772,21 +823,18 @@ def _restore_triton_cache(
                         pass
         initial_files = max(0, _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0))
         if skipped_warm:
-            print(
+            _cprint(
                 f"[TritonCache] Warm local cache up-to-date ({initial_files} kernel file(s) for {tag}, "
-                f"{time.perf_counter() - t0:.2f}s) -> {cache_dir}",
-                flush=True,
+                f"{time.perf_counter() - t0:.2f}s) -> {cache_dir}"
             )
         elif restored:
-            print(
+            _cprint(
                 f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
-                f"in {time.perf_counter() - t0:.1f}s -> {cache_dir}",
-                flush=True,
+                f"in {time.perf_counter() - t0:.1f}s -> {cache_dir}"
             )
         else:
-            print(
-                f"[TritonCache] Cold cache initialized for {tag} -> {cache_dir} (local={initial_files} files)",
-                flush=True,
+            _cprint(
+                f"[TritonCache] Cold cache initialized for {tag} -> {cache_dir} (local={initial_files} files)"
             )
         return {
             "env_tag": tag,
@@ -947,8 +995,15 @@ def install_runtime_deps(
     project: str,
     pip_pkgs: Sequence[str],
     extra_setup_py: str = "",
-) -> None:
-    """Install bundled editable `velarun`/`celeris` + required PyPI packages + zero-compile accelerators."""
+    timer: _StartupTimer | None = None,
+    discovered_imports: Sequence[str] | None = None,
+) -> list[str]:
+    """Install bundled editable `velarun`/`celeris` + required PyPI packages + zero-compile accelerators.
+
+    Returns discovered third-party imports under `work_root / project` so `preflight_check_imports`
+    can reuse the AST scan without parsing the project tree twice.
+    """
+    t_ed = time.perf_counter()
     edit_pkgs = [
         p
         for name, p in (("velarun", work_root / "velarun"), ("celeris", work_root / "celeris"))
@@ -960,28 +1015,47 @@ def install_runtime_deps(
             cmd_e.extend(["-e", str(p)])
         subprocess.run(cmd_e, check=True)
     _refresh_editable_sys_path(work_root)
+    if timer is not None:
+        timer.record("pip_editable", time.perf_counter() - t_ed)
 
+    t_ast = time.perf_counter()
     merged_pkgs: list[str] = [str(p).strip() for p in pip_pkgs if str(p).strip()]
     proj_dir = work_root / project
+    cached_imports: list[str] = list(discovered_imports) if discovered_imports is not None else []
     if proj_dir.is_dir():
         try:
-            from velarun.host.colab_cell import discover_required_pip_packages
+            from velarun.host.colab_cell import (
+                _BUILTIN_OR_PREINSTALLED,
+                _IMPORT_TO_PIP,
+                discover_required_imports,
+            )
 
-            for pkg in discover_required_pip_packages(proj_dir):
+            if not cached_imports:
+                cached_imports = discover_required_imports(proj_dir)
+            for mod in cached_imports:
+                if mod in _BUILTIN_OR_PREINSTALLED:
+                    continue
+                pkg = _IMPORT_TO_PIP.get(mod, mod)
                 if pkg not in merged_pkgs:
                     merged_pkgs.append(pkg)
         except Exception:
             pass
+    if timer is not None:
+        timer.record("ast_scan", time.perf_counter() - t_ast)
 
+    t_pip = time.perf_counter()
     missing_pip = [p for p in merged_pkgs if not _is_pip_pkg_installed(p)]
     if missing_pip:
         subprocess.run([sys.executable, "-m", "pip", "install", "-q", *missing_pip], check=True)
         importlib.invalidate_caches()
+    if timer is not None:
+        timer.record("pip_missing", time.perf_counter() - t_pip)
 
+    t_acc = time.perf_counter()
     force_cc1d = os.environ.get("VR_FORCE_CAUSAL_CONV1D", "0").strip() == "1"
     triton_conv1d_ok = False if force_cc1d else _check_triton_conv1d_ok()
     if triton_conv1d_ok:
-        print("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe", flush=True)
+        _cprint("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe")
     else:
         _try_fast_causal_conv1d_wheel(drive, project, work_root)
         importlib.invalidate_caches()
@@ -1004,7 +1078,7 @@ def install_runtime_deps(
         }
         st["triton_conv1d"] = "ok"
         st["triton_mamba2"] = "ok" if _check_triton_mamba2_ok() else "skip"
-        print("[Accel]", st, flush=True)
+        _cprint(f"[Accel] {st}")
     else:
         accel_chk = subprocess.run(
             [
@@ -1028,8 +1102,11 @@ def install_runtime_deps(
             text=True,
             check=False,
         )
-        print(accel_chk.stdout.strip() or accel_chk.stderr[:200], flush=True)
+        _cprint(accel_chk.stdout.strip() or accel_chk.stderr[:200])
+    if timer is not None:
+        timer.record("accel_probe", time.perf_counter() - t_acc)
 
+    t_nltk = time.perf_counter()
     if any(p.lower() == "nltk" for p in merged_pkgs):
         # Fast filesystem check avoids a 3-5s cold Python + nltk import on warm restarts
         nltk_roots = [
@@ -1057,21 +1134,34 @@ def install_runtime_deps(
                 ],
                 check=False,
             )
+    if timer is not None:
+        timer.record("nltk_check", time.perf_counter() - t_nltk)
 
     if extra_setup_py.strip():
+        t_ex = time.perf_counter()
         subprocess.run([sys.executable, "-c", extra_setup_py.strip()], check=True)
+        if timer is not None:
+            timer.record("extra_setup", time.perf_counter() - t_ex)
+    return cached_imports
 
 
-def preflight_check_imports(proj_root: Path) -> list[str]:
+def preflight_check_imports(
+    proj_root: Path,
+    *,
+    cached_imports: Sequence[str] | None = None,
+) -> list[str]:
     """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec)."""
-    from velarun.host.colab_cell import discover_required_imports
-
     _refresh_editable_sys_path(proj_root.parent)
-    req_sorted = discover_required_imports(proj_root)
+    if cached_imports:
+        req_sorted = sorted(set(str(x) for x in cached_imports))
+    else:
+        from velarun.host.colab_cell import discover_required_imports
+
+        req_sorted = discover_required_imports(proj_root)
     missing = sorted(m for m in req_sorted if importlib.util.find_spec(m) is None)
     if missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {missing}")
-    print(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}", flush=True)
+    _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
     return req_sorted
 
 
@@ -1084,8 +1174,10 @@ def resume_from_drive(
     work_root: Path,
     skip_resume_exts: Sequence[str] = (".log", ".md", ".pt"),
     skip_resume_names: Sequence[str] = (),
+    timer: _StartupTimer | None = None,
 ) -> tuple[str, str, Path, dict[str, tuple[int, int]]]:
     """Match or create `RUN_ID` on Drive and recursively restore checkpoints in parallel (up to 8 workers)."""
+    t_list = time.perf_counter()
     runs_fid = drive.ensure_folder([project, "runs"])
     existing_runs = [
         f
@@ -1095,21 +1187,23 @@ def resume_from_drive(
     if existing_runs and not force_new_run:
         run_id = str(existing_runs[0]["name"])
         run_remote_fid = str(existing_runs[0]["id"])
-        print(f"[Resume] Reusing latest Drive RUN_ID={run_id}", flush=True)
+        _cprint(f"[Resume] Reusing latest Drive RUN_ID={run_id}")
     else:
         run_id = run_prefix + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         run_remote_fid = drive.ensure_folder([project, "runs", run_id])
-        print(f"[Resume] Created fresh RUN_ID={run_id}", flush=True)
+        _cprint(f"[Resume] Created fresh RUN_ID={run_id}")
 
     out_dir = work_root / "runs" / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
     uploaded_sig: dict[str, tuple[int, int]] = {}
     remote_entries: list[tuple[str, dict[str, Any]]] = []
     seen_rels: set[str] = set()
+    walk_lock = threading.Lock()
 
     def _walk_remote(folder_id: str, rel_parts: tuple[str, ...]) -> None:
         children = drive.list_children(folder_id)
         seen_sub: set[str] = set()
+        subdirs: list[tuple[str, tuple[str, ...]]] = []
         for rf in children:
             rname = str(rf.get("name") or "")
             if not rname or rname in seen_sub:
@@ -1120,17 +1214,27 @@ def resume_from_drive(
                 sub_fid = str(rf["id"])
                 with drive._lock:
                     drive._folder_cache.setdefault((run_remote_fid, *sub_parts), sub_fid)
-                _walk_remote(sub_fid, sub_parts)
+                subdirs.append((sub_fid, sub_parts))
                 continue
             rel_posix = "/".join((*rel_parts, rname)) if rel_parts else rname
-            if rel_posix in seen_rels:
-                continue
-            seen_rels.add(rel_posix)
+            with walk_lock:
+                if rel_posix in seen_rels:
+                    continue
+                seen_rels.add(rel_posix)
+                remote_entries.append((rel_posix, rf))
             with drive._lock:
                 drive._file_id_cache.setdefault((folder_id, rname), str(rf["id"]))
-            remote_entries.append((rel_posix, rf))
+        if len(subdirs) > 1:
+            with ThreadPoolExecutor(max_workers=min(6, len(subdirs))) as ex_w:
+                futs_w = [ex_w.submit(_walk_remote, sfid, sp) for sfid, sp in subdirs]
+                for fw in as_completed(futs_w):
+                    fw.result()
+        elif len(subdirs) == 1:
+            _walk_remote(subdirs[0][0], subdirs[0][1])
 
     _walk_remote(run_remote_fid, ())
+    if timer is not None:
+        timer.record("resume_list_remote", time.perf_counter() - t_list)
 
     skip_exts = tuple(str(x).lower() for x in skip_resume_exts)
     skip_names = set(str(x) for x in skip_resume_names)
@@ -1190,10 +1294,12 @@ def resume_from_drive(
                 uploaded_sig[rel_posix] = (st.st_mtime_ns, st.st_size)
                 res_n += 1
                 res_bytes += st.st_size
-        print(
-            f"[Resume] Restored {res_n} file(s) ({res_bytes / 1024:.1f} KiB) in {time.perf_counter() - t0:.1f}s "
-            f"(parallel x8, recursive, skipped {len(remote_entries) - len(to_download)} logs/up-to-date)",
-            flush=True,
+        dt_dl = time.perf_counter() - t0
+        if timer is not None:
+            timer.record("resume_download", dt_dl)
+        _cprint(
+            f"[Resume] Restored {res_n} file(s) ({res_bytes / 1024:.1f} KiB) in {dt_dl:.1f}s "
+            f"(parallel x8, recursive, skipped {len(remote_entries) - len(to_download)} logs/up-to-date)"
         )
 
     return run_id, run_remote_fid, out_dir, uploaded_sig
@@ -1351,9 +1457,15 @@ def run_colab_launcher(
     early_prefetch_model: bool = True,
     early_prefetch_model_fn: Callable[[Path], str | None] | None = None,
     triton_cache_sync: bool = True,
+    cell_t0: float | None = None,
 ) -> int:
     """Execute the full managed Colab run lifecycle after the slim stub extracts the bundle."""
     _ = bundle_name
+    t_launcher_start = time.perf_counter()
+    st_timer = _StartupTimer(t0=cell_t0 if cell_t0 is not None else t_launcher_start)
+    if cell_t0 is not None:
+        st_timer.record("bundle_dl_extract", max(0.0, t_launcher_start - float(cell_t0)))
+
     proj = project.strip()
     prefix = (run_prefix or f"{proj.lower()}-").strip()
     if not prefix.endswith("-"):
@@ -1372,8 +1484,13 @@ def run_colab_launcher(
         os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "524288")
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
-    clean_gpu_orphans(reap_pat)
+    t_p = time.perf_counter()
+    sm_tag_hint = clean_gpu_orphans(reap_pat)
+    st_timer.record("clean_gpu_orphans", time.perf_counter() - t_p)
+
+    t_p = time.perf_counter()
     inject_hf_token()
+    st_timer.record("inject_hf_token", time.perf_counter() - t_p)
 
     drive = PureDriveV3(
         client_id=oauth["client_id"],
@@ -1389,12 +1506,13 @@ def run_colab_launcher(
     early_pf: tuple[threading.Thread, threading.Event] | None = None
 
     try:
-        install_runtime_deps(
+        discovered_imports = install_runtime_deps(
             work_root=wroot,
             drive=drive,
             project=proj,
             pip_pkgs=pip_pkgs,
             extra_setup_py=extra_setup_py,
+            timer=st_timer,
         )
 
         # Resume Drive checkpoints BEFORE deciding whether to run early model prefetch so a resumed
@@ -1407,6 +1525,7 @@ def run_colab_launcher(
             work_root=wroot,
             skip_resume_exts=skip_resume_exts,
             skip_resume_names=skip_resume_names,
+            timer=st_timer,
         )
 
         # Start early background model prefetch strictly AFTER `install_runtime_deps` and
@@ -1418,23 +1537,18 @@ def run_colab_launcher(
                 try:
                     prefetch_mid = early_prefetch_model_fn(out_dir)
                 except Exception as exc:
-                    print(
-                        f"[Prefetch] early_prefetch_model_fn note ({exc}); skipping early prefetch",
-                        flush=True,
+                    _cprint(
+                        f"[Prefetch] early_prefetch_model_fn note ({exc}); skipping early prefetch"
                     )
                     prefetch_mid = None
                 if not prefetch_mid:
-                    print(
-                        "[Prefetch] Skipped early prefetch (early_prefetch_model_fn returned None)",
-                        flush=True,
-                    )
+                    _cprint("[Prefetch] Skipped early prefetch (early_prefetch_model_fn returned None)")
             else:
                 has_resumed_ckpts = bool(uploaded_sig) or _has_resumed_result_files(out_dir)
                 if has_resumed_ckpts:
-                    print(
+                    _cprint(
                         f"[Prefetch] Skipped blind early prefetch of {model_id} on resumed run "
-                        "(letting worker fetch only pending models)",
-                        flush=True,
+                        "(letting worker fetch only pending models)"
                     )
                 else:
                     prefetch_mid = model_id
@@ -1442,9 +1556,19 @@ def run_colab_launcher(
                 early_pf = _start_early_model_prefetch(prefetch_mid)
 
         if want_triton_sync and importlib.util.find_spec("triton") is not None:
-            triton_cache_meta = _restore_triton_cache(drive, proj, wroot)
+            t_p = time.perf_counter()
+            triton_cache_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+            st_timer.record("triton_cache_restore", time.perf_counter() - t_p)
 
-        preflight_check_imports(wroot / proj)
+        t_p = time.perf_counter()
+        if discovered_imports:
+            try:
+                preflight_check_imports(wroot / proj, cached_imports=discovered_imports)
+            except TypeError:
+                preflight_check_imports(wroot / proj)
+        else:
+            preflight_check_imports(wroot / proj)
+        st_timer.record("preflight_ast", time.perf_counter() - t_p)
     except BaseException:
         if early_pf is not None:
             pf_thr, pf_cancel = early_pf
@@ -1455,12 +1579,16 @@ def run_colab_launcher(
     # Await / cancel early prefetch cleanly BEFORE spawning child process so parent and child
     # never contend on HuggingFace cache `.lock` files!
     if early_pf is not None:
+        t_p = time.perf_counter()
         pf_thr, pf_cancel = early_pf
         pf_thr.join(timeout=2.0)
         if pf_thr.is_alive():
             pf_cancel.set()
             pf_thr.join(timeout=10.0)
+        st_timer.record("early_prefetch_wait", time.perf_counter() - t_p)
         early_pf = None
+
+    _cprint(st_timer.format_summary(label="pre_launch", top_k=6))
 
     syncer = DriveSyncThread(
         drive,
@@ -1499,6 +1627,8 @@ def run_colab_launcher(
         with open(log_path, "a", encoding="utf-8") as logf:
             logf.write(f"\n===== RUN {run_id} START {datetime.now(timezone.utc).isoformat()} =====\n")
             logf.flush()
+            spawn_t0 = time.perf_counter()
+            first_active_logged = False
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,
@@ -1513,6 +1643,18 @@ def run_colab_launcher(
                 sys.stdout.flush()
                 logf.write(line)
                 logf.flush()
+                if not first_active_logged and (
+                    "[celeris] plan(" in line
+                    or "[StartupProfile] job=" in line
+                ):
+                    first_active_logged = True
+                    now_act = time.perf_counter()
+                    boot_s = now_act - spawn_t0
+                    tot_s = now_act - st_timer.t0
+                    act_msg = f"[StartupProfile] worker_boot={boot_s:.1f}s total_to_active={tot_s:.1f}s"
+                    _cprint(act_msg)
+                    logf.write(act_msg + "\n")
+                    logf.flush()
             rc = proc.wait()
             logf.write(f"===== RUN {run_id} END rc={rc} {datetime.now(timezone.utc).isoformat()} =====\n")
             logf.flush()

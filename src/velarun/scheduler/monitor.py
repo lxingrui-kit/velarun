@@ -539,6 +539,8 @@ class Monitor:
                 if c_tot > 1 and c_task:
                     cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
                     lbl = f"task={c_idx}/{c_tot}{cf_seg} {c_task}"
+                elif done_n == 0 and fail_n == 0 and pending_n == 0 and len(self._active) == 1:
+                    lbl = f"task=1/1 {c_task or nm}"
                 else:
                     lbl = nm
                 parts.append(f"{lbl} {mode_s}{ph_s}{prog_s}")
@@ -600,6 +602,13 @@ class Monitor:
                 and int(only_rec.get("chain_total") or 0) > 1
                 and bool(str(only_rec.get("chain_task") or "").strip())
             )
+            is_single_direct = (
+                done_n == 0
+                and fail_n == 0
+                and pending_n == 0
+                and only_rec is not None
+                and not is_single_chain
+            )
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 cur_b_v = int(rec.get("cur_bs") or 0)
@@ -619,6 +628,8 @@ class Monitor:
                 c_task = str(rec.get("chain_task") or "").strip()
                 if is_single_chain:
                     disp_nm = c_task
+                elif is_single_direct:
+                    disp_nm = c_task or nm
                 elif c_tot > 1 and c_task:
                     disp_nm = f"{c_task}[{c_idx}/{c_tot}]"
                 else:
@@ -648,6 +659,9 @@ class Monitor:
                 cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
                 active_tail = f" {active_bits[0]}" if active_bits else ""
                 return runlog.wrap_line(f"{tag_s} task={c_idx}/{c_tot}{cf_seg} {gpu_s}{active_tail}")
+            if is_single_direct and only_rec is not None:
+                active_tail = f" {active_bits[0]}" if active_bits else ""
+                return runlog.wrap_line(f"{tag_s} task=1/1 {gpu_s}{active_tail}")
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
             return runlog.wrap_line(
