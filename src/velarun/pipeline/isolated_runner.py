@@ -254,7 +254,7 @@ class IsolatedModelGroupRunner:
         max_recycles_per_group: int = 8,
         max_zero_progress_recycles: int = 2,
         ram_warn_gb: float = 5.0,
-        ram_recycle_gb: float = 2.5,
+        ram_recycle_gb: float = 3.0,
         ram_poll_interval_s: float = 2.0,
         child_timeout_s: float = 0.0,
         model_resolver: Callable[..., str] | None = None,
@@ -436,17 +436,35 @@ class IsolatedModelGroupRunner:
                 if avail is not None:
                     if avail < self.ram_warn_gb and not warned_ram:
                         warned_ram = True
+                        ch_rss_s = ""
+                        try:
+                            from velarun.scheduler.gpu import proc_tree_rss_gb as _pt_rss
+
+                            _cr = _pt_rss(child_pid) if (os.name == "posix" and child_pid > 0) else 0.0
+                            if _cr > 0.0:
+                                ch_rss_s = f" child_rss={_cr:.2f}G"
+                        except Exception:
+                            pass
                         _atomic_print(
                             f"[ALERT][HOST_RAM_LOW] {self.label}: avail_ram={avail:.2f}G "
-                            f"< warn={self.ram_warn_gb:.1f}G while child pid={child_pid} active"
+                            f"< warn={self.ram_warn_gb:.1f}G while child pid={child_pid} active{ch_rss_s}"
                         )
                     if avail < self.ram_recycle_gb:
                         low_ram_streak += 1
                         if low_ram_streak >= 2:
                             ram_recycled = True
+                            ch_rss_s = ""
+                            try:
+                                from velarun.scheduler.gpu import proc_tree_rss_gb as _pt_rss
+
+                                _cr = _pt_rss(child_pid) if (os.name == "posix" and child_pid > 0) else 0.0
+                                if _cr > 0.0:
+                                    ch_rss_s = f" (child_rss={_cr:.2f}G)"
+                            except Exception:
+                                pass
                             _atomic_print(
                                 f"[ALERT][HOST_RAM_RECYCLE] {self.label}: avail_ram={avail:.2f}G "
-                                f"< recycle={self.ram_recycle_gb:.1f}G (2 checks); recycling child pid={child_pid} "
+                                f"< recycle={self.ram_recycle_gb:.1f}G (2 checks){ch_rss_s}; recycling child pid={child_pid} "
                                 f"cleanly before OOM-kill (rc={RAM_PRESSURE_RECYCLE_EXIT_CODE})"
                             )
                             _kill_proc_tree(proc)

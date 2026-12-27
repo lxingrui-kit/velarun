@@ -525,6 +525,8 @@ def run_batch(
     err_attempts: dict[str, int] = {}
     evict_attempts: dict[str, int] = {}
     taint_recycles: dict[str, int] = {}
+    ram_zero_progress_recycles: dict[str, int] = {}
+    ram_last_progress_sig: dict[str, tuple[int, int]] = {}
     min_vram_floor: dict[str, float] = {}
     banned_rungs: dict[str, set[int]] = {}
     ready_after_ts: dict[str, float] = {}
@@ -1173,6 +1175,28 @@ def run_batch(
                 # or consuming crash/OOM retry budgets — progress resumes from `.partial.jsonl` / `done_file`.
                 if rc in (TAINTED_RECYCLE_EXIT_CODE, RAM_PRESSURE_RECYCLE_EXIT_CODE):
                     cur_recycles = taint_recycles.get(job.name, 0)
+                    if rc == RAM_PRESSURE_RECYCLE_EXIT_CODE:
+                        done_cnt = sum(1 for p in job.done if os.path.exists(os.path.join(root, p)))
+                        last_step_i = int(getattr(ctrl, "last_step", 0) or 0) if ctrl is not None else 0
+                        cur_sig = (done_cnt, last_step_i)
+                        prev_sig = ram_last_progress_sig.get(job.name)
+                        if prev_sig is not None and cur_sig <= prev_sig:
+                            ram_zero_progress_recycles[job.name] = ram_zero_progress_recycles.get(job.name, 0) + 1
+                        else:
+                            ram_zero_progress_recycles[job.name] = 0
+                        ram_last_progress_sig[job.name] = cur_sig
+                        if ram_zero_progress_recycles[job.name] >= 2:
+                            fail_list.append(
+                                (
+                                    job.name,
+                                    f"Host-RAM watchdog aborted after {ram_zero_progress_recycles[job.name]} "
+                                    f"consecutive zero-progress recycles (progress={cur_sig})",
+                                )
+                            )
+                            fail_set.add(job.name)
+                            if on_job_done:
+                                on_job_done(job.name, False, elapsed_s, rc)
+                            continue
                     if cur_recycles < max(0, int(max_taint_recycles)):
                         taint_recycles[job.name] = cur_recycles + 1
                         if rc == RAM_PRESSURE_RECYCLE_EXIT_CODE:

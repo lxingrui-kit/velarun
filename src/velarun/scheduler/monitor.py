@@ -315,8 +315,8 @@ class Monitor:
         job_rss: dict[str, float] = {}
         for nm, pid_i, sid_i in rss_targets:
             rss_val = 0.0
-            if os.name == "posix" and sid_i > 0:
-                rss_val = gpu_mod.sid_rss_gb(sid_i)
+            if os.name == "posix" and (pid_i > 0 or sid_i > 0):
+                rss_val = gpu_mod.proc_tree_rss_gb(pid_i, sid=sid_i)
             if rss_val <= 0.0 and pid_i > 0:
                 rss_val = gpu_mod.pid_rss_gb(pid_i)
             if rss_val > 0.0:

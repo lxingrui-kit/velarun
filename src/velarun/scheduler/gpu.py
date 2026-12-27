@@ -376,29 +376,59 @@ def pid_rss_gb(pid: int) -> float:
     return process_rss_gb(int(pid))
 
 
-def sid_rss_gb(sid: int) -> float:
-    """Sum `VmRSS` (GiB) across all `/proc/<pid>` processes belonging to session `sid`."""
-    if not os.path.isdir("/proc") or sid <= 0:
+def proc_tree_rss_gb(root_pid: int, *, sid: int = 0) -> float:
+    """Sum `VmRSS` (GiB) across `root_pid`, all of its `/proc` descendants (even across `setsid()`), and `sid`."""
+    if not os.path.isdir("/proc") or (int(root_pid or 0) <= 0 and int(sid or 0) <= 0):
         return 0.0
-    total_kb = 0
+    rpid = int(root_pid or 0)
+    rsid = int(sid or 0)
+    children_by_ppid: dict[int, list[int]] = {}
+    rss_kb_by_pid: dict[int, int] = {}
+    sid_pids: set[int] = set()
     try:
         for ent in os.listdir("/proc"):
             if not ent.isdigit():
                 continue
             pid = int(ent)
-            if sid_of(pid) != sid:
-                continue
+            ppid = 0
+            rss_kb = 0
             try:
                 with open(f"/proc/{pid}/status", encoding="utf-8", errors="ignore") as fh:
                     for ln in fh:
-                        if ln.startswith("VmRSS:"):
-                            total_kb += int(ln.split()[1])
+                        if ln.startswith("PPid:"):
+                            ppid = int(ln.split()[1])
+                        elif ln.startswith("VmRSS:"):
+                            rss_kb = int(ln.split()[1])
                             break
             except (OSError, ValueError, IndexError):
                 continue
+            rss_kb_by_pid[pid] = rss_kb
+            if ppid > 0:
+                children_by_ppid.setdefault(ppid, []).append(pid)
+            if rsid > 0 and sid_of(pid) == rsid:
+                sid_pids.add(pid)
     except OSError:
         return 0.0
+    visited: set[int] = set(sid_pids)
+    stack: list[int] = list(sid_pids)
+    if rpid > 0 and rpid not in visited:
+        visited.add(rpid)
+        stack.append(rpid)
+    while stack:
+        cur = stack.pop()
+        for ch in children_by_ppid.get(cur, ()):
+            if ch not in visited:
+                visited.add(ch)
+                stack.append(ch)
+    total_kb = sum(rss_kb_by_pid.get(p, 0) for p in visited)
     return round(total_kb / (1024.0 * 1024.0), 3)
+
+
+def sid_rss_gb(sid: int) -> float:
+    """Sum `VmRSS` (GiB) across all `/proc/<pid>` processes belonging to session `sid`."""
+    if not os.path.isdir("/proc") or sid <= 0:
+        return 0.0
+    return proc_tree_rss_gb(0, sid=int(sid))
 
 
 def disk_avail_gb(path: str | None = None) -> float:
@@ -512,7 +542,7 @@ def host_avail_ram_gb(
         v2_cur = _read_int_file(os.path.join(d2, "memory.current"))
         if v2_max is not None and v2_cur is not None and v2_max > 0 and v2_max < (1 << 55):
             stat = _read_kv_file(os.path.join(d2, "memory.stat"))
-            reclaim = int(stat.get("inactive_file", 0))
+            reclaim = int(stat.get("inactive_file", 0)) + int(stat.get("slab_reclaimable", 0))
             effective_used = max(0, v2_cur - reclaim)
             v2_cands.append(max(0, v2_max - effective_used))
     if v2_cands:
