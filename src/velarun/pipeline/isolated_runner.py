@@ -309,6 +309,7 @@ class IsolatedModelGroupRunner:
         env.setdefault("PYTHONUNBUFFERED", "1")
         env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
         env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
+        env.setdefault("SAFETENSORS_FAST_GPU", "1")
         env.setdefault("USE_HUB_KERNELS", "0")
         if os.name == "posix" and env.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
             env.setdefault("MALLOC_ARENA_MAX", "2")

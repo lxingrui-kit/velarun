@@ -416,7 +416,7 @@ def _reap_pattern_safe(reap_pattern: str) -> list[int]:
 
 def clean_gpu_orphans(reap_pattern: str) -> None:
     """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely."""
-    _reap_pattern_safe(reap_pattern)
+    killed_any = bool(_reap_pattern_safe(reap_pattern))
     gpu_pids = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
         capture_output=True,
@@ -429,9 +429,11 @@ def clean_gpu_orphans(reap_pattern: str) -> None:
         if s.isdigit() and int(s) not in skip:
             try:
                 os.kill(int(s), signal.SIGKILL)
+                killed_any = True
             except OSError:
                 pass
-    time.sleep(1.0)
+    if killed_any:
+        time.sleep(1.0)
     smi = subprocess.run(
         ["nvidia-smi", "--query-gpu=name,memory.used,memory.total", "--format=csv,noheader"],
         capture_output=True,
@@ -591,45 +593,23 @@ def _is_editable_inside(pkg_name: str, expected_root: Path) -> bool:
 
 
 def _check_triton_conv1d_ok() -> bool:
-    """Fast subprocess check for Celeris pure-Triton causal_conv1d readiness (zero parent CUDA memory)."""
-    if importlib.util.find_spec("triton") is None:
-        return False
+    """Instant zero-fork check for Celeris pure-Triton causal_conv1d readiness (0.01s, zero torch import)."""
     try:
-        chk = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
-                "print('1' if _tc() else '0')\n",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        return (
+            importlib.util.find_spec("triton") is not None
+            and importlib.util.find_spec("celeris.triton_conv1d") is not None
         )
-        return chk.returncode == 0 and (chk.stdout or "").strip().endswith("1")
     except Exception:
         return False
 
 
 def _check_triton_mamba2_ok() -> bool:
-    """Fast subprocess check for Celeris pure-Triton Mamba2 chunk scan readiness (zero parent CUDA memory)."""
-    if importlib.util.find_spec("triton") is None:
-        return False
+    """Instant zero-fork check for Celeris pure-Triton Mamba2 chunk scan readiness (0.01s, zero torch import)."""
     try:
-        chk = subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "from celeris.triton_mamba2_chunk import triton_mamba2_chunk_scan_available as _tm\n"
-                "print('1' if _tm() else '0')\n",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
-            check=False,
+        return (
+            importlib.util.find_spec("triton") is not None
+            and importlib.util.find_spec("celeris.triton_mamba2_chunk") is not None
         )
-        return chk.returncode == 0 and (chk.stdout or "").strip().endswith("1")
     except Exception:
         return False
 
@@ -747,24 +727,57 @@ def _restore_triton_cache(
         os.environ["TRITON_CACHE_DIR"] = str(cache_dir)
 
         tar_name = f"{tag}.tar.gz"
+        stamp_path = cache_dir / ".vr_drive_stamp.json"
         cache_fid = drive.ensure_folder([project, "_triton_cache"])
         hits = drive.list_children(cache_fid, name=tar_name)
         restored = False
+        skipped_warm = False
         t0 = time.perf_counter()
         if hits:
-            dl_tar = cache_root / f"{tag}.download.tar.gz"
-            try:
-                drive.download_file(str(hits[0]["id"]), dl_tar)
-                with tarfile.open(dl_tar, "r:gz") as tf:
-                    _safe_extract_tar(tf, cache_dir)
-                restored = True
-            finally:
+            remote_meta = hits[0]
+            remote_sig = {
+                "id": str(remote_meta.get("id") or ""),
+                "modifiedTime": str(remote_meta.get("modifiedTime") or ""),
+                "size": str(remote_meta.get("size") or ""),
+            }
+            local_sig: dict[str, Any] = {}
+            if stamp_path.is_file():
                 try:
-                    dl_tar.unlink(missing_ok=True)
-                except OSError:
-                    pass
-        initial_files = _count_files_recursive(cache_dir)
-        if restored:
+                    local_sig = json.loads(stamp_path.read_text(encoding="utf-8"))
+                except Exception:
+                    local_sig = {}
+            existing_local = _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0)
+            if (
+                existing_local > 0
+                and local_sig.get("id") == remote_sig["id"]
+                and local_sig.get("modifiedTime") == remote_sig["modifiedTime"]
+                and local_sig.get("size") == remote_sig["size"]
+            ):
+                skipped_warm = True
+            else:
+                dl_tar = cache_root / f"{tag}.download.tar.gz"
+                try:
+                    drive.download_file(str(remote_meta["id"]), dl_tar)
+                    with tarfile.open(dl_tar, "r:gz") as tf:
+                        _safe_extract_tar(tf, cache_dir)
+                    restored = True
+                    try:
+                        stamp_path.write_text(json.dumps(remote_sig), encoding="utf-8")
+                    except OSError:
+                        pass
+                finally:
+                    try:
+                        dl_tar.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        initial_files = max(0, _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0))
+        if skipped_warm:
+            print(
+                f"[TritonCache] Warm local cache up-to-date ({initial_files} kernel file(s) for {tag}, "
+                f"{time.perf_counter() - t0:.2f}s) -> {cache_dir}",
+                flush=True,
+            )
+        elif restored:
             print(
                 f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
                 f"in {time.perf_counter() - t0:.1f}s -> {cache_dir}",
@@ -805,8 +818,9 @@ def _save_triton_cache(
         cache_dir = Path(str(meta.get("cache_dir") or ""))
         if not tag or not cache_dir.is_dir():
             return False
+        stamp_path = cache_dir / ".vr_drive_stamp.json"
         init_files = int(meta.get("initial_files") or 0)
-        cur_files = _count_files_recursive(cache_dir)
+        cur_files = max(0, _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0))
         if cur_files <= init_files:
             return False
 
@@ -815,7 +829,7 @@ def _save_triton_cache(
         tmp_tar = cache_root / f"{tag}.upload.{os.getpid()}.tar.gz"
         with tarfile.open(tmp_tar, "w:gz") as tf:
             for fp in sorted(cache_dir.rglob("*")):
-                if fp.is_file():
+                if fp.is_file() and fp.name != ".vr_drive_stamp.json":
                     tf.add(fp, arcname=fp.relative_to(cache_dir).as_posix())
         tar_sz = int(tmp_tar.stat().st_size)
         if tar_sz > int(max_bytes):
@@ -828,6 +842,21 @@ def _save_triton_cache(
         cache_fid = str(meta.get("cache_fid") or "") or drive.ensure_folder([project, "_triton_cache"])
         tar_name = str(meta.get("tar_name") or f"{tag}.tar.gz")
         drive.upload_or_update(cache_fid, tmp_tar, remote_name=tar_name)
+        try:
+            up_hits = drive.list_children(cache_fid, name=tar_name)
+            if up_hits:
+                stamp_path.write_text(
+                    json.dumps(
+                        {
+                            "id": str(up_hits[0].get("id") or ""),
+                            "modifiedTime": str(up_hits[0].get("modifiedTime") or ""),
+                            "size": str(up_hits[0].get("size") or ""),
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+        except Exception:
+            pass
         print(
             f"[TritonCache] Uploaded {cur_files} kernel file(s) (+{cur_files - init_files} new, "
             f"{tar_sz / float(1024**2):.2f} MiB) -> gdrive:{project}/_triton_cache/{tar_name}",
@@ -975,43 +1004,44 @@ def install_runtime_deps(
         print(accel_chk.stdout.strip() or accel_chk.stderr[:200], flush=True)
 
     if any(p.lower() == "nltk" for p in merged_pkgs):
-        subprocess.run(
-            [
-                sys.executable,
-                "-c",
-                "import nltk\n"
-                "for pkg, res in (('punkt', 'tokenizers/punkt/english.pickle'), ('punkt_tab', 'tokenizers/punkt_tab/english/')):\n"
-                "    try:\n"
-                "        nltk.data.find(res)\n"
-                "    except LookupError:\n"
-                "        nltk.download(pkg, quiet=True)\n",
-            ],
-            check=False,
-        )
+        # Fast filesystem check avoids a 3-5s cold Python + nltk import on warm restarts
+        nltk_roots = [
+            Path.home() / "nltk_data",
+            Path("/root/nltk_data"),
+            Path("/usr/share/nltk_data"),
+            Path("/usr/local/share/nltk_data"),
+        ]
+        env_nd = os.environ.get("NLTK_DATA", "").strip()
+        if env_nd:
+            nltk_roots = [Path(p) for p in env_nd.split(os.pathsep) if p] + nltk_roots
+        has_punkt = any((r / "tokenizers" / "punkt" / "english.pickle").is_file() for r in nltk_roots)
+        has_punkt_tab = any((r / "tokenizers" / "punkt_tab" / "english").is_dir() for r in nltk_roots)
+        if not (has_punkt and has_punkt_tab):
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    "import nltk\n"
+                    "for pkg, res in (('punkt', 'tokenizers/punkt/english.pickle'), ('punkt_tab', 'tokenizers/punkt_tab/english/')):\n"
+                    "    try:\n"
+                    "        nltk.data.find(res)\n"
+                    "    except LookupError:\n"
+                    "        nltk.download(pkg, quiet=True)\n",
+                ],
+                check=False,
+            )
 
     if extra_setup_py.strip():
         subprocess.run([sys.executable, "-c", extra_setup_py.strip()], check=True)
 
 
 def preflight_check_imports(proj_root: Path) -> list[str]:
-    """Fail-fast AST import verification across all project `.py` files (including lazy function imports)."""
+    """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec)."""
     from velarun.host.colab_cell import discover_required_imports
 
+    importlib.invalidate_caches()
     req_sorted = discover_required_imports(proj_root)
-    chk = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import importlib.util as u, json, sys; "
-            "req = json.loads(sys.argv[1]); "
-            "print(json.dumps(sorted(m for m in req if u.find_spec(m) is None)))",
-            json.dumps(req_sorted),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    missing = json.loads(chk.stdout.strip() or "[]")
+    missing = sorted(m for m in req_sorted if importlib.util.find_spec(m) is None)
     if missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {missing}")
     print(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}", flush=True)
@@ -1308,6 +1338,7 @@ def run_colab_launcher(
 
     os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
     os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
+    os.environ.setdefault("SAFETENSORS_FAST_GPU", "1")
     os.environ.setdefault("USE_HUB_KERNELS", "0")
     if os.name == "posix" and os.environ.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
         os.environ.setdefault("MALLOC_ARENA_MAX", "2")

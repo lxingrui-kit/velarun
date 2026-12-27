@@ -60,13 +60,16 @@ def prewarm_safetensors_pagecache(
     *,
     max_bytes: int | None = None,
     chunk_bytes: int = 4 << 20,
+    force_read: bool = False,
+    workers: int = 4,
 ) -> int:
     """Warm `.safetensors` shards into the OS Page Cache (cgroup-safe, zero heap churn).
 
     Uses cgroup-aware `host_avail_ram_gb()` (skipping prewarm if < 4.0 GiB available so
-    containers are never OOM-killed), `os.posix_fadvise(..., POSIX_FADV_WILLNEED)` on Linux
-    (zero heap allocation / zero userspace copy), and a single reusable `bytearray` +
-    `readinto()` buffer fallback on platforms without `posix_fadvise` (e.g. Windows).
+    containers are never OOM-killed). When `force_read=True` (used for background Group 2+
+    models on GCE/overlayfs where `posix_fadvise` is capped or ignored), performs parallel
+    `readinto()` across fixed 4 MiB buffers (`<=16 MiB` total heap, 100% kernel-reclaimable
+    OS Page Cache) while re-checking available RAM between shards.
     Returns total bytes warmed.
     """
     from pathlib import Path
@@ -77,26 +80,29 @@ def prewarm_safetensors_pagecache(
     shards = sorted(root.glob("*.safetensors"))
     if not shards:
         return 0
-    warmed = 0
     limit = int(max_bytes) if (max_bytes is not None and int(max_bytes) > 0) else None
-    if limit is None:
-        avail_gb: float | None = None
+
+    def _probe_avail() -> float | None:
         try:
             from velarun.scheduler.gpu import host_avail_ram_gb
 
-            avail_gb = host_avail_ram_gb()
+            return host_avail_ram_gb()
         except Exception:
-            avail_gb = None
+            return None
+
+    if limit is None:
+        avail_gb = _probe_avail()
         if avail_gb is not None:
             if avail_gb < 4.0:
                 return 0
             limit = max(256 << 20, int(avail_gb * float(1024**3) * 0.35))
 
-    has_fadvise = hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED")
+    has_fadvise = (not force_read) and hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED")
     step = max(65536, int(chunk_bytes))
-    reusable_buf: bytearray | None = None
-    reusable_mv: memoryview | None = None
 
+    # Assign per-shard byte caps respecting `limit`
+    plan_shards: list[tuple[Path, int]] = []
+    planned_b = 0
     for fp in shards:
         try:
             fsize = int(fp.stat().st_size)
@@ -104,33 +110,54 @@ def prewarm_safetensors_pagecache(
             continue
         if fsize <= 0:
             continue
-        to_warm = fsize if limit is None else min(fsize, limit - warmed)
+        to_warm = fsize if limit is None else min(fsize, limit - planned_b)
         if to_warm <= 0:
-            return warmed
+            break
+        plan_shards.append((fp, to_warm))
+        planned_b += to_warm
+    if not plan_shards:
+        return 0
+
+    if has_fadvise:
+        warmed = 0
+        for fp, to_warm in plan_shards:
+            try:
+                with open(fp, "rb") as fh:
+                    os.posix_fadvise(fh.fileno(), 0, to_warm, os.POSIX_FADV_WILLNEED)
+                    warmed += to_warm
+            except OSError:
+                continue
+        return warmed
+
+    def _read_one(item: tuple[Path, int]) -> int:
+        fp_i, cap_i = item
+        av = _probe_avail()
+        if av is not None and av < 5.0:
+            return 0
+        buf = bytearray(step)
+        mv = memoryview(buf)
+        got = 0
         try:
-            with open(fp, "rb") as fh:
-                if has_fadvise:
-                    try:
-                        os.posix_fadvise(fh.fileno(), 0, to_warm, os.POSIX_FADV_WILLNEED)
-                        warmed += to_warm
-                        continue
-                    except OSError:
-                        pass
-                if reusable_buf is None:
-                    reusable_buf = bytearray(step)
-                    reusable_mv = memoryview(reusable_buf)
-                assert reusable_mv is not None
-                rem = to_warm
+            with open(fp_i, "rb") as fh:
+                rem = cap_i
                 while rem > 0:
-                    want = min(step, rem)
-                    n = fh.readinto(reusable_mv[:want])
+                    n = fh.readinto(mv[: min(step, rem)])
                     if not n:
                         break
-                    warmed += int(n)
+                    got += int(n)
                     rem -= int(n)
         except OSError:
-            continue
-    return warmed
+            pass
+        return got
+
+    n_workers = max(1, min(int(workers), len(plan_shards)))
+    if n_workers == 1:
+        return sum(_read_one(it) for it in plan_shards)
+    warmed_tot = 0
+    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="vr-pagewarm") as ex:
+        for got_b in ex.map(_read_one, plan_shards):
+            warmed_tot += int(got_b)
+    return warmed_tot
 
 
 @dataclass
@@ -430,17 +457,22 @@ class AsyncAssetPool:
                 val = str(resolve_model_path(spec.model_id, **dl_kw))
         else:
             raise ValueError(f"AssetSpec({spec.key!r}) has neither `loader` nor `model_id`")
-        # Freshly downloaded shards are already hot in OS PageCache from writing them; re-reading
-        # them wastes disk I/O and can evict the active model's pages on RAM-constrained VMs.
+        # Freshly downloaded shards are already hot in OS PageCache from writing them; for already-cached
+        # upcoming models, fire a non-blocking parallel PageCache prewarm thread (never blocking Group 1!).
         if (
             already_cached
             and spec.prewarm_pagecache
             and spec.kind == "model"
             and isinstance(val, str)
             and os.path.isdir(val)
-            and hasattr(os, "posix_fadvise")
         ):
-            prewarm_safetensors_pagecache(val)
+            def _bg_warm(p_dir: str = val) -> None:
+                try:
+                    prewarm_safetensors_pagecache(p_dir, force_read=True, workers=4)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_bg_warm, name="vr-pagewarm-bg", daemon=True).start()
         return val
 
     def _worker_load(self, key: str) -> Any:
