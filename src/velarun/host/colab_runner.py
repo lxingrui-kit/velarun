@@ -610,12 +610,19 @@ def _try_fast_causal_conv1d_wheel(drive: PureDriveV3, project: str, work_root: P
 def _is_editable_inside(pkg_name: str, expected_root: Path) -> bool:
     """Return True iff `pkg_name` is genuinely installed in site-packages pointing into `expected_root`.
 
-    Must NOT be fooled by parent-process `sys.path` prepending (used by the slim Colab stub to
-    bootstrap `colab_runner` before `pip install -e`), so verify via installed distribution metadata.
+    Must NOT be fooled by parent-process `sys.path` prepending OR a bundled `<pkg>.egg-info`
+    sitting inside `expected_root/src` (used before `pip install -e`), so verify that:
+      1. The distribution's own metadata dir lives OUTSIDE `expected_root` (i.e. in site-packages).
+      2. Its `direct_url.json` or `locate_file(pkg_name)` resolves inside `expected_root`.
     """
     try:
         dist = importlib_metadata.distribution(pkg_name)
         exp = expected_root.resolve()
+        dist_path = getattr(dist, "_path", None)
+        if dist_path is not None:
+            dp = Path(str(dist_path)).resolve()
+            if dp == exp or exp in dp.parents:
+                return False
         raw_du = dist.read_text("direct_url.json")
         if raw_du:
             du = json.loads(raw_du)
@@ -966,12 +973,17 @@ def _refresh_editable_sys_path(work_root: Path | None = None) -> None:
     import site
 
     if work_root is not None:
+        pp_parts = [p for p in os.environ.get("PYTHONPATH", "").split(os.pathsep) if p]
         for pkg_name in ("velarun", "celeris"):
             src_d = work_root / pkg_name / "src"
             if src_d.is_dir():
                 s = str(src_d.resolve())
                 if s not in sys.path:
                     sys.path.insert(0, s)
+                if s not in pp_parts:
+                    pp_parts.insert(0, s)
+        if pp_parts:
+            os.environ["PYTHONPATH"] = os.pathsep.join(pp_parts)
     try:
         sp_dirs: list[str] = []
         if hasattr(site, "getsitepackages"):
