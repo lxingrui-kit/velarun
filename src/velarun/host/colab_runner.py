@@ -913,6 +913,33 @@ def _start_early_model_prefetch(
     return thr, cancel_ev
 
 
+def _refresh_editable_sys_path(work_root: Path | None = None) -> None:
+    """Expose newly `pip install -e` PEP 660 `.pth` packages inside an already-running IPython kernel."""
+    import site
+
+    if work_root is not None:
+        for pkg_name in ("velarun", "celeris"):
+            src_d = work_root / pkg_name / "src"
+            if src_d.is_dir():
+                s = str(src_d.resolve())
+                if s not in sys.path:
+                    sys.path.insert(0, s)
+    try:
+        sp_dirs: list[str] = []
+        if hasattr(site, "getsitepackages"):
+            sp_dirs.extend(site.getsitepackages())
+        if hasattr(site, "getusersitepackages"):
+            usp = site.getusersitepackages()
+            if isinstance(usp, str):
+                sp_dirs.append(usp)
+        for d in sp_dirs:
+            if d and os.path.isdir(d):
+                site.addsitedir(d)
+    except Exception:
+        pass
+    importlib.invalidate_caches()
+
+
 def install_runtime_deps(
     *,
     work_root: Path,
@@ -932,7 +959,7 @@ def install_runtime_deps(
         for p in edit_pkgs:
             cmd_e.extend(["-e", str(p)])
         subprocess.run(cmd_e, check=True)
-        importlib.invalidate_caches()
+    _refresh_editable_sys_path(work_root)
 
     merged_pkgs: list[str] = [str(p).strip() for p in pip_pkgs if str(p).strip()]
     proj_dir = work_root / project
@@ -1039,7 +1066,7 @@ def preflight_check_imports(proj_root: Path) -> list[str]:
     """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec)."""
     from velarun.host.colab_cell import discover_required_imports
 
-    importlib.invalidate_caches()
+    _refresh_editable_sys_path(proj_root.parent)
     req_sorted = discover_required_imports(proj_root)
     missing = sorted(m for m in req_sorted if importlib.util.find_spec(m) is None)
     if missing:
