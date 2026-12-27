@@ -561,7 +561,15 @@ def load_frozen_base_model(
     )
     kw = dict(model_kwargs)
     kw.setdefault("torch_dtype", dtype)
-    model = load_with_native_preferred(AutoModelForCausalLM.from_pretrained, load_source, **kw).to(dev)
+    _loader_cls: Any = AutoModelForCausalLM
+    if _resolved_mt == "mamba2" and "fla-hub" not in str(model_id).lower():
+        try:
+            from transformers.models.mamba2 import Mamba2ForCausalLM as _HFMamba2ForCausalLM
+
+            _loader_cls = _HFMamba2ForCausalLM
+        except Exception:
+            _loader_cls = AutoModelForCausalLM
+    model = load_with_native_preferred(_loader_cls.from_pretrained, load_source, **kw).to(dev)
     model.eval()
     for p in model.parameters():
         p.requires_grad_(False)
@@ -599,17 +607,22 @@ def load_causal_lm_safe(
 
             load_source = resolve_model_path(load_source)
 
-    # Dynamically register FLA architectures (43+ models) before AutoConfig/AutoModel instantiation
+    # Dynamically register FLA architectures (43+ models) before AutoConfig/AutoModel instantiation,
+    # while keeping HF-native `mamba2` models on `transformers.Mamba2ForCausalLM` (avoids FLA BF16/FP32 norm crash).
+    _resolved_mt = ""
     try:
         from velarun.preflight.model import load_raw_config_json, register_fla_if_needed
 
         _, raw_cfg = load_raw_config_json(load_source, local_files_only=os.path.isdir(load_source))
         mt = str(raw_cfg.get("model_type") or "")
-        if mt:
+        _resolved_mt = mt.lower()
+        if mt and _resolved_mt != "mamba2":
             register_fla_if_needed(mt)
         text_cfg = raw_cfg.get("text_config")
         if isinstance(text_cfg, dict) and text_cfg.get("model_type"):
-            register_fla_if_needed(str(text_cfg["model_type"]))
+            tmt = str(text_cfg["model_type"])
+            if tmt.lower() != "mamba2":
+                register_fla_if_needed(tmt)
     except Exception:
         pass
 
@@ -655,7 +668,15 @@ def load_causal_lm_safe(
             else (torch.float16 if dev.type == "cuda" else torch.float32)
         )
 
-    model = load_with_native_preferred(AutoModelForCausalLM.from_pretrained, load_source, **kw)
+    _loader_cls: Any = AutoModelForCausalLM
+    if _resolved_mt == "mamba2" and "fla-hub" not in str(model_id).lower():
+        try:
+            from transformers.models.mamba2 import Mamba2ForCausalLM as _HFMamba2ForCausalLM
+
+            _loader_cls = _HFMamba2ForCausalLM
+        except Exception:
+            _loader_cls = AutoModelForCausalLM
+    model = load_with_native_preferred(_loader_cls.from_pretrained, load_source, **kw)
     if "device_map" not in kw:
         model = model.to(dev)
     model.eval()

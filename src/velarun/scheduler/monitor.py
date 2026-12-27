@@ -340,9 +340,20 @@ class Monitor:
                     continue
                 rec["live_rss_gb"] = round(float(rss_v), 3)
                 rec["peak_rss_gb"] = round(max(float(rec.get("peak_rss_gb") or 0.0), float(rss_v)), 3)
-                # Latch baseline RSS once worker has been alive >= 15s (post-import / model-load settling)
+                # Latch baseline RSS once worker has been alive >= 15s AND has moved past empty shell/prefetch
+                # (avoids false HOST_RAM_GROWTH alerts from a 0.14 GiB shell baseline when a 7B/9B model loads!)
                 started_m = float(rec.get("started") or 0.0)
-                if rec.get("rss_baseline_gb") is None and started_m > 0.0 and (self._last_sample_mono - started_m) >= 15.0:
+                past_boot = (
+                    float(rss_v) >= 1.0
+                    or float(rec.get("live_peak_gb") or 0.0) >= 0.5
+                    or bool(rec.get("graph_mode"))
+                )
+                if (
+                    rec.get("rss_baseline_gb") is None
+                    and started_m > 0.0
+                    and (self._last_sample_mono - started_m) >= 15.0
+                    and past_boot
+                ):
                     rec["rss_baseline_gb"] = round(float(rss_v), 3)
                 tel = rec.setdefault("_tel", {"vram_gb": [], "gpu_util": [], "mem_util": [], "power_w": [], "rss_gb": []})
                 rss_list = tel.setdefault("rss_gb", [])

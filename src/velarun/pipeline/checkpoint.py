@@ -303,6 +303,7 @@ class PartialAppendSession:
         self._fh: TextIO | None = None
         self._since_fsync: int = 0
         self._last_fsync_t: float = time.monotonic()
+        self._async_fsync_inflight: bool = False
         self._closed: bool = False
 
     def _ensure_open_locked(self) -> TextIO:
@@ -357,15 +358,48 @@ class PartialAppendSession:
         if not self._fsync or self._fh is None or self._fh.closed:
             return
         now = time.monotonic()
-        if force or self._since_fsync >= self._fsync_batch_n or (
+        due = force or self._since_fsync >= self._fsync_batch_n or (
             self._since_fsync > 0 and (now - self._last_fsync_t) >= self._fsync_interval_s
-        ):
+        )
+        if not due:
+            return
+        self._since_fsync = 0
+        self._last_fsync_t = now
+        if force:
             try:
                 os.fsync(self._fh.fileno())
             except OSError:
                 pass
-            self._since_fsync = 0
-            self._last_fsync_t = now
+            return
+        # Periodic non-forced fsync runs asynchronously so heavy background model downloads on a
+        # shared ext4/overlayfs journal never stall the main GPU eval thread (was 45s+ on Colab!).
+        if self._async_fsync_inflight:
+            return
+        try:
+            fd_dup = os.dup(self._fh.fileno())
+        except OSError:
+            return
+        self._async_fsync_inflight = True
+
+        def _bg_fsync(fd: int) -> None:
+            try:
+                os.fsync(fd)
+            except OSError:
+                pass
+            finally:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                with self._lock:
+                    self._async_fsync_inflight = False
+
+        threading.Thread(
+            target=_bg_fsync,
+            args=(fd_dup,),
+            name="vr-partial-fsync",
+            daemon=True,
+        ).start()
 
     def append(self, record: dict[str, Any]) -> str:
         """Append one record (immediately flushed to OS pagecache; coalesced fsync)."""
