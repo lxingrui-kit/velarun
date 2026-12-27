@@ -29,7 +29,9 @@ every shortcut as P0 (hard failure):
   - `BOUND_METHOD_CYCLE_RESTORE` (P1): `finally:` restoring `obj.method = orig` from `getattr(obj, "method")` (creates self-ref cycle leaking GPU caches!)
   - `UNBOUNDED_CPU_TENSOR_CACHE` (P1): `HybridPrefixCache(max_cpu_mb=0/>8192)` or CPU cache cloning into a dict without byte-budget eviction
   - `UNMANAGED_RESIDENT_ENGINE` (P1): `preloaded.get("engine")` alongside `Celeris(...)` instead of `ctx.get_or_create_engine(...)` / `resident_extras["celeris_engine"]`
+  - `RAW_RESIDENT_EXTRAS_PLUMBING` (P1): raw `preloaded.get("resident_extras")` / `preloaded["resident_extras"]` dict unpacking instead of strongly-typed `ResidentModelContext`
   - `DUPLICATED_MODEL_CONFIG_GUESS` (P1): hand-rolled `getattr(cfg, "mamba_n_heads"|"mamba_num_heads"|"ssm_state_size"|...)` in user code instead of `celeris.inspect_model_geometry(model)` / `adapter.geometry`
+  - `BROAD_EXCEPT_SWALLOWS_CODE_BUGS` (P1): silent `except Exception: pass / return <default>` on non-trivial blocks hiding `ImportError`/`AttributeError`/`KeyError`/`TypeError`
   - `UNAUTHORIZED_RESUME_DISABLE` (P0) & `MISSING_ITEM_RESUME` (P1)
 
 Usage:
@@ -848,6 +850,54 @@ _DUPLICATED_MODEL_CFG_ATTRS = frozenset({
 })
 
 
+_CLEANUP_METHOD_NAMES = frozenset({
+    "close", "unlink", "remove", "rmtree", "flush", "sync", "join", "cancel",
+    "terminate", "kill", "killpg", "release", "clear", "pop", "discard", "empty_cache",
+})
+
+
+def _is_silent_swallow_handler_body(body: Sequence[ast.stmt]) -> bool:
+    """Return True if an `except` handler body ONLY swallows the error (`pass`/`continue`/literal return)."""
+    if not body:
+        return True
+    for st in body:
+        if isinstance(st, (ast.Pass, ast.Continue, ast.Break)):
+            continue
+        if isinstance(st, ast.Return):
+            v = st.value
+            if v is None or isinstance(v, ast.Constant):
+                continue
+            if isinstance(v, (ast.Tuple, ast.List, ast.Set)) and all(isinstance(e, ast.Constant) for e in v.elts):
+                continue
+            if isinstance(v, ast.Dict) and all(
+                isinstance(k, ast.Constant) and isinstance(vv, ast.Constant)
+                for k, vv in zip(v.keys, v.values)
+                if k is not None
+            ):
+                continue
+            return False
+        return False
+    return True
+
+
+def _is_cleanup_only_try_body(body: Sequence[ast.stmt]) -> bool:
+    """Return True if `try:` body only performs trivial cleanup/teardown calls (`close`/`unlink`/`remove`/`setattr`)."""
+    if not body or len(body) > 3:
+        return False
+    for st in body:
+        if isinstance(st, ast.Expr) and isinstance(st.value, ast.Call):
+            fn = st.value.func
+            if isinstance(fn, ast.Attribute) and fn.attr in _CLEANUP_METHOD_NAMES:
+                continue
+            if isinstance(fn, ast.Name) and fn.id in ("setattr", "delattr", "print"):
+                continue
+            return False
+        if isinstance(st, (ast.Delete, ast.Pass)):
+            continue
+        return False
+    return True
+
+
 def _check_zero_trust_anti_bugs_in_scope(
     stmts: Sequence[ast.stmt],
     *,
@@ -993,6 +1043,43 @@ def _check_zero_trust_anti_bugs_in_scope(
                         ),
                     )
                 )
+
+    # --- 2a) RAW_RESIDENT_EXTRAS_PLUMBING (raw dict `preloaded.get("resident_extras")`) ---
+    if "celeris" in imported_names or "Celeris" in imported_names or "velarun" in imported_names or "EvalBatchClient" in imported_names:
+        seen_re_lines: set[int] = set()
+        for stmt in scope_stmts:
+            for sub in _iter_scope_exprs(stmt):
+                hit_ln: int | None = None
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "get"
+                    and len(sub.args) >= 1
+                    and isinstance(sub.args[0], ast.Constant)
+                    and sub.args[0].value == "resident_extras"
+                ):
+                    hit_ln = getattr(sub, "lineno", 1)
+                elif (
+                    isinstance(sub, ast.Subscript)
+                    and isinstance(sub.slice, ast.Constant)
+                    and sub.slice.value == "resident_extras"
+                ):
+                    hit_ln = getattr(sub, "lineno", 1)
+                if hit_ln is not None and hit_ln not in seen_re_lines and not _has_pragma(lines, hit_ln, _ALLOW_CELERIS_RE):
+                    seen_re_lines.add(hit_ln)
+                    findings.append(
+                        LintFinding(
+                            path=path,
+                            lineno=hit_ln,
+                            priority="P1",
+                            code="RAW_RESIDENT_EXTRAS_PLUMBING",
+                            message=(
+                                'Raw dict `preloaded["resident_extras"]` plumbing is error-prone! Pass strongly-typed '
+                                "`ResidentModelContext` (`slots=True`) and use `ctx.get_or_create_engine(...)` / "
+                                "`ctx.close_engine()` / `ctx.shared_cache` (or `# vr-lint-allow: <reason>`)."
+                            ),
+                        )
+                    )
 
     # --- 2b) DUPLICATED_MODEL_CONFIG_GUESS (hand-rolled HF Mamba/Linear config getattr drift) ---
     if "celeris" in imported_names or "Celeris" in imported_names or "InferenceEngine" in imported_names:
@@ -1817,6 +1904,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         )
 
         # 2b) OOM_SWALLOWED_IN_EXCEPT (P0): `except Exception:` swallowing CUDA OOM inside GPU/celeris eval script!
+        oom_try_flagged = False
         if (
             isinstance(node, ast.Try)
             and (uses_ecosystem or imports_ml_gpu)
@@ -1845,6 +1933,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     hln = getattr(handler, "lineno", 1)
                     if _handler_reraises_oom(handler) or _has_pragma(lines, hln, _ALLOW_CELERIS_RE):
                         continue
+                    oom_try_flagged = True
                     findings.append(
                         LintFinding(
                             path=path,
@@ -1858,6 +1947,37 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             ),
                         )
                     )
+
+        # 2c) BROAD_EXCEPT_SWALLOWS_CODE_BUGS (P1): silent `except Exception: pass/return <default>` on non-cleanup blocks
+        if (
+            isinstance(node, ast.Try)
+            and (uses_ecosystem or imports_ml_gpu)
+            and not is_internal
+            and not is_test
+            and not oom_try_flagged
+            and not _is_cleanup_only_try_body(node.body)
+        ):
+            for handler in node.handlers:
+                if not _handler_catches_oom(handler):
+                    continue
+                if not _is_silent_swallow_handler_body(handler.body):
+                    continue
+                hln = getattr(handler, "lineno", 1)
+                if _has_pragma(lines, hln, _ALLOW_CELERIS_RE):
+                    continue
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=hln,
+                        priority="P1",
+                        code="BROAD_EXCEPT_SWALLOWS_CODE_BUGS",
+                        message=(
+                            "Silent broad `except Exception:` hides programming bugs (`ImportError`, `AttributeError`, "
+                            "`KeyError`, `TypeError`) as empty defaults! Catch specific runtime exceptions "
+                            "(e.g. `except (OSError, ValueError):`) or annotate `# vr-lint-allow: <reason>`."
+                        ),
+                    )
+                )
 
         # 3) Hand-written fixed-step static batch loop `for i in range(0, len(...), bs):` or `n = len(...); range(0, n, bs)`
         if isinstance(node, ast.For) and uses_inference:

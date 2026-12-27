@@ -58,3 +58,28 @@ def read_json_safe(path: str) -> dict[str, Any] | None:
         return doc if isinstance(doc, dict) else None
     except (OSError, ValueError):
         return None
+
+
+def strict_get(
+    mapping: Any,
+    key: str,
+    *,
+    allowed_keys: Sequence[str] | frozenset[str] | set[str] | None = None,
+    context: str = "",
+) -> Any:
+    """Fail-loud key lookup preventing silent `.get('typo_key', False)` drift across grader/probe boundaries.
+
+    Raises `KeyError` immediately if `key` is missing OR not in `allowed_keys`, so misspelled
+    result keys fail on item #1 locally instead of producing silent 0.00% runs in the cloud.
+    """
+    if allowed_keys is not None and key not in allowed_keys:
+        ctx_s = f"[{context}] " if context else ""
+        raise KeyError(
+            f"{ctx_s}Key {key!r} is not in allowed schema {sorted(str(k) for k in allowed_keys)}"
+        )
+    if key not in mapping:
+        ctx_s = f"[{context}] " if context else ""
+        avail = sorted(str(k) for k in mapping.keys()) if hasattr(mapping, "keys") else []
+        raise KeyError(f"{ctx_s}Missing required key {key!r} (available={avail})")
+    return mapping[key]
+

@@ -1,6 +1,7 @@
 """Worker-side runtime helpers: dynamic batch client, atomic IO, heartbeats, stats, and FlashAttention guards."""
 from __future__ import annotations
 
+from velarun._primitives import strict_get
 from velarun.worker.batch_client import (
     EVAL_BS_ACK_ENV,
     EVAL_BS_CTRL_ENV,
@@ -129,6 +130,7 @@ __all__ = [
     "scoped_hooks",
     "scoped_patch",
     "signal_nogo",
+    "strict_get",
     "strip_think_block",
     "sync_ms",
     "trim_host_heap",
