@@ -1352,7 +1352,7 @@ def run_one(
                                 from velarun.logging import runlog as _rl
 
                                 msg_s = _rl.wrap_line(
-                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "cyan")
+                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "dim")
                                 )
                                 print(msg_s, flush=True)
                             except Exception:

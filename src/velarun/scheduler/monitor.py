@@ -497,7 +497,7 @@ class Monitor:
         pending_n: int,
         now_utc8: datetime | None = None,
     ) -> str:
-        """Format the periodic status snapshot line (default every 10th heartbeat): UTC+8 timestamp, execution mode, `[phase elapsed]`, and `(done/total)`."""
+        """Format the compact periodic status snapshot line (every 10th heartbeat): UTC+8 timestamp, task slot, `[MODE]`, and `[elapsed]`."""
         now_m = time.monotonic()
         ts_dt = now_utc8 if now_utc8 is not None else datetime.now(timezone(timedelta(hours=8)))
         ts_str = ts_dt.strftime("%Y-%m-%d %H:%M:%S UTC+8")
@@ -507,7 +507,7 @@ class Monitor:
             ts_s = (
                 runlog.paint_graph_mode(overall_mode, text=f"[{ts_str}]")
                 if overall_mode
-                else runlog.paint(f"[{ts_str}]", "cyan")
+                else runlog.paint(f"[{ts_str}]", "dim")
             )
             parts: list[str] = []
             for nm, rec in sorted(self._active.items()):
@@ -516,34 +516,24 @@ class Monitor:
                     mode_s = runlog.paint_graph_mode(gm)
                 else:
                     mode_s = runlog.paint("[INIT]", "dim")
-                phase_s = str(rec.get("phase") or "").strip()
                 p_start = rec.get("phase_started") or rec.get("started")
                 dt_s = ""
                 if isinstance(p_start, (int, float)) and p_start > 0:
                     el = max(0.0, now_m - float(p_start))
                     if el >= 1.0:
-                        dt_s = runlog.hms(el)
-                if phase_s:
-                    ph_inner = f"{phase_s} {dt_s}" if dt_s else phase_s
-                    ph_s = f" [{ph_inner}]"
-                elif dt_s:
-                    ph_s = f" [init {dt_s}]"
-                else:
-                    ph_s = ""
-                prog_inner = _format_job_progress(rec, now_m=now_m)
-                prog_s = f" {prog_inner}" if prog_inner else ""
+                        dt_s = f" [{runlog.hms(el)}]"
                 c_tot = int(rec.get("chain_total") or 0)
                 c_idx = int(rec.get("chain_idx") or 0)
                 c_task = str(rec.get("chain_task") or "").strip()
                 c_fail = int(rec.get("chain_fail") or 0)
                 if c_tot > 1 and c_task:
                     cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
-                    lbl = f"task={c_idx}/{c_tot}{cf_seg} {c_task}"
+                    lbl = f"task={c_idx}/{c_tot}{cf_seg}"
                 elif done_n == 0 and fail_n == 0 and pending_n == 0 and len(self._active) == 1:
-                    lbl = f"task=1/1 {c_task or nm}"
+                    lbl = "task=1/1"
                 else:
                     lbl = nm
-                parts.append(f"{lbl} {mode_s}{ph_s}{prog_s}")
+                parts.append(f"{lbl} {mode_s}{dt_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             return runlog.wrap_line(f"{tag_s} {ts_s} idle done={done_n}{fail_seg} pend={pending_n}")
