@@ -299,6 +299,8 @@ class IsolatedModelGroupRunner:
         group_idx: int,
         attempt: int,
         worker_tmpdir: str | None,
+        task_offset: int = 0,
+        task_total: int = 0,
     ) -> dict[str, str]:
         env = dict(os.environ if self.base_env is None else self.base_env)
         env.setdefault("OMP_NUM_THREADS", "1")
@@ -314,6 +316,12 @@ class IsolatedModelGroupRunner:
         # Tell ResidentChainRunner inside the child to exit cleanly with rc=88 on taint!
         env["VR_ZERO_TRUST_TAINT_EXIT"] = "1"
         env["VR_ISOLATED_MODEL_GROUP"] = str(model_id)
+        if task_total > 0:
+            env["VR_CHAIN_TASK_OFFSET"] = str(max(0, int(task_offset)))
+            env["VR_CHAIN_TASK_TOTAL"] = str(int(task_total))
+        else:
+            env.pop("VR_CHAIN_TASK_OFFSET", None)
+            env.pop("VR_CHAIN_TASK_TOTAL", None)
         if local_model_path:
             env["VR_LOCAL_MODEL_PATH"] = str(local_model_path)
         else:
@@ -507,6 +515,7 @@ class IsolatedModelGroupRunner:
 
         # Parent-owned AsyncAssetPool: downloads models + warms Linux Page Cache + optional disk prune!
         pool: AsyncAssetPool | None = None
+        failed_models: set[str] = set()
         if self.prefetch_models:
             pool = AsyncAssetPool(
                 max_workers=2,
@@ -524,18 +533,29 @@ class IsolatedModelGroupRunner:
                 if self.prune_completed_models:
                     keep_after = tuple(ordered_mids[idx + 1 :])
 
-                    def _make_pruner(keep_models: tuple[str, ...]) -> Callable[[Any], None]:
+                    def _make_pruner(done_mid: str, keep_models: tuple[str, ...]) -> Callable[[Any], None]:
                         def _prune(_val: Any) -> None:
+                            if done_mid in failed_models:
+                                _atomic_print(
+                                    f"[{self.label}][prune:{done_mid}] Skipped disk prune because a task using this model failed"
+                                )
+                                return
                             try:
                                 from velarun.models.download import prune_unused_hf_models
 
-                                prune_unused_hf_models(keep_models=list(keep_models))
+                                protected = sorted(set(keep_models) | set(failed_models))
+                                prune_unused_hf_models(
+                                    keep_models=protected,
+                                    current_model="",
+                                    min_free_gb=0.0,
+                                    tag=f"[{self.label}][prune:{done_mid}]",
+                                )
                             except Exception:
                                 pass
 
                         return _prune
 
-                    evict_fn = _make_pruner(keep_after)
+                    evict_fn = _make_pruner(mid, keep_after)
 
                 pool.register(
                     AssetSpec(
@@ -610,12 +630,15 @@ class IsolatedModelGroupRunner:
                         }
                         atomic_write_json(spec_path, spec_payload)
 
+                        done_before_attempt = len(summary.completed) + len(summary.failed)
                         child_env = self._build_child_env(
                             model_id=mid,
                             local_model_path=local_model_path,
                             group_idx=grp_idx,
                             attempt=attempt,
                             worker_tmpdir=worker_tmpdir,
+                            task_offset=done_before_attempt,
+                            task_total=len(pending),
                         )
 
                         if self.worker_cmd_builder is not None:
@@ -646,6 +669,13 @@ class IsolatedModelGroupRunner:
                             )
                         finally:
                             shutil.rmtree(attempt_dir, ignore_errors=True)
+                            ack_p = str(child_env.get("VR_EVAL_BS_ACK") or "").strip()
+                            if ack_p:
+                                try:
+                                    if os.path.exists(ack_p):
+                                        os.remove(ack_p)
+                                except OSError:
+                                    pass
 
                         if child_pid > 0:
                             gres.child_pids.append(child_pid)
@@ -747,6 +777,8 @@ class IsolatedModelGroupRunner:
                     if self.fail_fast:
                         raise
                 finally:
+                    if gres.failed_tasks or gres.error:
+                        failed_models.add(mid)
                     if pool is not None and grp_idx == 0 and self.defer_next_model_until_active:
                         # Ensure model prefetch always resumes even if group 0 failed early
                         pool.resume_model_prefetch()

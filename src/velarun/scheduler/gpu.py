@@ -628,6 +628,7 @@ class EvalBatchController:
         self.client_id: str = ""
         self.client_gen: int = 0
         self._last_ack_step: int = 0
+        self._stale_ack_sig: tuple[int, int] | None = None
         self._hb_base_done: dict[str, int] = {}
         self.last_phase: str = ""
         self.last_spd_s: float | None = None
@@ -752,6 +753,23 @@ class EvalBatchController:
             if clear_oom and self.oom_cap_bs is not None:
                 self.clear_oom_cap()
 
+    def reset_task_telemetry(self) -> None:
+        """Reset task-scoped progress/sub-progress/decode telemetry on chain task switch.
+
+        Snapshots the current `ack.json` `(st_mtime_ns, st_size)` so `poll_ack()` ignores
+        the previous task's stale `ack.json` until the new task writes a fresh ack.
+        """
+        with self._lock:
+            self._reset_phase_metrics(clear_oom=False, reset_steps=False)
+            self.last_phase = ""
+            self.last_spd_s = None
+            self._hb_base_done.clear()
+            try:
+                st = os.stat(self.ack_path)
+                self._stale_ack_sig = (int(st.st_mtime_ns), int(st.st_size))
+            except OSError:
+                self._stale_ack_sig = None
+
     def observe_heartbeat(self, hb: dict) -> None:
         """Update controller state from parsed `[step-hb]` stdout telemetry."""
         with self._lock:
@@ -817,6 +835,17 @@ class EvalBatchController:
         """Read worker ack JSON (supporting both canonical `active_bs`/`oom_bs` and `batch_size`/`oom_ceiling`)."""
         if not os.path.isfile(self.ack_path):
             return None
+        with self._lock:
+            stale_sig = self._stale_ack_sig
+        if stale_sig is not None:
+            try:
+                st = os.stat(self.ack_path)
+                if (int(st.st_mtime_ns), int(st.st_size)) == stale_sig:
+                    return None
+                with self._lock:
+                    self._stale_ack_sig = None
+            except OSError:
+                return None
         try:
             with open(self.ack_path, encoding="utf-8") as fh:
                 raw_ack = json.load(fh)

@@ -871,6 +871,8 @@ def run_batch(
             if is_fail:
                 monitor.update_job(jname, chain_fail=int(cur_rec.get("chain_fail") or 0) + 1)
                 return
+            if ctrl is not None:
+                ctrl.reset_task_telemetry()
             monitor.update_job(
                 jname,
                 chain_idx=int(idx),
