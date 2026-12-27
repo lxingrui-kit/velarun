@@ -2,7 +2,7 @@
 
 > **Zero-dependency single-node (single- & multi-GPU) cloud GPU orchestration, persistent resident execution, live dynamic batching, item-level resumable eval, zero-touch profiling, anti-bypass linting, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+.**
 >
-> **Version**: `0.6.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
+> **Version**: `0.6.1` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
 
 ---
 
@@ -48,10 +48,10 @@ Zero mandatory package dependencies (pure Python 3.10+ stdlib core):
 ```bash
 pip install git+https://github.com/lxingrui-kit/velarun.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui-kit/velarun.git@v0.6.0
+pip install git+https://github.com/lxingrui-kit/velarun.git@v0.6.1
 # optional extras:
-pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.6.0"
-pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.6.0"
+pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.6.1"
+pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.6.1"
 ```
 
 ---

@@ -890,6 +890,8 @@ def run_batch(
                 gen_tokens=0,
                 decode_steps=0,
                 tps=0.0,
+                live_bs=0,
+                remaining_items=0,
             )
 
         def _on_pid(jname: str, child_pid: int) -> None:
@@ -1439,6 +1441,10 @@ def run_batch(
                     upd_fields: dict[str, Any] = {}
                     if ctrl.cur_bs > 0:
                         upd_fields["cur_bs"] = ctrl.cur_bs
+                    if getattr(ctrl, "live_bs_reported", False):
+                        upd_fields["live_bs"] = int(getattr(ctrl, "last_live_bs", 0) or 0)
+                    if int(getattr(ctrl, "last_total_items", 0) or 0) > 0:
+                        upd_fields["remaining_items"] = int(ctrl.last_total_items)
                     phase_switched = False
                     if ctrl.last_phase:
                         old_phase = str(cur_rec.get("phase") or "")

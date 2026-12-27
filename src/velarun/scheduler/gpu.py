@@ -550,9 +550,9 @@ def dynamic_vram_reserve_gb(
         if os.name == "nt":
             # Windows WDDM reserves dedicated VRAM for desktop compositor & prevents silent PCIe RAM spill
             eff_floor = max(eff_floor, min(1.4, tot * 0.14))
-        elif tot >= 12.0:
-            # Linux cloud GPU safety margin (e.g. ~1.35 GiB on 22.5 GiB L4, ~2.4 GiB on 40 GiB A100)
-            eff_floor = max(eff_floor, min(tot * 0.10, max(1.25, tot * 0.06)))
+        else:
+            # Continuous Linux CUDA safety floor (~6% of VRAM, smoothly bounded [0.5, 10%])
+            eff_floor = max(eff_floor, min(tot * 0.10, max(0.5, tot * 0.06)))
     val = tot * max(0.0, float(frac))
     return round(max(eff_floor, val), 2)
 
@@ -640,6 +640,7 @@ class EvalBatchController:
         self.sub_open: bool = False
         self.sub_unit: str = ""
         self.last_change_ts: float = time.time()
+        self.last_live_bs: int = 0
         self.peak_live_bs: int = 0
         self.live_bs_reported: bool = False
         self.last_total_items: int = 0
@@ -738,6 +739,7 @@ class EvalBatchController:
             self.sub_open = False
             self.sub_unit = ""
             self.phase_solo_ooms = 0
+            self.last_live_bs = 0
             self.peak_live_bs = 0
             self.live_bs_reported = False
             self.last_total_items = 0
@@ -920,6 +922,7 @@ class EvalBatchController:
             live_bs = int(parsed.get("live_bs") or 0)
             if bool(parsed.get("live_bs_reported")) or live_bs > 0:
                 self.live_bs_reported = True
+                self.last_live_bs = live_bs
             if live_bs > 0:
                 self.peak_live_bs = max(self.peak_live_bs, live_bs)
             rem_items = int(parsed.get("remaining_items") or 0)

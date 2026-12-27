@@ -602,7 +602,16 @@ class Monitor:
             )
             active_bits = []
             for nm, rec in sorted(self._active.items()):
-                bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
+                cur_b_v = int(rec.get("cur_bs") or 0)
+                live_b_v = int(rec.get("live_bs") or 0)
+                rem_v = int(rec.get("remaining_items") or 0)
+                if cur_b_v > 0:
+                    if live_b_v > 0 and live_b_v < cur_b_v and rem_v > live_b_v:
+                        bs_s = f"@b{live_b_v}/{cur_b_v}"
+                    else:
+                        bs_s = f"@b{cur_b_v}"
+                else:
+                    bs_s = ""
                 gm = str(rec.get("graph_mode") or "").strip().lower()
                 prog = _format_job_progress(rec, now_m=now_m_fill)
                 c_tot = int(rec.get("chain_total") or 0)

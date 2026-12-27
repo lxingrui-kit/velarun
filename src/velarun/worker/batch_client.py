@@ -505,6 +505,17 @@ class EvalBatchClient:
                     restored = min(restored, self.max_batch_size)
                 self.batch_size = restored
                 self._pre_engine_batch_size = None
+        elif self._fixed_pool and eff_max > 0:
+            # Single-Authority Fixed Pool: snap immediately to the physical pool slot capacity at t=0
+            # (respecting any stricter user max_batch_size or active oom_ceiling) with zero slow ramp-up.
+            if self._pre_engine_batch_size is None:
+                self._pre_engine_batch_size = prev_bs
+            target_fp = eff_max
+            if self.oom_ceiling is not None:
+                target_fp = min(target_fp, max(self.min_batch_size, int(self.oom_ceiling) - 1))
+            self.batch_size = max(self.min_batch_size, target_fp)
+            if self._safe_prev_bs is not None and self._safe_prev_bs > self.batch_size:
+                self._safe_prev_bs = self.batch_size
         elif eff_max > 0 and self.batch_size > eff_max:
             if self._pre_engine_batch_size is None:
                 self._pre_engine_batch_size = prev_bs
@@ -773,6 +784,14 @@ class EvalBatchClient:
                     allow_downshift = bool(parsed_ctrl.get("allow_downshift", True))
                     reason_s = str(parsed_ctrl.get("reason") or "")
                     force_downshift = reason_s.startswith(("phase_reset", "oom_", "pressure_", "wddm_"))
+                    # In Single-Authority Fixed-Pool mode, only honor emergency OOM/WDDM downshifts;
+                    # ignore generic scheduler upshift/downshift commands so the fixed pool stays sole authority.
+                    if self._fixed_pool and not reason_s.startswith(("oom_", "wddm_")):
+                        if seq is not None:
+                            self.last_seq = seq
+                        else:
+                            self._last_legacy_bs = raw_bs
+                        target_bs = self.batch_size
                     if allow_reprobe and self.oom_ceiling is not None and target_bs >= self.oom_ceiling:
                         self.oom_ceiling = None
                     if self.oom_ceiling is not None and target_bs >= self.oom_ceiling:
