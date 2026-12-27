@@ -53,6 +53,7 @@ _OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+
 _OOM_ALLOC_RE = re.compile(r"([0-9.]+)\s*(GiB|MiB)\s+already allocated", re.IGNORECASE)
 _OOM_TRIED_RE = re.compile(r"Tried to allocate\s+([0-9.]+)\s*(GiB|MiB)", re.IGNORECASE)
 _ANSI_ESC_RE = re.compile(r"\x1b\[[0-9;]*m")
+_STARTUP_SEC_RE = re.compile(r"\b(?:boot|total|init)=([0-9.]+)s\b")
 _CELERIS_PLAN_MODE_RE = re.compile(
     r"\[celeris\]\s+(?:plan\([^)]*\):\s+.*?\bgraph=|active_mode=)(full|piecewise|eager)\b",
     re.IGNORECASE,
@@ -1346,17 +1347,55 @@ def run_one(
                             except Exception:
                                 print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[StartupProfile]" in plain_line or "[celeris] init=" in plain_line:
-                        if plain_line and plain_line not in seen_alerts:
-                            seen_alerts.add(plain_line)
-                            try:
-                                from velarun.logging import runlog as _rl
+                        # Detailed startup timings stay in `<job>.log`; only alert the main console
+                        # on abnormal slowness (or when `VR_VERBOSE_STARTUP=1` is explicitly enabled).
+                        verbose_st = os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in (
+                            "1",
+                            "true",
+                            "yes",
+                        )
+                        if verbose_st:
+                            if plain_line and plain_line not in seen_alerts:
+                                seen_alerts.add(plain_line)
+                                try:
+                                    from velarun.logging import runlog as _rl
 
-                                msg_s = _rl.wrap_line(
-                                    _rl.paint(f"[vr-par] {name}: {plain_line}", "dim")
-                                )
-                                print(msg_s, flush=True)
-                            except Exception:
-                                print(f"[vr-par] {name}: {plain_line}", flush=True)
+                                    msg_s = _rl.wrap_line(
+                                        _rl.paint(f"[vr-par] {name}: {plain_line}", "dim")
+                                    )
+                                    print(msg_s, flush=True)
+                                except Exception:
+                                    print(f"[vr-par] {name}: {plain_line}", flush=True)
+                        else:
+                            m_sec = _STARTUP_SEC_RE.search(plain_line)
+                            if m_sec:
+                                try:
+                                    dt_val = float(m_sec.group(1))
+                                except ValueError:
+                                    dt_val = 0.0
+                                is_init = "[celeris] init=" in plain_line
+                                env_key = "VR_SLOW_INIT_SEC" if is_init else "VR_SLOW_STARTUP_SEC"
+                                def_thr = 45.0 if is_init else 180.0
+                                try:
+                                    thr_s = float(os.environ.get(env_key, "") or def_thr)
+                                except ValueError:
+                                    thr_s = def_thr
+                                if thr_s > 0.0 and dt_val >= thr_s:
+                                    kind = "celeris init" if is_init else "startup"
+                                    dedup_k = f"slow:{kind}:{int(dt_val)}"
+                                    if dedup_k not in seen_alerts:
+                                        seen_alerts.add(dedup_k)
+                                        log_bn = os.path.basename(log_path)
+                                        warn_txt = (
+                                            f"[vr-par] {name}: [WARN] slow {kind} "
+                                            f"({dt_val:.1f}s >= {thr_s:.0f}s) — details in {log_bn}"
+                                        )
+                                        try:
+                                            from velarun.logging import runlog as _rl
+
+                                            print(_rl.wrap_line(_rl.paint(warn_txt, "yellow")), flush=True)
+                                        except Exception:
+                                            print(warn_txt, flush=True)
                     elif "[celeris]" in plain_line:
                         m_dg = _CELERIS_DOWNGRADE_MODE_RE.search(plain_line)
                         if m_dg:

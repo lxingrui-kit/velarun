@@ -1588,7 +1588,17 @@ def run_colab_launcher(
         st_timer.record("early_prefetch_wait", time.perf_counter() - t_p)
         early_pf = None
 
-    _cprint(st_timer.format_summary(label="pre_launch", top_k=6))
+    pre_launch_dt = max(0.0, time.perf_counter() - st_timer.t0)
+    pre_launch_msg = st_timer.format_summary(label="pre_launch", top_k=6)
+    verbose_st = os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+    try:
+        slow_st_thr = float(os.environ.get("VR_SLOW_STARTUP_SEC", "") or 180.0)
+    except ValueError:
+        slow_st_thr = 180.0
+    if verbose_st:
+        _cprint(pre_launch_msg)
+    elif slow_st_thr > 0.0 and pre_launch_dt >= slow_st_thr:
+        _cprint(f"[WARN] slow pre_launch ({pre_launch_dt:.1f}s >= {slow_st_thr:.0f}s) — details in run.log")
 
     syncer = DriveSyncThread(
         drive,
@@ -1626,6 +1636,7 @@ def run_colab_launcher(
     try:
         with open(log_path, "a", encoding="utf-8") as logf:
             logf.write(f"\n===== RUN {run_id} START {datetime.now(timezone.utc).isoformat()} =====\n")
+            logf.write(pre_launch_msg + "\n")
             logf.flush()
             spawn_t0 = time.perf_counter()
             first_active_logged = False
@@ -1652,7 +1663,10 @@ def run_colab_launcher(
                     boot_s = now_act - spawn_t0
                     tot_s = now_act - st_timer.t0
                     act_msg = f"[StartupProfile] worker_boot={boot_s:.1f}s total_to_active={tot_s:.1f}s"
-                    _cprint(act_msg)
+                    if verbose_st:
+                        _cprint(act_msg)
+                    elif slow_st_thr > 0.0 and boot_s >= slow_st_thr:
+                        _cprint(f"[WARN] slow worker_boot ({boot_s:.1f}s >= {slow_st_thr:.0f}s) — details in run.log")
                     logf.write(act_msg + "\n")
                     logf.flush()
             rc = proc.wait()
