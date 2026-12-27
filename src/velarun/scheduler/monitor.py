@@ -33,6 +33,68 @@ def _dominant_graph_mode(records: Any) -> str | None:
     return best_mode
 
 
+def _fmt_compact_int(val: int) -> str:
+    n = max(0, int(val))
+    if n >= 1_000_000:
+        return f"{n / 1_000_000.0:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000.0:.1f}k"
+    return str(n)
+
+
+def _format_job_progress(rec: dict[str, Any], *, now_m: float) -> str:
+    """Format compact progress string `(done/total)` enriched with sub-progress or live decode activity.
+
+    - Normal steady progress (`done > 0`, advancing, `sub_done == 0`): `(540/760)` (unchanged).
+    - Multi-round / deferred-emit (`sub_done > 0`, `done < total`):
+      `(0/80 · sub=142+ 485t/s)` or `(476/760 · sub=68/285 620t/s)` or `(0/80 · r=142/612 485t/s)`.
+    - Wave-0 or stalled-`done` active decode (`done == 0` or `done` flat >= 30s with live tokens/steps):
+      `(0/80 · 6.2ktok 485t/s)` or `(758/760 · 3.1ktok 92t/s)`.
+    - Completed (`done >= total`): cleanly `(80/80)` with no trailing noise.
+    """
+    has_prog = rec.get("done") is not None and bool(rec.get("total"))
+    done = int(rec.get("done") or 0) if has_prog else 0
+    total = int(rec.get("total") or 0) if has_prog else 0
+    if has_prog and total > 0 and done >= total:
+        return f"({done}/{total})"
+
+    sub_done = max(0, int(rec.get("sub_done") or 0))
+    sub_total = max(0, int(rec.get("sub_total") or 0))
+    sub_open = bool(rec.get("sub_open", False))
+    sub_unit = str(rec.get("sub_unit") or "").strip() or "sub"
+    gen_toks = max(0, int(rec.get("gen_tokens") or 0))
+    dec_steps = max(0, int(rec.get("decode_steps") or 0))
+    tps = float(rec.get("tps") or 0.0)
+
+    done_changed_at = rec.get("done_changed_at")
+    done_stalled = (not has_prog) or (done == 0) or (
+        isinstance(done_changed_at, (int, float))
+        and float(done_changed_at) > 0.0
+        and (now_m - float(done_changed_at)) >= 30.0
+    )
+
+    extra = ""
+    if sub_done > 0:
+        if sub_total > 0 and not sub_open:
+            sub_seg = f"{sub_unit}={sub_done}/{sub_total}"
+        else:
+            sub_seg = f"{sub_unit}={sub_done}+"
+        extra = f"{sub_seg} {tps:.0f}t/s" if tps >= 1.0 else sub_seg
+    elif done_stalled and (gen_toks > 0 or dec_steps > 0 or tps >= 1.0):
+        if gen_toks > 0:
+            tok_seg = f"{_fmt_compact_int(gen_toks)}tok"
+            extra = f"{tok_seg} {tps:.0f}t/s" if tps >= 1.0 else tok_seg
+        elif dec_steps > 0:
+            st_seg = f"s{dec_steps}"
+            extra = f"{st_seg} {tps:.0f}t/s" if tps >= 1.0 else st_seg
+        elif tps >= 1.0:
+            extra = f"{tps:.0f}t/s"
+
+    if has_prog:
+        return f"({done}/{total} · {extra})" if extra else f"({done}/{total})"
+    return f"({extra})" if extra else ""
+
+
 def _status_heartbeat_every(status_every: int | None = None) -> int:
     """Resolve periodic status-snapshot cadence (default 10 heartbeats, min 1, env `VR_STATUS_HEARTBEAT_EVERY`)."""
     if status_every is not None:
@@ -303,6 +365,10 @@ class Monitor:
                     "phase": rec.get("phase", ""),
                     "done": rec.get("done"),
                     "total": rec.get("total"),
+                    "sub_done": rec.get("sub_done"),
+                    "sub_total": rec.get("sub_total"),
+                    "gen_tokens": rec.get("gen_tokens"),
+                    "tps": rec.get("tps"),
                 }
                 for name, rec in self._active.items()
             }
@@ -460,8 +526,8 @@ class Monitor:
                     ph_s = f" [init {dt_s}]"
                 else:
                     ph_s = ""
-                has_prog = rec.get("done") is not None and bool(rec.get("total"))
-                prog_s = f" ({rec['done']}/{rec['total']})" if has_prog else ""
+                prog_inner = _format_job_progress(rec, now_m=now_m)
+                prog_s = f" {prog_inner}" if prog_inner else ""
                 parts.append(f"{nm} {mode_s}{ph_s}{prog_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
@@ -511,12 +577,12 @@ class Monitor:
                         if not (isinstance(rec.get("gpu"), int) and rec.get("gpu") < 0)
                     ]
                 card_modes.append(_dominant_graph_mode(card_recs))
+            now_m_fill = time.monotonic()
             active_bits = []
             for nm, rec in sorted(self._active.items()):
                 bs_s = f"@b{rec['cur_bs']}" if rec.get("cur_bs") else ""
                 gm = str(rec.get("graph_mode") or "").strip().lower()
-                has_prog = rec.get("done") is not None and bool(rec.get("total"))
-                prog = f"({rec['done']}/{rec['total']})" if has_prog else ""
+                prog = _format_job_progress(rec, now_m=now_m_fill)
                 entry = f"{nm}{bs_s}{prog}"
                 if gm in ("full", "piecewise", "eager"):
                     active_bits.append(runlog.paint_graph_mode(gm, text=entry))

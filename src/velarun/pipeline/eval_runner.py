@@ -46,12 +46,99 @@ def is_resumable_eval_active() -> bool:
     return _ACTIVE_RESUMABLE_DEPTH > 0
 
 
+def _sanitize_sub_unit(unit: str | None) -> str:
+    clean = "".join(ch for ch in str(unit or "").strip() if ch.isalnum() or ch in ("_", "-"))
+    return clean[:12] or "sub"
+
+
+def update_resumable_sub_progress(
+    *,
+    inner_phase: str = "",
+    inner_done: int = 0,
+    inner_total: int = 0,
+    inner_initial: int = 0,
+    dynamic_total: bool = False,
+    sub_unit: str = "",
+    gen_tokens: int = 0,
+    decode_steps: int = 0,
+    tokens_per_sec: float = 0.0,
+) -> dict[str, Any] | None:
+    """Relay live inner engine progress (e.g. multi-round `on_finish_next` or deferred-emit sub-batches)
+    into the active `run_resumable_eval` context without clobbering the outer global `(done/total)`.
+
+    Returns a compact dict describing the effective sub-progress visible to the scheduler, or `None`
+    if no `run_resumable_eval` session is active.
+    """
+    with _RESUMABLE_STATE_LOCK:
+        if not _ACTIVE_RESUMABLE_STACK:
+            return None
+        ctx = _ACTIVE_RESUMABLE_STACK[-1]
+    lock = ctx["lock"]
+    now_m = time.monotonic()
+    with lock:
+        cur_done = int(ctx["get_done"]())
+        if int(gen_tokens or 0) > 0:
+            ctx["gen_tokens"] = max(int(ctx.get("gen_tokens") or 0), int(gen_tokens))
+        if int(decode_steps or 0) > 0:
+            ctx["decode_steps"] = max(int(ctx.get("decode_steps") or 0), int(decode_steps))
+        if float(tokens_per_sec or 0.0) > 0.0:
+            ctx["tps"] = float(tokens_per_sec)
+
+        if not bool(ctx.get("sub_explicit", False)):
+            ph_s = str(inner_phase or "")
+            prev_ph = str(ctx.get("auto_inner_phase") or "")
+            in_new = max(0, int(inner_done or 0) - max(0, int(inner_initial or 0)))
+            in_tot_new = max(0, int(inner_total or 0) - max(0, int(inner_initial or 0)))
+            prev_in_new = int(ctx.get("auto_inner_last_done") or 0)
+            if (ph_s and prev_ph and ph_s != prev_ph) or (in_new < prev_in_new) or (not ctx.get("auto_inner_started")):
+                ctx["auto_inner_phase"] = ph_s
+                ctx["auto_inner_started"] = now_m
+                ctx["auto_outer_base_done"] = cur_done
+                ctx["gen_tokens"] = max(0, int(gen_tokens or 0))
+                ctx["decode_steps"] = max(0, int(decode_steps or 0))
+                if not bool(dynamic_total):
+                    ctx["sub_done"] = 0
+                    ctx["sub_total"] = 0
+                    ctx["sub_open"] = False
+            elif ph_s and not prev_ph:
+                ctx["auto_inner_phase"] = ph_s
+            ctx["auto_inner_last_done"] = in_new
+
+            outer_since = max(0, cur_done - int(ctx.get("auto_outer_base_done") or 0))
+            inner_el = max(0.0, now_m - float(ctx.get("auto_inner_started") or now_m))
+            if dynamic_total:
+                if in_new > 0:
+                    ctx["sub_done"] = in_new
+                    ctx["sub_total"] = 0
+                    ctx["sub_open"] = True
+                    ctx["sub_unit"] = _sanitize_sub_unit(sub_unit or "sub")
+            elif (in_new > outer_since + 2) or (outer_since == 0 and in_new >= 1 and inner_el >= 10.0):
+                ctx["sub_done"] = in_new
+                ctx["sub_total"] = in_tot_new if in_tot_new >= in_new else 0
+                ctx["sub_open"] = False
+                ctx["sub_unit"] = _sanitize_sub_unit(sub_unit or "sub")
+            elif outer_since >= in_new:
+                ctx["sub_done"] = 0
+                ctx["sub_total"] = 0
+                ctx["sub_open"] = False
+
+        return {
+            "sub_done": int(ctx.get("sub_done") or 0),
+            "sub_total": int(ctx.get("sub_total") or 0),
+            "sub_open": bool(ctx.get("sub_open", False)),
+            "sub_unit": str(ctx.get("sub_unit") or "sub"),
+            "gen_tokens": int(ctx.get("gen_tokens") or 0),
+            "decode_steps": int(ctx.get("decode_steps") or 0),
+            "tps": float(ctx.get("tps") or 0.0),
+        }
+
+
 def maybe_emit_resumable_keepalive(*, min_silence_s: float = 20.0) -> bool:
     """Emit an outer-total keepalive `[step-hb]` if deferred-emit work stayed silent >= `min_silence_s`.
 
-    Preserves the outer global `(done/total)` denominator (e.g. `475/760`) so long deferred-emit
-    phases (such as MultiChallenge judge batches) keep `step_timeout_s` alive without ever leaking
-    an inner sub-batch denominator (e.g. `68/285`) into `[vr-par]`.
+    Preserves the outer global `(done/total)` denominator (e.g. `475/760`) while surfacing live
+    sub-progress (`sub=...`) or live decode telemetry (`gen=... tps=...`) so long multi-round or
+    deferred-emit phases never appear frozen at `0/N`.
     """
     with _RESUMABLE_STATE_LOCK:
         if not _ACTIVE_RESUMABLE_STACK:
@@ -68,12 +155,28 @@ def maybe_emit_resumable_keepalive(*, min_silence_s: float = 20.0) -> bool:
         if total_n <= 0:
             return False
         last_hb_ref[0] = now_m
+        sub_done = int(ctx.get("sub_done") or 0)
+        sub_total = int(ctx.get("sub_total") or 0)
+        sub_open = bool(ctx.get("sub_open", False))
+        sub_unit = str(ctx.get("sub_unit") or "sub")
+        sub_explicit = bool(ctx.get("sub_explicit", False))
+        sub_t0 = float(ctx.get("sub_t0") or ctx["t0"])
+        gen_tokens = int(ctx.get("gen_tokens") or 0)
+        tps = float(ctx.get("tps") or 0.0)
     _emit_resumable_step_hb(
         str(ctx["phase"]),
         cur_done,
         total_n,
         float(ctx["t0"]),
         int(ctx["resumed"]),
+        sub_done=sub_done,
+        sub_total=sub_total,
+        sub_open=sub_open,
+        sub_unit=sub_unit,
+        sub_explicit=sub_explicit,
+        sub_t0=sub_t0,
+        gen_tokens=gen_tokens,
+        tps=tps,
     )
     return True
 
@@ -88,7 +191,22 @@ def _try_clear_cuda() -> None:
         pass
 
 
-def _emit_resumable_step_hb(phase: str, done_n: int, total_n: int, t0: float, resumed_n: int) -> None:
+def _emit_resumable_step_hb(
+    phase: str,
+    done_n: int,
+    total_n: int,
+    t0: float,
+    resumed_n: int,
+    *,
+    sub_done: int = 0,
+    sub_total: int = 0,
+    sub_open: bool = False,
+    sub_unit: str = "sub",
+    sub_explicit: bool = False,
+    sub_t0: float | None = None,
+    gen_tokens: int = 0,
+    tps: float = 0.0,
+) -> None:
     global _LAST_RESUMABLE_HB_TS
     if total_n <= 0:
         return
@@ -98,9 +216,30 @@ def _emit_resumable_step_hb(phase: str, done_n: int, total_n: int, t0: float, re
     el = max(1e-6, now - t0)
     spd = (el / new_done) if new_done > 0 else 0.0
     rem = max(0, total_n - done_n)
-    eta_m = (rem * spd) / 60.0 if spd > 0 else 0.0
+    if spd > 0.0:
+        eta_m = (rem * spd) / 60.0
+    elif sub_explicit and sub_done > 0 and sub_total > sub_done and not sub_open:
+        sub_el = max(1e-6, now - (t0 if sub_t0 is None else float(sub_t0)))
+        eta_m = (float(sub_total - sub_done) * (sub_el / float(sub_done))) / 60.0
+    else:
+        eta_m = 0.0
+    extra_parts: list[str] = []
+    show_sub = (sub_done > 0) and (done_n < total_n)
+    if float(tps) >= 1.0 and (show_sub or new_done == 0):
+        extra_parts.append(f"tps={float(tps):.0f}")
+    if int(gen_tokens) > 0 and (not show_sub) and new_done == 0 and done_n < total_n:
+        extra_parts.append(f"gen={int(gen_tokens)}")
+    if show_sub:
+        u_s = _sanitize_sub_unit(sub_unit)
+        if u_s != "sub":
+            extra_parts.append(f"sub_u={u_s}")
+        if sub_total > 0 and not sub_open:
+            extra_parts.append(f"sub={int(sub_done)}/{int(sub_total)}")
+        else:
+            extra_parts.append(f"sub={int(sub_done)}+")
+    extra_s = (" " + " ".join(extra_parts)) if extra_parts else ""
     _rl.atomic_print(
-        f"[step-hb] phase={phase} done={done_n}/{total_n} spd={spd:.2f}s/item eta={eta_m:.1f}m"
+        f"[step-hb] phase={phase} done={done_n}/{total_n} spd={spd:.2f}s/item eta={eta_m:.1f}m{extra_s}"
     )
 
 
@@ -480,6 +619,111 @@ def run_resumable_eval(
             fsync_batch_n=fsync_batch_n,
         )
 
+    _resumable_ctx: dict[str, Any] = {
+        "phase": phase,
+        "get_done": lambda: len(done_map),
+        "total": total_count,
+        "resumed": resumed_count,
+        "t0": _t_eval_start,
+        "last_hb_ref": _last_hb_emit,
+        "lock": _emit_lock,
+        "sub_explicit": False,
+        "sub_done": 0,
+        "sub_total": 0,
+        "sub_open": False,
+        "sub_unit": "sub",
+        "sub_t0": _t_eval_start,
+        "gen_tokens": 0,
+        "decode_steps": 0,
+        "tps": 0.0,
+        "auto_inner_phase": "",
+        "auto_inner_started": 0.0,
+        "auto_outer_base_done": resumed_count,
+        "auto_inner_last_done": 0,
+    }
+
+    def _snapshot_sub_locked() -> dict[str, Any]:
+        return {
+            "sub_done": int(_resumable_ctx.get("sub_done") or 0),
+            "sub_total": int(_resumable_ctx.get("sub_total") or 0),
+            "sub_open": bool(_resumable_ctx.get("sub_open", False)),
+            "sub_unit": str(_resumable_ctx.get("sub_unit") or "sub"),
+            "sub_explicit": bool(_resumable_ctx.get("sub_explicit", False)),
+            "sub_t0": float(_resumable_ctx.get("sub_t0") or _t_eval_start),
+            "gen_tokens": int(_resumable_ctx.get("gen_tokens") or 0),
+            "tps": float(_resumable_ctx.get("tps") or 0.0),
+        }
+
+    def _maybe_clear_auto_sub_locked(cur_done_val: int) -> None:
+        if _resumable_ctx.get("sub_explicit") or _resumable_ctx.get("sub_open"):
+            return
+        outer_since = max(0, cur_done_val - int(_resumable_ctx.get("auto_outer_base_done") or 0))
+        if outer_since >= int(_resumable_ctx.get("auto_inner_last_done") or 0):
+            _resumable_ctx["sub_done"] = 0
+            _resumable_ctx["sub_total"] = 0
+
+    def _set_sub_progress(
+        done: int,
+        total: int = 0,
+        *,
+        unit: str = "sub",
+        open_ended: bool = False,
+        force_hb: bool = False,
+    ) -> None:
+        now_m = time.monotonic()
+        snap: dict[str, Any] | None = None
+        cur_done = 0
+        with _emit_lock:
+            if not _resumable_ctx["sub_explicit"]:
+                _resumable_ctx["sub_t0"] = now_m
+            _resumable_ctx["sub_explicit"] = True
+            _resumable_ctx["sub_done"] = max(0, int(done))
+            _resumable_ctx["sub_total"] = max(0, int(total))
+            _resumable_ctx["sub_open"] = bool(open_ended)
+            _resumable_ctx["sub_unit"] = _sanitize_sub_unit(unit)
+            cur_done = len(done_map)
+            should_hb = total_count > 0 and (
+                force_hb or (now_m - _last_hb_emit[0]) >= 5.0
+            )
+            if should_hb:
+                _last_hb_emit[0] = now_m
+                snap = _snapshot_sub_locked()
+        if snap is not None:
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count, **snap)
+
+    def _inc_sub_progress(
+        delta: int = 1,
+        *,
+        total: int | None = None,
+        unit: str | None = None,
+        open_ended: bool | None = None,
+        force_hb: bool = False,
+    ) -> None:
+        now_m = time.monotonic()
+        snap: dict[str, Any] | None = None
+        cur_done = 0
+        with _emit_lock:
+            if not _resumable_ctx["sub_explicit"]:
+                _resumable_ctx["sub_t0"] = now_m
+                _resumable_ctx["sub_done"] = 0
+            _resumable_ctx["sub_explicit"] = True
+            _resumable_ctx["sub_done"] = max(0, int(_resumable_ctx.get("sub_done") or 0) + int(delta))
+            if total is not None:
+                _resumable_ctx["sub_total"] = max(0, int(total))
+            if unit is not None:
+                _resumable_ctx["sub_unit"] = _sanitize_sub_unit(unit)
+            if open_ended is not None:
+                _resumable_ctx["sub_open"] = bool(open_ended)
+            cur_done = len(done_map)
+            should_hb = total_count > 0 and (
+                force_hb or (now_m - _last_hb_emit[0]) >= 5.0
+            )
+            if should_hb:
+                _last_hb_emit[0] = now_m
+                snap = _snapshot_sub_locked()
+        if snap is not None:
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count, **snap)
+
     def _emit_batch(records: Sequence[dict[str, Any]]) -> None:
         if not records:
             return
@@ -493,10 +737,12 @@ def run_resumable_eval(
                 partial_sess.append_batch([r for _, r in validated])
             else:
                 append_partial_records(target_json_path, [r for _, r in validated], config_sig=config_sig, fsync=True)
+        snap: dict[str, Any] | None = None
         with _emit_lock:
             for k, r in validated:
                 done_map[k] = r
             cur_done = len(done_map)
+            _maybe_clear_auto_sub_locked(cur_done)
             now_m = time.monotonic()
             should_hb = total_count > 0 and (
                 cur_done == total_count
@@ -505,8 +751,9 @@ def run_resumable_eval(
             )
             if should_hb:
                 _last_hb_emit[0] = now_m
-        if should_hb:
-            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
+                snap = _snapshot_sub_locked()
+        if snap is not None:
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count, **snap)
 
     def _emit_record(rec: dict[str, Any]) -> None:
         if id_field not in rec:
@@ -518,9 +765,11 @@ def run_resumable_eval(
                 partial_sess.append(rec_copy)
             else:
                 append_partial_records(target_json_path, [rec_copy], config_sig=config_sig, fsync=True)
+        snap: dict[str, Any] | None = None
         with _emit_lock:
             done_map[k] = rec_copy
             cur_done = len(done_map)
+            _maybe_clear_auto_sub_locked(cur_done)
             now_m = time.monotonic()
             should_hb = total_count > 0 and (
                 cur_done == total_count
@@ -529,12 +778,15 @@ def run_resumable_eval(
             )
             if should_hb:
                 _last_hb_emit[0] = now_m
-        if should_hb:
-            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count)
+                snap = _snapshot_sub_locked()
+        if snap is not None:
+            _emit_resumable_step_hb(phase, cur_done, total_count, _t_eval_start, resumed_count, **snap)
 
-    # Expose batch emit helper & resumed done_map snapshot on callback without altering 2-arg `run_fn` signature
+    # Expose batch emit, sub-progress & resumed snapshot helpers without altering 2-arg `run_fn` signature
     _emit_record.emit_batch = _emit_batch  # type: ignore[attr-defined]
     _emit_record.resumed_records = dict(done_map)  # type: ignore[attr-defined]
+    _emit_record.set_sub_progress = _set_sub_progress  # type: ignore[attr-defined]
+    _emit_record.inc_sub_progress = _inc_sub_progress  # type: ignore[attr-defined]
 
     hb: PartialHeartbeatThread | None = None
     if partial_heartbeat and item_resume and pending_items:
@@ -547,15 +799,6 @@ def run_resumable_eval(
         hb.start()
 
     global _ACTIVE_RESUMABLE_DEPTH
-    _resumable_ctx = {
-        "phase": phase,
-        "get_done": lambda: len(done_map),
-        "total": total_count,
-        "resumed": resumed_count,
-        "t0": _t_eval_start,
-        "last_hb_ref": _last_hb_emit,
-        "lock": _emit_lock,
-    }
     with _RESUMABLE_STATE_LOCK:
         _ACTIVE_RESUMABLE_DEPTH += 1
         _ACTIVE_RESUMABLE_STACK.append(_resumable_ctx)

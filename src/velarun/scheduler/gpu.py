@@ -626,6 +626,12 @@ class EvalBatchController:
         self.last_phase: str = ""
         self.last_spd_s: float | None = None
         self.last_tokens_per_sec: float = 0.0
+        self.gen_tokens: int = 0
+        self.decode_steps: int = 0
+        self.sub_done: int = 0
+        self.sub_total: int = 0
+        self.sub_open: bool = False
+        self.sub_unit: str = ""
         self.last_change_ts: float = time.time()
         self.peak_live_bs: int = 0
         self.live_bs_reported: bool = False
@@ -718,6 +724,12 @@ class EvalBatchController:
             self.bs_spd_samples.clear()
             self.bs_tps_samples.clear()
             self.last_tokens_per_sec = 0.0
+            self.gen_tokens = 0
+            self.decode_steps = 0
+            self.sub_done = 0
+            self.sub_total = 0
+            self.sub_open = False
+            self.sub_unit = ""
             self.phase_solo_ooms = 0
             self.peak_live_bs = 0
             self.live_bs_reported = False
@@ -889,10 +901,21 @@ class EvalBatchController:
             if wp_cnt > self.watermark_pauses:
                 self.watermark_pauses = wp_cnt
 
-            # Schema v2 telemetry: tokens/sec & allocator/DXGI spill counters
+            # Schema v2 telemetry: tokens/sec, decode progress, sub-progress & allocator/DXGI spill counters
             tps_val = float(parsed.get("tokens_per_sec") or 0.0)
             if tps_val > 0.0:
                 self.last_tokens_per_sec = tps_val
+            gen_t = int(parsed.get("gen_tokens") or 0)
+            if gen_t > 0:
+                self.gen_tokens = max(self.gen_tokens, gen_t)
+            dec_s = int(parsed.get("decode_steps") or 0)
+            if dec_s > 0:
+                self.decode_steps = max(self.decode_steps, dec_s)
+            if "sub_done" in raw_ack or int(parsed.get("sub_done") or 0) > 0:
+                self.sub_done = int(parsed.get("sub_done") or 0)
+                self.sub_total = int(parsed.get("sub_total") or 0)
+                self.sub_open = bool(parsed.get("sub_open", False))
+                self.sub_unit = str(parsed.get("sub_unit") or "")
             tr_gb = float(parsed.get("torch_reserved_gb") or 0.0)
             ta_gb = float(parsed.get("torch_allocated_gb") or 0.0)
             dx_nl = float(parsed.get("dxgi_nonlocal_gb") or 0.0)

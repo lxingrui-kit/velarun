@@ -362,6 +362,12 @@ class EvalBatchClient:
         self._last_token_budget_pauses: int = 0
         self._last_watermark_pauses: int = 0
         self._last_tokens_per_sec: float = 0.0
+        self._last_gen_tokens: int = 0
+        self._last_decode_steps: int = 0
+        self._sub_done: int = 0
+        self._sub_total: int = 0
+        self._sub_open: bool = False
+        self._sub_unit: str = ""
         self._last_phase_prompt_len: int = 0
         self._last_cap: int = 0
         self._last_oom_was_capped: bool = False
@@ -443,6 +449,12 @@ class EvalBatchClient:
             token_budget_pauses=int(getattr(self, "_last_token_budget_pauses", 0)),
             watermark_pauses=int(getattr(self, "_last_watermark_pauses", 0)),
             tokens_per_sec=float(getattr(self, "_last_tokens_per_sec", 0.0)),
+            gen_tokens=int(getattr(self, "_last_gen_tokens", 0)),
+            decode_steps=int(getattr(self, "_last_decode_steps", 0)),
+            sub_done=int(getattr(self, "_sub_done", 0)),
+            sub_total=int(getattr(self, "_sub_total", 0)),
+            sub_open=bool(getattr(self, "_sub_open", False)),
+            sub_unit=str(getattr(self, "_sub_unit", "")),
             torch_reserved_gb=torch_res_gb,
             torch_allocated_gb=torch_alloc_gb,
             dxgi_nonlocal_gb=dxgi_nl_gb,
@@ -536,6 +548,12 @@ class EvalBatchClient:
         self._spiral_alerted_bs = None
         self._min_bs_retried_keys.clear()
         self._last_phase_prompt_len = 0
+        self._last_gen_tokens = 0
+        self._last_decode_steps = 0
+        self._sub_done = 0
+        self._sub_total = 0
+        self._sub_open = False
+        self._sub_unit = ""
         self._last_prog_hb_mono = 0.0
         self._last_prog_hb_phase = ""
         restored_bs = max(self.min_batch_size, int(self.initial_batch_size))
@@ -562,6 +580,8 @@ class EvalBatchClient:
         watermark_pauses: int = 0,
         prompt_len_hint: int = 0,
         tokens_per_sec: float = 0.0,
+        gen_tokens: int = 0,
+        decode_steps: int = 0,
         fixed_pool: bool | None = None,
         force: bool = False,
     ) -> int:
@@ -589,12 +609,16 @@ class EvalBatchClient:
         wp_i = max(0, int(watermark_pauses or 0))
         new_plen = max(0, int(prompt_len_hint or 0))
         tps_f = max(0.0, float(tokens_per_sec or 0.0))
+        gen_i = max(0, int(gen_tokens or 0))
+        dstep_i = max(0, int(decode_steps or 0))
         prev_live = int(getattr(self, "_last_live_bs", 0))
         prev_rem = int(getattr(self, "_last_remaining_items", 0))
         prev_tok = int(getattr(self, "_last_active_tokens", 0))
         prev_tp = int(getattr(self, "_last_token_budget_pauses", 0))
         prev_wp = int(getattr(self, "_last_watermark_pauses", 0))
         prev_plen = int(getattr(self, "_last_phase_prompt_len", 0))
+        prev_gen = int(getattr(self, "_last_gen_tokens", 0))
+        prev_dstep = int(getattr(self, "_last_decode_steps", 0))
         changed = False
         seq_adv = False
         phase_unlocked = False
@@ -605,10 +629,18 @@ class EvalBatchClient:
             prev_tok = 0
             prev_tp = 0
             prev_wp = 0
+            prev_gen = 0
+            prev_dstep = 0
             self._live_bs_reported = False
             self._last_acked_step = -1
             self._acked_step1 = False
             self._last_tokens_per_sec = 0.0
+            self._last_gen_tokens = 0
+            self._last_decode_steps = 0
+            self._sub_done = 0
+            self._sub_total = 0
+            self._sub_open = False
+            self._sub_unit = ""
         elif step_i < int(getattr(self, "_last_acked_step", -1)):
             # Same-phase wave restart (step counter reset back to 0..k)
             self._last_acked_step = -1
@@ -622,6 +654,10 @@ class EvalBatchClient:
         self._last_watermark_pauses = max(prev_wp, wp_i)
         if tps_f > 0.0:
             self._last_tokens_per_sec = tps_f
+        if gen_i > 0:
+            self._last_gen_tokens = max(prev_gen, gen_i)
+        if dstep_i > 0:
+            self._last_decode_steps = max(prev_dstep, dstep_i)
         fp_changed = False
         if fixed_pool is not None:
             new_fp = bool(fixed_pool)
@@ -638,6 +674,8 @@ class EvalBatchClient:
         low_prio_demand = (
             (self._last_remaining_items != prev_rem)
             or (self._last_active_tokens != prev_tok)
+            or (self._last_gen_tokens > prev_gen)
+            or (self._last_decode_steps > prev_dstep)
             or (step_i > int(getattr(self, "_last_acked_step", -1)))
         )
         if phase_s:
@@ -795,22 +833,72 @@ class EvalBatchClient:
         elapsed_s: float = 0.0,
         force: bool = False,
         min_interval_s: float = 5.0,
+        dynamic_total: bool = False,
+        gen_tokens: int = 0,
+        decode_steps: int = 0,
+        tokens_per_sec: float = 0.0,
+        sub_unit: str = "",
     ) -> bool:
         """Single-authority VelaRun heartbeat handler invoked by inference engines (e.g. Celeris).
 
         - When an outer `run_resumable_eval` session is active, that outer session owns `[step-hb]`
-          exclusively (with global resumed+pending totals); we suppress inner sub-batch heartbeats
-          and only trigger an outer-total keepalive if deferred-emit work stayed silent >= 20s.
+          exclusively (with global resumed+pending totals); inner sub-progress (multi-round
+          `on_finish_next` waves, deferred-emit sub-batches, and live decode `gen_tokens`/`tps`)
+          is relayed into BOTH `run_resumable_eval` AND `ack.json` so `[vr-par]` never looks
+          frozen at `(0/N)`, while outer-total keepalive `[step-hb]` fires after >= 20s silence.
         - Otherwise (non-resumable VelaRun + Celeris worker), emits the standardized `[step-hb]`
-          directly with current `bs=` (throttled to `min_interval_s` unless `force=True`).
+          directly with current `bs=` (and `gen=`/`tps=` when `new_done == 0`), throttled to
+          `min_interval_s` unless `force=True`.
         """
         total_i = int(total or 0)
         if total_i <= 0:
             return False
+        done_i = max(0, int(done or 0))
+        init_i = max(0, int(initial_done or 0))
+        gen_i = max(0, int(gen_tokens or 0))
+        dstep_i = max(0, int(decode_steps or 0))
+        tps_f = max(0.0, float(tokens_per_sec or 0.0))
+        if gen_i > 0:
+            self._last_gen_tokens = max(self._last_gen_tokens, gen_i)
+        if dstep_i > 0:
+            self._last_decode_steps = max(self._last_decode_steps, dstep_i)
+        if tps_f > 0.0:
+            self._last_tokens_per_sec = tps_f
+
         eval_mod = sys.modules.get("velarun.pipeline.eval_runner")
         if eval_mod is not None:
             is_act_fn = getattr(eval_mod, "is_resumable_eval_active", None)
             if callable(is_act_fn) and bool(is_act_fn()):
+                upd_fn = getattr(eval_mod, "update_resumable_sub_progress", None)
+                if callable(upd_fn):
+                    try:
+                        sub_snap = upd_fn(
+                            inner_phase=str(phase or self.last_phase or ""),
+                            inner_done=done_i,
+                            inner_total=total_i,
+                            inner_initial=init_i,
+                            dynamic_total=bool(dynamic_total),
+                            sub_unit=str(sub_unit or ""),
+                            gen_tokens=self._last_gen_tokens,
+                            decode_steps=self._last_decode_steps,
+                            tokens_per_sec=self._last_tokens_per_sec,
+                        )
+                        if isinstance(sub_snap, dict):
+                            prev_sub = (self._sub_done, self._sub_total, self._sub_open, self._sub_unit)
+                            self._sub_done = int(sub_snap.get("sub_done") or 0)
+                            self._sub_total = int(sub_snap.get("sub_total") or 0)
+                            self._sub_open = bool(sub_snap.get("sub_open", False))
+                            self._sub_unit = str(sub_snap.get("sub_unit") or "")
+                            new_sub = (self._sub_done, self._sub_total, self._sub_open, self._sub_unit)
+                            if self.ack_path and (
+                                new_sub != prev_sub
+                                or (time.monotonic() - float(self._last_ack_mono)) >= float(self._ack_throttle_s)
+                            ):
+                                self._acked_initial = True
+                                eff_step = max(done_i, max(0, int(getattr(self, "_last_acked_step", 0))))
+                                self._write_ack(eff_step, phase=str(phase or self.last_phase or ""))
+                    except Exception:
+                        pass
                 ka_fn = getattr(eval_mod, "maybe_emit_resumable_keepalive", None)
                 if callable(ka_fn):
                     try:
@@ -827,15 +915,20 @@ class EvalBatchClient:
         self._last_prog_hb_mono = now_m
         self._last_prog_hb_phase = phase_s
 
-        done_i = max(0, int(done or 0))
-        new_done = max(0, done_i - max(0, int(initial_done or 0)))
+        new_done = max(0, done_i - init_i)
         el = max(1e-6, float(elapsed_s or 0.0))
         spd = (el / float(new_done)) if new_done > 0 else 0.0
         rem = max(0, total_i - done_i)
         eta_m = (float(rem) * spd) / 60.0 if spd > 0.0 else 0.0
         eff_bs = int(cur_bs or 0) if int(cur_bs or 0) > 0 else int(self.batch_size or 0)
         bs_part = f" bs={eff_bs}" if eff_bs > 0 else ""
-        line = f"[step-hb] phase={phase_s} done={done_i}/{total_i} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}"
+        extra_bits: list[str] = []
+        if self._last_tokens_per_sec >= 1.0 and (new_done == 0 or dynamic_total):
+            extra_bits.append(f"tps={self._last_tokens_per_sec:.0f}")
+        if self._last_gen_tokens > 0 and new_done == 0:
+            extra_bits.append(f"gen={self._last_gen_tokens}")
+        extra_s = (" " + " ".join(extra_bits)) if extra_bits else ""
+        line = f"[step-hb] phase={phase_s} done={done_i}/{total_i} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}{extra_s}"
         try:
             from velarun.logging import runlog as _rl
 

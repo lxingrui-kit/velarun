@@ -820,20 +820,45 @@ def run_batch(
         def _on_hb(jname: str, hb: dict) -> None:
             new_phase = str(hb.get("phase") or "")
             cur_rec = monitor.active_jobs().get(jname) or {}
+            now_m = time.monotonic()
             fields: dict[str, Any] = {
                 "cur_bs": hb.get("bs") or (ctrl.cur_bs if ctrl else None),
             }
             if hb.get("done") is not None and hb.get("total"):
-                fields["done"] = hb.get("done")
-                fields["total"] = hb.get("total")
+                new_done = int(hb.get("done"))
+                old_done = cur_rec.get("done")
+                fields["done"] = new_done
+                fields["total"] = int(hb.get("total"))
                 fields["done_phase"] = new_phase
+                if old_done is None or new_done != int(old_done):
+                    fields["done_changed_at"] = now_m
+            if hb.get("sub_done") is not None:
+                fields["sub_done"] = int(hb.get("sub_done") or 0)
+                fields["sub_total"] = int(hb.get("sub_total") or 0)
+                fields["sub_open"] = bool(hb.get("sub_open", False))
+                if hb.get("sub_unit"):
+                    fields["sub_unit"] = str(hb.get("sub_unit"))
+                fields["sub_source"] = "hb"
+            elif (
+                hb.get("done") is not None
+                and cur_rec.get("done") is not None
+                and int(hb.get("done")) > int(cur_rec.get("done"))
+                and str(cur_rec.get("sub_source") or "") == "hb"
+            ):
+                fields["sub_done"] = 0
+                fields["sub_total"] = 0
+                fields["sub_open"] = False
+            if hb.get("gen_tokens") is not None:
+                fields["gen_tokens"] = max(int(cur_rec.get("gen_tokens") or 0), int(hb.get("gen_tokens") or 0))
+            if hb.get("tps") is not None and float(hb.get("tps") or 0.0) > 0.0:
+                fields["tps"] = float(hb.get("tps"))
             # Preserve live sub-phase from EvalBatchClient ack when active (prevents outer
             # run_resumable_eval phase name from fighting inner step phase timers).
             ack_phase = str(ctrl.last_phase or "") if ctrl else ""
             if new_phase and (not ack_phase or new_phase == ack_phase):
                 fields["phase"] = new_phase
                 if new_phase != str(cur_rec.get("phase") or ""):
-                    fields["phase_started"] = time.monotonic()
+                    fields["phase_started"] = now_m
             monitor.update_job(jname, **fields)
 
         def _on_graph_mode(jname: str, mode: str) -> None:
@@ -1381,21 +1406,46 @@ def run_batch(
                     )
                     if new_bs is not None:
                         st["hot_upshifts"] += 1
-                    # Always display the worker-confirmed batch size & active phase (from ack / heartbeat),
-                    # resetting stale (done/total) immediately when the worker transitions to a new phase.
+                    # Always display the worker-confirmed batch size, active phase, and live sub/decode
+                    # telemetry (from ack / heartbeat), resetting stale progress on phase transitions.
+                    cur_rec = monitor.active_jobs().get(meta["name"]) or {}
                     upd_fields: dict[str, Any] = {}
                     if ctrl.cur_bs > 0:
                         upd_fields["cur_bs"] = ctrl.cur_bs
+                    phase_switched = False
                     if ctrl.last_phase:
-                        cur_rec = monitor.active_jobs().get(meta["name"]) or {}
                         old_phase = str(cur_rec.get("phase") or "")
                         if ctrl.last_phase != old_phase:
+                            phase_switched = True
                             upd_fields["phase"] = ctrl.last_phase
                             upd_fields["phase_started"] = time.monotonic()
+                            upd_fields["gen_tokens"] = 0
+                            upd_fields["decode_steps"] = 0
+                            upd_fields["tps"] = 0.0
+                            upd_fields["sub_done"] = 0
+                            upd_fields["sub_total"] = 0
+                            upd_fields["sub_open"] = False
+                            upd_fields["sub_unit"] = ""
                             # Only clear (done/total) if it belonged to the old sub-phase (keep outer global progress!)
                             if old_phase and str(cur_rec.get("done_phase") or "") == old_phase:
                                 upd_fields["done"] = None
                                 upd_fields["total"] = None
+                    if ctrl.gen_tokens > 0:
+                        upd_fields["gen_tokens"] = int(ctrl.gen_tokens)
+                    if ctrl.decode_steps > 0:
+                        upd_fields["decode_steps"] = int(ctrl.decode_steps)
+                    if ctrl.last_tokens_per_sec > 0.0:
+                        upd_fields["tps"] = float(ctrl.last_tokens_per_sec)
+                    if ctrl.sub_done > 0:
+                        upd_fields["sub_done"] = int(ctrl.sub_done)
+                        upd_fields["sub_total"] = int(ctrl.sub_total)
+                        upd_fields["sub_open"] = bool(ctrl.sub_open)
+                        upd_fields["sub_unit"] = str(ctrl.sub_unit or "sub")
+                        upd_fields["sub_source"] = "ack"
+                    elif (not phase_switched) and str(cur_rec.get("sub_source") or "") == "ack" and int(cur_rec.get("sub_done") or 0) > 0:
+                        upd_fields["sub_done"] = 0
+                        upd_fields["sub_total"] = 0
+                        upd_fields["sub_open"] = False
                     if upd_fields:
                         monitor.update_job(meta["name"], **upd_fields)
 

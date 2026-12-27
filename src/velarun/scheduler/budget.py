@@ -96,6 +96,10 @@ def effective_job_timeout_s(
 
 
 _ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_STEP_HB_SUB_RE = re.compile(r"\bsub=(?P<sd>\d+)(?:/(?P<st>\d+))?(?P<sopen>\+)?(?:\s|$)")
+_STEP_HB_SUB_UNIT_RE = re.compile(r"\bsub_u=(?P<su>[A-Za-z0-9_-]+)")
+_STEP_HB_GEN_RE = re.compile(r"\bgen=(?P<gen>\d+)")
+_STEP_HB_TPS_RE = re.compile(r"\btps=(?P<tps>[0-9.]+)")
 
 
 def parse_step_hb(line: str) -> dict | None:
@@ -118,6 +122,20 @@ def parse_step_hb(line: str) -> dict | None:
         out["eta_s"] = float(m.group("eta")) * mult
     if m.group("bs") is not None:
         out["bs"] = int(m.group("bs"))
+    m_sub = _STEP_HB_SUB_RE.search(clean)
+    if m_sub:
+        out["sub_done"] = int(m_sub.group("sd"))
+        out["sub_total"] = int(m_sub.group("st")) if m_sub.group("st") is not None else 0
+        out["sub_open"] = bool(m_sub.group("sopen")) or (m_sub.group("st") is None)
+    m_su = _STEP_HB_SUB_UNIT_RE.search(clean)
+    if m_su:
+        out["sub_unit"] = m_su.group("su")
+    m_gen = _STEP_HB_GEN_RE.search(clean)
+    if m_gen:
+        out["gen_tokens"] = int(m_gen.group("gen"))
+    m_tps = _STEP_HB_TPS_RE.search(clean)
+    if m_tps:
+        out["tps"] = float(m_tps.group("tps"))
     return out
 
 

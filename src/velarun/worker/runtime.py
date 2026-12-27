@@ -27,6 +27,12 @@ def emit_eval_heartbeat(
     resumed: int = 0,
     bs: int | None = None,
     min_total: int = 8,
+    sub_done: int | None = None,
+    sub_total: int | None = None,
+    sub_open: bool = False,
+    sub_unit: str = "",
+    gen_tokens: int | None = None,
+    tokens_per_sec: float | None = None,
 ) -> None:
     """Emit a standardized `[step-hb]` line parsed by the scheduler & profiler."""
     from velarun.worker.batch_client import verify_scheduler_handshake
@@ -36,14 +42,33 @@ def emit_eval_heartbeat(
         return
     dt = max(1e-3, time.time() - float(t0))
     worked = max(0, int(done) - max(0, int(resumed)))
+    sub_d = max(0, int(sub_done)) if sub_done is not None else 0
+    sub_t = max(0, int(sub_total)) if sub_total is not None else 0
     if worked <= 0:
         spd = 0.0
-        eta_m = 0.0
+        if sub_d > 0 and sub_t > sub_d and not sub_open:
+            eta_m = max(0.0, float(sub_t - sub_d) * (dt / float(sub_d)) / 60.0)
+        else:
+            eta_m = 0.0
     else:
         spd = dt / float(worked)
         eta_m = max(0.0, float(total - done) * spd / 60.0)
     bs_part = f" bs={int(bs)}" if (bs is not None and int(bs) > 0) else ""
-    line = f"[step-hb] phase={phase} done={done}/{total} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}"
+    extra_parts: list[str] = []
+    if tokens_per_sec is not None and float(tokens_per_sec) >= 1.0:
+        extra_parts.append(f"tps={float(tokens_per_sec):.0f}")
+    if gen_tokens is not None and int(gen_tokens) > 0 and sub_d <= 0 and worked <= 0:
+        extra_parts.append(f"gen={int(gen_tokens)}")
+    if sub_d > 0:
+        u_clean = "".join(ch for ch in str(sub_unit or "").strip() if ch.isalnum() or ch in ("_", "-"))
+        if u_clean and u_clean != "sub":
+            extra_parts.append(f"sub_u={u_clean}")
+        if sub_t > 0 and not sub_open:
+            extra_parts.append(f"sub={sub_d}/{sub_t}")
+        else:
+            extra_parts.append(f"sub={sub_d}+")
+    extra_s = (" " + " ".join(extra_parts)) if extra_parts else ""
+    line = f"[step-hb] phase={phase} done={done}/{total} spd={spd:.2f}s/item eta={eta_m:.1f}m{bs_part}{extra_s}"
     try:
         from velarun.logging.term import format_step_heartbeat
 

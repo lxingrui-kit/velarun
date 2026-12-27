@@ -50,6 +50,12 @@ class EvalAckMsg(TypedDict, total=False):
     token_budget_pauses: int
     watermark_pauses: int
     tokens_per_sec: float
+    gen_tokens: int
+    decode_steps: int
+    sub_done: int
+    sub_total: int
+    sub_open: bool
+    sub_unit: str
     torch_reserved_gb: float
     torch_allocated_gb: float
     dxgi_nonlocal_gb: float
@@ -148,6 +154,12 @@ def build_ack_msg(
     token_budget_pauses: int = 0,
     watermark_pauses: int = 0,
     tokens_per_sec: float = 0.0,
+    gen_tokens: int = 0,
+    decode_steps: int = 0,
+    sub_done: int = 0,
+    sub_total: int = 0,
+    sub_open: bool = False,
+    sub_unit: str = "",
     torch_reserved_gb: float = 0.0,
     torch_allocated_gb: float = 0.0,
     dxgi_nonlocal_gb: float = 0.0,
@@ -180,6 +192,12 @@ def build_ack_msg(
         "token_budget_pauses": int(token_budget_pauses),
         "watermark_pauses": int(watermark_pauses),
         "tokens_per_sec": round(max(0.0, float(tokens_per_sec or 0.0)), 3),
+        "gen_tokens": max(0, int(gen_tokens or 0)),
+        "decode_steps": max(0, int(decode_steps or 0)),
+        "sub_done": max(0, int(sub_done or 0)),
+        "sub_total": max(0, int(sub_total or 0)),
+        "sub_open": bool(sub_open),
+        "sub_unit": str(sub_unit or ""),
         "torch_reserved_gb": round(max(0.0, float(torch_reserved_gb or 0.0)), 3),
         "torch_allocated_gb": round(max(0.0, float(torch_allocated_gb or 0.0)), 3),
         "dxgi_nonlocal_gb": round(max(0.0, float(dxgi_nonlocal_gb or 0.0)), 4),
@@ -220,6 +238,12 @@ def parse_ack_msg(doc: Any) -> EvalAckMsg | None:
         "token_budget_pauses": _as_int(doc.get("token_budget_pauses"), 0),
         "watermark_pauses": _as_int(doc.get("watermark_pauses"), 0),
         "tokens_per_sec": max(0.0, _as_float(doc.get("tokens_per_sec"), 0.0)),
+        "gen_tokens": max(0, _as_int(doc.get("gen_tokens"), 0)),
+        "decode_steps": max(0, _as_int(doc.get("decode_steps"), 0)),
+        "sub_done": max(0, _as_int(doc.get("sub_done"), 0)),
+        "sub_total": max(0, _as_int(doc.get("sub_total"), 0)),
+        "sub_open": bool(doc.get("sub_open", False)),
+        "sub_unit": str(doc.get("sub_unit") or ""),
         "torch_reserved_gb": max(0.0, _as_float(doc.get("torch_reserved_gb"), 0.0)),
         "torch_allocated_gb": max(0.0, _as_float(doc.get("torch_allocated_gb"), 0.0)),
         "dxgi_nonlocal_gb": max(0.0, _as_float(doc.get("dxgi_nonlocal_gb"), 0.0)),
