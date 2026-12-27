@@ -15,6 +15,20 @@ from velarun.pipeline.eval_runner import (
     run_celeris_resumable_eval,
     run_resumable_eval,
 )
+from velarun.pipeline.experiment import (
+    ArmExperimentRunner,
+    ArmRunContext,
+    ArmSpec,
+    ArmSummary,
+    EvalItem,
+    ExperimentReport,
+    GradeResult,
+    PairedComparison,
+    render_experiment_verdict_md,
+    round_half_even,
+    sanitize_json,
+    summarize_experiment_records,
+)
 from velarun.pipeline.gates import Gate, Versus, clause_holds, evaluate_gates, parse_clause
 from velarun.pipeline.isolated_runner import (
     IsolatedChainSummary,
@@ -49,16 +63,24 @@ from velarun.pipeline.resumable import ResumableLog
 from velarun.pipeline.stage import Stage
 
 __all__ = [
+    "ArmExperimentRunner",
+    "ArmRunContext",
+    "ArmSpec",
+    "ArmSummary",
     "AssetHandle",
     "AssetSpec",
     "AsyncAssetPool",
     "AsyncStagePrefetcher",
+    "EvalItem",
+    "ExperimentReport",
     "Gate",
+    "GradeResult",
     "IsolatedChainSummary",
     "IsolatedGroupResult",
     "IsolatedModelGroupRunner",
     "IsolatedTaskSpec",
     "PARTIAL_EXT",
+    "PairedComparison",
     "PartialAppendSession",
     "PartialHeartbeatThread",
     "Pipeline",
@@ -88,7 +110,11 @@ __all__ = [
     "parse_clause",
     "partial_path_for",
     "prewarm_safetensors_pagecache",
+    "render_experiment_verdict_md",
     "reset_managed_engine",
+    "round_half_even",
     "run_celeris_resumable_eval",
     "run_resumable_eval",
+    "sanitize_json",
+    "summarize_experiment_records",
 ]

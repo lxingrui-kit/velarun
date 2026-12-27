@@ -37,6 +37,14 @@ from velarun.worker.runtime import (
     emit_eval_heartbeat,
     publish_artifact,
 )
+from velarun.worker.sandbox import (
+    ByteBudgetCache,
+    ScopedHookGroup,
+    ScopedPatchGroup,
+    estimate_object_nbytes,
+    scoped_hooks,
+    scoped_patch,
+)
 from velarun.worker.stats import exact_mcnemar_two_sided, paired_record_stats, wilson_ci
 from velarun.worker.torch_guard import (
     FLASH_ATTN_EXIT_CODE,
@@ -64,6 +72,7 @@ from velarun.worker.torch_guard import (
 
 __all__ = [
     "ArmNoGoMonitor",
+    "ByteBudgetCache",
     "DEADLINE_EXIT_CODE",
     "DeltaPpGate",
     "EVAL_BS_ACK_ENV",
@@ -78,6 +87,8 @@ __all__ = [
     "SCHED_HANDSHAKE_ENV",
     "SCHED_PID_ENV",
     "SCHED_TOKEN_ENV",
+    "ScopedHookGroup",
+    "ScopedPatchGroup",
     "VALID_NOGO_SCOPES",
     "EvalBatchClient",
     "EvalBatchWorker",
@@ -92,6 +103,7 @@ __all__ = [
     "clear_cuda",
     "collect_eos_ids",
     "emit_eval_heartbeat",
+    "estimate_object_nbytes",
     "exact_mcnemar_two_sided",
     "flash_attn_guard",
     "is_cuda_oom",
@@ -114,6 +126,8 @@ __all__ = [
     "replace_with_retry",
     "reset_sdpa_guard_state",
     "resolve_auto_batch_size",
+    "scoped_hooks",
+    "scoped_patch",
     "signal_nogo",
     "strip_think_block",
     "sync_ms",

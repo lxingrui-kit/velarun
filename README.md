@@ -2,7 +2,7 @@
 
 > **Zero-dependency single-node (single- & multi-GPU) cloud GPU orchestration, persistent resident execution, live dynamic batching, item-level resumable eval, zero-touch profiling, anti-bypass linting, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+.**
 >
-> **Version**: `0.4.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
+> **Version**: `0.5.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
 
 ---
 
@@ -18,6 +18,7 @@
   - **L1 Process-Per-Model-Group Isolation (`velarun.pipeline.isolated_runner` / `IsolatedModelGroupRunner`)**: Zero-CUDA parent orchestrator owns `AsyncAssetPool` (model downloads + `posix_fadvise` OS Page Cache prewarm + post-group disk pruning) and spawns one fresh OS subprocess per `model_id` group. Cross-model switches get 100% OS-level VRAM/RAM/CUDA/heap reclamation while same-model tasks keep `0.0s` hot-switching; tainted (`rc=88`) or RAM-pressured (`rc=89`) children respawn cleanly for remaining pending tasks with zero-progress loop guards.
   - **L2 Same-Model Zero-Trust Sandbox (`velarun.pipeline.isolation` / `TaskSandbox` & `TaskIsolationPolicy`)**: Mechanical post-task boundary audit inside `ResidentChainRunner` strips leaked PyTorch hooks, restores un-sanctioned `mod.forward` and recurrent kernel monkeypatches (preserving Celeris-sanctioned fused/graph-safe wrappers), restores PyTorch global flags & `os.environ` deltas, manages canonical `ctx.engine` & auto-wiped `ctx.task_scratch`, resets `hybrid_prefix_cache` without destroying fixed VRAM pools/CUDA Graphs, runs `trim_host_heap()`, and checks residual VRAM/RSS/`avail_ram`/sticky CUDA errors — triggering clean in-process reload or `TaintedWorkerExit(rc=88)`.
   - **L3 OS Allocator Hygiene & Live Host-RAM Watchdog**: Automatic POSIX `MALLOC_ARENA_MAX=2` + `MALLOC_MMAP_THRESHOLD_=524288` (prevents Linux glibc 32 MiB threshold ratcheting from pinning multi-GB CPU tensor caches), `trim_host_heap()` (`malloc_trim(0)`), cross-platform `process_rss_gb()` / `pid_rss_gb()`, live `[ALERT][HOST_RAM_LOW]` / `[ALERT][HOST_RAM_GROWTH]` / `[ALERT][HOST_RAM_RECYCLE]`, and post-warmup live RAM re-checks in `_CpuDoubleBuffer`.
+  - **L4 User-Code Zero-Trust Primitives & Declarative Typed Experiments (`velarun.worker.sandbox`, `velarun.pipeline.experiment`)**: Zero-coupling, backend-agnostic RAII primitives (`scoped_patch` using `delattr` to eliminate bound-method reference cycles, `ScopedPatchGroup`, `ScopedHookGroup`/`scoped_hooks`, hard byte-capped `ByteBudgetCache` with automatic `trim_host_heap()`) plus `ArmExperimentRunner` (`EvalItem`, `ArmSpec`, strongly-typed `GradeResult` killing dict-key typos, exact FP64 `round_half_even`, paired McNemar / Wilson CI tables, and atomic Markdown Verdict generation).
 - **Persistent Resident Chain Runner (`velarun.pipeline.resident` / `ResidentChainRunner`)**:
   - Runs multi-model / multi-suite evaluation chains inside a **single long-lived GPU worker process**: ~`0.0s` hot switching across consecutive same-model tasks (preserving live weights, tokenizer, `extras`, and compiled/fused engine state).
   - **Resume-Aware RAII Async Prefetch & `smallest_first` Ordering**: skips downloading models whose tasks are already finished on resume, overlaps next-model downloads/dataset prep with active GPU compute (`AsyncStagePrefetcher` / `AsyncAssetPool`), and supports `defer_next_model_until_loaded=True`.
@@ -48,10 +49,10 @@ Zero mandatory package dependencies (pure Python 3.10+ stdlib core):
 ```bash
 pip install git+https://github.com/lxingrui-kit/velarun.git
 # or pin the latest release tag:
-pip install git+https://github.com/lxingrui-kit/velarun.git@v0.4.0
+pip install git+https://github.com/lxingrui-kit/velarun.git@v0.5.0
 # optional extras:
-pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.4.0"
-pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.4.0"
+pip install "velarun[s3] @ git+https://github.com/lxingrui-kit/velarun.git@v0.5.0"
+pip install "velarun[preflight] @ git+https://github.com/lxingrui-kit/velarun.git@v0.5.0"
 ```
 
 ---
