@@ -17,9 +17,17 @@ ZERO coupling to `celeris` or any inference engine):
 from __future__ import annotations
 
 from collections import OrderedDict
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import gc
-from typing import Any, Callable, Generic, Iterator, Literal, TypeVar
+import os
+import shutil
+import sys
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Generic, Iterator, Literal, Sequence, TypeVar
+import warnings
+import weakref
 
 from velarun.worker.torch_guard import trim_host_heap
 
@@ -27,6 +35,20 @@ K = TypeVar("K")
 V = TypeVar("V")
 
 _MISSING = object()
+
+
+def _strict_leak_guard_enabled() -> bool:
+    return os.environ.get("VR_STRICT_LEAK_GUARD", "").strip().lower() in ("1", "true", "yes")
+
+
+def _emit_leak_warning(msg: str) -> None:
+    if _strict_leak_guard_enabled():
+        warnings.warn(f"[LEAK_GUARD] {msg}", ResourceWarning, stacklevel=3)
+    else:
+        try:
+            print(f"[velarun][LEAK_GUARD] {msg}", file=sys.stderr, flush=True)
+        except Exception:
+            pass
 
 
 def _object_has_own_attr(obj: Any, attr: str) -> tuple[bool, Any]:
@@ -121,6 +143,17 @@ class ScopedPatchGroup:
     def __exit__(self, *_exc: Any) -> None:
         self.restore_all()
 
+    def __del__(self) -> None:
+        if getattr(self, "_records", None):
+            _emit_leak_warning(
+                f"ScopedPatchGroup garbage-collected with {len(self._records)} active patch(es)! "
+                "Always use `with ScopedPatchGroup() as pg:`."
+            )
+            try:
+                self.restore_all()
+            except Exception:
+                pass
+
 
 class ScopedHookGroup:
     """RAII container managing PyTorch `register_*_hook` handles with guaranteed `.remove()`."""
@@ -180,6 +213,17 @@ class ScopedHookGroup:
 
     def __exit__(self, *_exc: Any) -> None:
         self.remove_all()
+
+    def __del__(self) -> None:
+        if getattr(self, "_handles", None):
+            _emit_leak_warning(
+                f"ScopedHookGroup garbage-collected with {len(self._handles)} active hook(s)! "
+                "Always use `with ScopedHookGroup() as hg:`."
+            )
+            try:
+                self.remove_all()
+            except Exception:
+                pass
 
 
 @contextmanager
@@ -270,15 +314,202 @@ def estimate_object_nbytes(obj: Any, *, _max_depth: int = 8) -> int:
     return int(_walk(obj, 0))
 
 
-class ByteBudgetCache(Generic[K, V]):
-    """Hard byte-capped + entry-capped RAII LRU cache preventing unbounded Host-RAM blowup.
+class ProcessMemoryGC:
+    """Process-wide automatic GC governor coordinating ALL `ByteBudgetCache` instances.
 
-    Designed as a drop-in replacement for hand-rolled `dict`/`OrderedDict` CPU tensor caches:
-      - Enforces BOTH `max_bytes` (`max_mb`) AND `max_entries` on every `put()`.
-      - Oversized single items exceeding `max_bytes` (when `reject_oversized=True`) are skipped
-        cleanly instead of blowing past the memory budget.
-      - Exiting `with ByteBudgetCache(...) as cache:` clears all entries, runs `gc.collect()`,
-        and calls `trim_host_heap()` (`malloc_trim(0)` on Linux) to return freed arenas to the OS.
+    Continuously scales its budget from live Host RAM (zero hardcoded VM tiers) so multiple
+    probe arms or modules sharing a process can never gang up to exhaust Host RAM.
+    """
+
+    def __init__(
+        self,
+        *,
+        budget_bytes: int | None = None,
+        budget_fraction: float = 0.30,
+        min_headroom_gb: float = 4.0,
+        avail_ram_probe: Callable[[], float | None] | None = None,
+        total_ram_probe: Callable[[], float] | None = None,
+    ) -> None:
+        self._lock = threading.RLock()
+        self._explicit_budget_bytes: int | None = (
+            max(0, int(budget_bytes)) if budget_bytes is not None else None
+        )
+        self._budget_fraction = max(0.05, min(0.80, float(budget_fraction)))
+        self._min_headroom_gb = max(0.5, float(min_headroom_gb))
+        self._avail_probe = avail_ram_probe
+        self._total_probe = total_ram_probe
+        self._caches: "list[weakref.ReferenceType[Any]]" = []
+        self.gc_runs: int = 0
+        self.gc_evictions: int = 0
+        self.gc_reclaimed_bytes: int = 0
+
+    def set_budget_bytes(self, budget_bytes: int | None) -> None:
+        with self._lock:
+            self._explicit_budget_bytes = (
+                max(0, int(budget_bytes)) if budget_bytes is not None else None
+            )
+
+    def _effective_limits(self) -> tuple[int, int, int]:
+        avail_gb = None
+        if self._avail_probe is not None:
+            avail_gb = self._avail_probe()
+        else:
+            try:
+                from velarun.scheduler.gpu import host_avail_ram_gb
+
+                avail_gb = host_avail_ram_gb()
+            except Exception:
+                avail_gb = None
+
+        total_gb = 0.0
+        if self._total_probe is not None:
+            total_gb = float(self._total_probe() or 0.0)
+        else:
+            try:
+                from velarun.host.detect import ram_gb
+
+                total_gb = float(ram_gb() or 0.0)
+            except Exception:
+                total_gb = 0.0
+
+        env_mb = os.environ.get("VR_CPU_CACHE_BUDGET_MB", "").strip()
+        if self._explicit_budget_bytes is not None:
+            budget = self._explicit_budget_bytes
+        elif env_mb:
+            try:
+                budget = max(64 * 1024 * 1024, int(float(env_mb) * (1024.0 ** 2)))
+            except ValueError:
+                budget = 4 * (1024 ** 3)
+        elif total_gb > 0.0:
+            budget = max(512 * 1024 * 1024, int(total_gb * (1024.0 ** 3) * self._budget_fraction))
+        else:
+            budget = 4 * (1024 ** 3)
+
+        avail_b = int(float(avail_gb) * (1024.0 ** 3)) if avail_gb is not None and avail_gb >= 0 else 0
+        headroom_b = int(max(self._min_headroom_gb, total_gb * 0.12) * (1024.0 ** 3)) if total_gb > 0 else 0
+        return int(budget), int(avail_b), int(headroom_b)
+
+    def register(self, cache_obj: Any) -> None:
+        with self._lock:
+            alive = self._prune_dead()
+            if any(o is cache_obj for o in alive):
+                return
+            self._caches.append(weakref.ref(cache_obj))
+
+    def _prune_dead(self) -> list[Any]:
+        refs: list[weakref.ReferenceType[Any]] = []
+        objs: list[Any] = []
+        for r in self._caches:
+            o = r()
+            if o is not None:
+                refs.append(r)
+                objs.append(o)
+        self._caches = refs
+        return objs
+
+    def reclaim_for(self, need_bytes: int = 0, *, exclude: Any | None = None) -> int:
+        nb = max(0, int(need_bytes))
+        reclaimed = 0
+        with self._lock:
+            budget, avail_b, headroom_b = self._effective_limits()
+            objs = self._prune_dead()
+            if not objs:
+                return 0
+            cur_used = sum(int(getattr(o, "total_bytes", 0) or 0) for o in objs)
+            over_budget = (budget > 0) and ((cur_used + nb) > budget)
+            low_ram = (
+                self._explicit_budget_bytes is None
+                and avail_b > 0
+                and headroom_b > 0
+                and (avail_b - nb) < headroom_b
+            )
+            if not (over_budget or low_ram):
+                return 0
+            need_free = 0
+            if over_budget:
+                need_free = max(need_free, (cur_used + nb) - budget)
+            if low_ram:
+                need_free = max(need_free, headroom_b - (avail_b - nb))
+
+            self.gc_runs += 1
+            while reclaimed < need_free:
+                best_o = None
+                best_ts = None
+                for o in objs:
+                    if o is exclude:
+                        continue
+                    ts = o._gc_oldest_ts()
+                    if ts is None:
+                        continue
+                    if best_ts is None or ts < best_ts:
+                        best_ts = ts
+                        best_o = o
+                if best_o is None:
+                    if exclude is not None and len(exclude) > 1:
+                        best_o = exclude
+                    else:
+                        break
+                freed = int(best_o._gc_evict_one() or 0)
+                self.gc_evictions += 1
+                reclaimed += freed
+                self.gc_reclaimed_bytes += freed
+                if freed <= 0:
+                    continue
+        if reclaimed > 0:
+            gc.collect()
+            trim_host_heap()
+        return reclaimed
+
+    def collect(self, *, clear_all: bool = False) -> dict[str, int]:
+        reclaimed = 0
+        with self._lock:
+            objs = self._prune_dead()
+            if clear_all:
+                for o in objs:
+                    reclaimed += int(getattr(o, "total_bytes", 0) or 0)
+                    o.clear(trim_heap=False)
+                self.gc_runs += 1
+                self.gc_reclaimed_bytes += reclaimed
+            else:
+                reclaimed = self.reclaim_for(0)
+        gc.collect()
+        trim_host_heap()
+        return {"reclaimed_bytes": int(reclaimed), "cached_bytes": self.total_bytes()}
+
+    def total_bytes(self) -> int:
+        with self._lock:
+            return int(sum(int(getattr(o, "total_bytes", 0) or 0) for o in self._prune_dead()))
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            budget, avail_b, headroom_b = self._effective_limits()
+            objs = self._prune_dead()
+            return {
+                "registered_caches": len(objs),
+                "cached_bytes": sum(int(getattr(o, "total_bytes", 0) or 0) for o in objs),
+                "budget_bytes": int(budget),
+                "host_avail_bytes": int(avail_b),
+                "min_headroom_bytes": int(headroom_b),
+                "gc_runs": int(self.gc_runs),
+                "gc_evictions": int(self.gc_evictions),
+                "gc_reclaimed_bytes": int(self.gc_reclaimed_bytes),
+            }
+
+
+_PROCESS_MEMORY_GC = ProcessMemoryGC()
+
+
+def get_process_memory_gc() -> ProcessMemoryGC:
+    """Return the process-wide `ProcessMemoryGC` singleton coordinating all `ByteBudgetCache`s."""
+    return _PROCESS_MEMORY_GC
+
+
+class ByteBudgetCache(Generic[K, V]):
+    """Pythonic dict-like, byte-capped RAII LRU cache backed by `ProcessMemoryGC`.
+
+    Supports both classic `.get()`/`.put()` AND standard Python dict syntax (`cache[k] = v`,
+    `v = cache[k]`, `del cache[k]`, `cache.get_many(keys)`), automatically participating in
+    process-wide cross-cache GC under Host-RAM pressure and calling `trim_host_heap()` on exit.
     """
 
     def __init__(
@@ -289,6 +520,7 @@ class ByteBudgetCache(Generic[K, V]):
         size_fn: Callable[[Any], int] | None = None,
         reject_oversized: bool = True,
         trim_on_clear: bool = True,
+        gc_governor: ProcessMemoryGC | None = None,
     ) -> None:
         if float(max_mb) <= 0.0:
             raise ValueError(f"ByteBudgetCache requires max_mb > 0, got {max_mb!r}")
@@ -297,14 +529,33 @@ class ByteBudgetCache(Generic[K, V]):
         self._size_fn = size_fn or estimate_object_nbytes
         self.reject_oversized = bool(reject_oversized)
         self.trim_on_clear = bool(trim_on_clear)
+        self._gc = gc_governor if gc_governor is not None else get_process_memory_gc()
 
         self._store: "OrderedDict[K, V]" = OrderedDict()
         self._sizes: dict[K, int] = {}
+        self._access_ts: dict[K, int] = {}
         self._total_bytes: int = 0
         self._hits: int = 0
         self._misses: int = 0
         self._evictions: int = 0
         self._rejected: int = 0
+        self._gc.register(self)
+
+    def _gc_oldest_ts(self) -> int | None:
+        if not self._store:
+            return None
+        oldest_k = next(iter(self._store))
+        return self._access_ts.get(oldest_k, 0)
+
+    def _gc_evict_one(self) -> int:
+        if not self._store:
+            return 0
+        ev_k, _ev_v = self._store.popitem(last=False)
+        ev_sz = int(self._sizes.pop(ev_k, 0))
+        self._access_ts.pop(ev_k, None)
+        self._total_bytes = max(0, self._total_bytes - ev_sz)
+        self._evictions += 1
+        return ev_sz
 
     @property
     def total_bytes(self) -> int:
@@ -322,9 +573,25 @@ class ByteBudgetCache(Generic[K, V]):
         if key in self._store:
             self._hits += 1
             self._store.move_to_end(key)
+            self._access_ts[key] = time.monotonic_ns()
             return self._store[key]
         self._misses += 1
         return default
+
+    def get_many(self, keys: Sequence[K]) -> list[V] | None:
+        """Atomically fetch all `keys` (refreshing LRU) or return `None` if ANY key was evicted."""
+        for k in keys:
+            if k not in self._store:
+                self._misses += len(keys)
+                return None
+        out: list[V] = []
+        now_ns = time.monotonic_ns()
+        for k in keys:
+            self._store.move_to_end(k)
+            self._access_ts[k] = now_ns
+            out.append(self._store[k])
+        self._hits += len(keys)
+        return out
 
     def put(self, key: K, value: V, *, nbytes: int | None = None) -> bool:
         """Insert/update `key -> value`, evicting LRU entries to stay strictly within budget.
@@ -339,19 +606,22 @@ class ByteBudgetCache(Generic[K, V]):
         old_sz = self._sizes.pop(key, 0)
         if key in self._store:
             self._store.pop(key, None)
+            self._access_ts.pop(key, None)
             self._total_bytes = max(0, self._total_bytes - old_sz)
 
-        # Evict oldest entries BEFORE inserting so peak live bytes never overshoot unnecessarily
+        # Trigger global process-wide GC across other caches before admitting large entries
+        if sz > 0:
+            self._gc.reclaim_for(sz, exclude=self)
+
+        # Evict oldest local entries BEFORE inserting so peak live bytes never overshoot unnecessarily
         while self._store and (
             len(self._store) >= self.max_entries or (self._total_bytes + sz) > self.max_bytes
         ):
-            ev_k, _ev_v = self._store.popitem(last=False)
-            ev_sz = self._sizes.pop(ev_k, 0)
-            self._total_bytes = max(0, self._total_bytes - ev_sz)
-            self._evictions += 1
+            self._gc_evict_one()
 
         self._store[key] = value
         self._sizes[key] = sz
+        self._access_ts[key] = time.monotonic_ns()
         self._total_bytes += sz
         self._store.move_to_end(key)
         return True
@@ -361,6 +631,7 @@ class ByteBudgetCache(Generic[K, V]):
             return default
         val = self._store.pop(key)
         sz = self._sizes.pop(key, 0)
+        self._access_ts.pop(key, None)
         self._total_bytes = max(0, self._total_bytes - sz)
         return val
 
@@ -368,6 +639,7 @@ class ByteBudgetCache(Generic[K, V]):
         had_items = bool(self._store)
         self._store.clear()
         self._sizes.clear()
+        self._access_ts.clear()
         self._total_bytes = 0
         do_trim = self.trim_on_clear if trim_heap is None else bool(trim_heap)
         if had_items and do_trim:
@@ -386,6 +658,26 @@ class ByteBudgetCache(Generic[K, V]):
             "rejected": int(self._rejected),
         }
 
+    def __getitem__(self, key: K) -> V:
+        if key not in self._store:
+            self._misses += 1
+            raise KeyError(key)
+        self._hits += 1
+        self._store.move_to_end(key)
+        self._access_ts[key] = time.monotonic_ns()
+        return self._store[key]
+
+    def __setitem__(self, key: K, value: V) -> None:
+        self.put(key, value)
+
+    def __delitem__(self, key: K) -> None:
+        if key not in self._store:
+            raise KeyError(key)
+        self.pop(key)
+
+    def __iter__(self) -> Iterator[K]:
+        return iter(self._store)
+
     def __contains__(self, key: object) -> bool:
         return key in self._store
 
@@ -399,11 +691,112 @@ class ByteBudgetCache(Generic[K, V]):
         self.clear()
 
 
+class ResourceScope:
+    """Unified Pythonic RAII scope (`ExitStack`) combining hooks, patches, caches, tempdirs & GC.
+
+    Usage:
+        with resource_scope("arm_probe") as scope:
+            cache = scope.cache(max_mb=1024, max_entries=64)
+            scope.hooks.add(layer, my_hook)
+            scope.patches.patch(obj, "fn", wrapped_fn)
+            tmp = scope.tempdir()
+        # Deterministic LIFO teardown + gc.collect() + trim_host_heap() on normal exit OR error!
+    """
+
+    def __init__(self, label: str = "scope", *, trim_on_exit: bool = True) -> None:
+        self.label = str(label)
+        self.trim_on_exit = bool(trim_on_exit)
+        self._stack = ExitStack()
+        self.hooks = ScopedHookGroup()
+        self.patches = ScopedPatchGroup()
+        self._caches: list[ByteBudgetCache[Any, Any]] = []
+        self._closed: bool = False
+        self._entered: bool = False
+        self._stack.callback(self.hooks.remove_all)
+        self._stack.callback(self.patches.restore_all)
+
+    def cache(
+        self,
+        *,
+        max_mb: float = 2048.0,
+        max_entries: int = 128,
+        size_fn: Callable[[Any], int] | None = None,
+        reject_oversized: bool = True,
+    ) -> ByteBudgetCache[Any, Any]:
+        """Create a GC-governed `ByteBudgetCache` bound to this scope's lifetime."""
+        c: ByteBudgetCache[Any, Any] = ByteBudgetCache(
+            max_mb=max_mb,
+            max_entries=max_entries,
+            size_fn=size_fn,
+            reject_oversized=reject_oversized,
+            trim_on_clear=False,
+        )
+        self._caches.append(c)
+        self._stack.callback(c.clear, trim_heap=False)
+        return c
+
+    def tempdir(self, prefix: str = "vr_scope_") -> str:
+        """Create a private scratch directory automatically deleted when this scope exits."""
+        d = tempfile.mkdtemp(prefix=prefix)
+        self._stack.callback(shutil.rmtree, d, True)
+        return d
+
+    def enter_context(self, cm: Any) -> Any:
+        """Enter any context manager (e.g. an inference engine or file) and auto-exit on scope close."""
+        return self._stack.enter_context(cm)
+
+    def callback(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        """Register an arbitrary LIFO cleanup callback."""
+        self._stack.callback(fn, *args, **kwargs)
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._stack.close()
+        finally:
+            self._caches.clear()
+            if self.trim_on_exit:
+                gc.collect()
+                trim_host_heap()
+
+    def __enter__(self) -> "ResourceScope":
+        self._entered = True
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        if not self._closed and (
+            len(getattr(self, "hooks", ())) > 0
+            or len(getattr(self, "patches", ())) > 0
+            or bool(getattr(self, "_caches", ()))
+        ):
+            _emit_leak_warning(
+                f"ResourceScope({self.label!r}) garbage-collected without exiting `with` / calling `.close()`!"
+            )
+            try:
+                self.close()
+            except Exception:
+                pass
+
+
+def resource_scope(label: str = "scope", *, trim_on_exit: bool = True) -> ResourceScope:
+    """Create a unified Pythonic `ResourceScope` context manager."""
+    return ResourceScope(label=label, trim_on_exit=trim_on_exit)
+
+
 __all__ = [
     "ByteBudgetCache",
+    "ProcessMemoryGC",
+    "ResourceScope",
     "ScopedHookGroup",
     "ScopedPatchGroup",
     "estimate_object_nbytes",
+    "get_process_memory_gc",
+    "resource_scope",
     "scoped_hooks",
     "scoped_patch",
 ]

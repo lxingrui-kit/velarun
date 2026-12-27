@@ -819,6 +819,11 @@ _CPU_CACHE_BUDGET_TOKENS = frozenset({
     "lru_cache",
     "maxsize",
     "_evict",
+    "ByteBudgetCache",
+    "ManagedLRUCache",
+    "create_cache",
+    "ResourceScope",
+    "resource_scope",
 })
 
 
@@ -1511,6 +1516,33 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             ln = getattr(node, "lineno", 1)
             cname = _call_name(node)
             eff_kws = _iter_effective_keywords(node, env)
+
+            # A1b) Forbid manual low-level C/CUDA malloc/free in user/probe scripts (use engine GC & ResourceScope!)
+            if not is_internal and not is_test:
+                if isinstance(node.func, ast.Attribute) and node.func.attr in (
+                    "caching_allocator_alloc",
+                    "caching_allocator_delete",
+                    "malloc",
+                    "calloc",
+                    "realloc",
+                    "free",
+                ):
+                    recv_txt = (ast.unparse(node.func.value) if hasattr(ast, "unparse") else "").lower()
+                    if any(tok in recv_txt for tok in ("libc", "cdll", "ctypes", "torch.cuda", "cuda")):
+                        if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=ln,
+                                    priority="P0",
+                                    code="MANUAL_LOW_LEVEL_ALLOC",
+                                    message=(
+                                        f"Manual low-level memory allocator call `{recv_txt}.{node.func.attr}()` is "
+                                        "FORBIDDEN in user/probe code! Let the engine's GC / `ManagedLRUCache` / "
+                                        "`ResourceScope` manage memory automatically."
+                                    ),
+                                )
+                            )
 
             # A2) Catch os.environ.update({...}), os.environ.setdefault(...), os.putenv(...) spoofing!
             if not is_internal and not is_test:

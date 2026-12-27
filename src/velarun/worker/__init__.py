@@ -40,9 +40,13 @@ from velarun.worker.runtime import (
 )
 from velarun.worker.sandbox import (
     ByteBudgetCache,
+    ProcessMemoryGC,
+    ResourceScope,
     ScopedHookGroup,
     ScopedPatchGroup,
     estimate_object_nbytes,
+    get_process_memory_gc,
+    resource_scope,
     scoped_hooks,
     scoped_patch,
 )
@@ -85,6 +89,8 @@ __all__ = [
     "NOGO_SCOPE_ENV",
     "NOGO_SIGNAL_ENV",
     "NoGoTriggeredError",
+    "ProcessMemoryGC",
+    "ResourceScope",
     "SCHED_HANDSHAKE_ENV",
     "SCHED_PID_ENV",
     "SCHED_TOKEN_ENV",
@@ -107,6 +113,7 @@ __all__ = [
     "estimate_object_nbytes",
     "exact_mcnemar_two_sided",
     "flash_attn_guard",
+    "get_process_memory_gc",
     "is_cuda_oom",
     "is_nogo_triggered",
     "left_pad_encode",
@@ -127,6 +134,7 @@ __all__ = [
     "replace_with_retry",
     "reset_sdpa_guard_state",
     "resolve_auto_batch_size",
+    "resource_scope",
     "scoped_hooks",
     "scoped_patch",
     "signal_nogo",

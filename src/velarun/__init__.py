@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.8.2"
+__version__ = "0.9.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -196,6 +196,8 @@ from velarun.worker import (
     FlashAttentionEvictedError,
     NoGoTriggeredError,
     OomBackoffConfig,
+    ProcessMemoryGC,
+    ResourceScope,
     ScopedHookGroup,
     ScopedPatchGroup,
     VelarunBypassError,
@@ -210,6 +212,7 @@ from velarun.worker import (
     estimate_object_nbytes,
     exact_mcnemar_two_sided,
     flash_attn_guard,
+    get_process_memory_gc,
     is_cuda_oom,
     is_nogo_triggered,
     left_pad_encode,
@@ -228,6 +231,7 @@ from velarun.worker import (
     read_nogo_signal,
     reset_sdpa_guard_state,
     resolve_auto_batch_size,
+    resource_scope,
     scoped_hooks,
     scoped_patch,
     signal_nogo,
@@ -353,6 +357,7 @@ __all__ = [
     "eval_rung_eff",
     "evaluate_gates",
     "fit_empirical_vram_slope",
+    "get_process_memory_gc",
     "gpu_info",
     "host_avail_ram_gb",
     "install_clean_console",
@@ -397,6 +402,9 @@ __all__ = [
     "reset_console_color",
     "reset_managed_engine",
     "reset_sdpa_guard_state",
+    "ProcessMemoryGC",
+    "ResourceScope",
+    "resource_scope",
     "round_half_even",
     "run_batch",
     "run_celeris_resumable_eval",
