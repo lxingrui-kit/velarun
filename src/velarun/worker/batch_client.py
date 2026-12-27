@@ -198,26 +198,11 @@ def is_cuda_oom(exc: BaseException | None) -> bool:
     )
 
 
-def _read_json_safe(path: str) -> dict[str, Any] | None:
-    if not path or not os.path.isfile(path):
-        return None
-    try:
-        with open(path, encoding="utf-8") as f:
-            doc = json.load(f)
-        return doc if isinstance(doc, dict) else None
-    except (OSError, ValueError):
-        return None
+from velarun._primitives import env_any as _env_any, read_json_safe as _read_json_safe
 
 
 def _env_first(primary: str, fallbacks: tuple[str, ...]) -> str:
-    val = os.environ.get(primary, "").strip()
-    if val:
-        return val
-    for k in fallbacks:
-        v = os.environ.get(k, "").strip()
-        if v:
-            return v
-    return ""
+    return _env_any(primary, *fallbacks)
 
 
 @dataclass(frozen=True)

@@ -63,25 +63,11 @@ def _norm_path(p: str) -> str:
         return os.path.normcase(os.path.abspath(p))
 
 
-def _atomic_write_json(path: str, payload: dict[str, Any]) -> None:
-    d = os.path.dirname(os.path.abspath(path))
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(data)
-    os.replace(tmp, path)
-
-
-def _atomic_write_text(path: str, text: str) -> None:
-    d = os.path.dirname(os.path.abspath(path))
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write(text)
-    os.replace(tmp, path)
+from velarun._primitives import (
+    atomic_write_json as _atomic_write_json,
+    atomic_write_text as _atomic_write_text,
+    env_any as _env_any,
+)
 
 
 _ALL_BUCKETS = (
@@ -1234,12 +1220,7 @@ def mark_startup_done(reason: str = "") -> dict[str, Any] | None:
     return None
 
 
-def _env_any(*keys: str, default: str = "") -> str:
-    for k in keys:
-        v = os.environ.get(k, "").strip()
-        if v:
-            return v
-    return default
+# `_env_any` imported from `velarun._primitives`
 
 
 def install_from_env() -> AutoProfSampler | None:

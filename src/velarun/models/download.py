@@ -48,22 +48,7 @@ DEFAULT_FALLBACK_MIRRORS: dict[str, tuple[str, ...]] = {
 DEFAULT_PREFETCH_RESERVE_GB = 10.0
 
 
-def _env_any(*keys: str, default: str = "") -> str:
-    for k in keys:
-        val = os.environ.get(k, "").strip()
-        if val != "":
-            return val
-    return default
-
-
-def _env_float(keys: tuple[str, ...], default: float) -> float:
-    raw = _env_any(*keys)
-    if not raw:
-        return float(default)
-    try:
-        return float(raw)
-    except ValueError:
-        return float(default)
+from velarun._primitives import env_any as _env_any, env_float as _env_float
 
 
 HF_MIN_MBPS = _env_float(("VR_HF_MIN_MBPS",), 15.0)

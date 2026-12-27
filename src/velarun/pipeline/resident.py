@@ -18,6 +18,7 @@ Executes an ordered sequence of tasks sharing a SINGLE `model_id` inside one OS 
 """
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 import gc
 import os
@@ -244,15 +245,19 @@ def _diagnose_cuda_leaks(torch_mod: Any, *, top_k: int = 3) -> list[str]:
     return out
 
 
-@dataclass
+@dataclass(slots=True)
 class ResidentModelContext:
-    """Live per-model state held resident in GPU memory across consecutive same-model tasks.
+    """Strongly-typed per-model state held resident in GPU memory across consecutive same-model tasks.
+
+    Using `slots=True` turns any misspelled attribute assignment (e.g. `ctx.engnie`) into an
+    immediate `AttributeError` at local check time rather than a silent leak in the cloud.
 
     Zero-Trust capability boundaries:
       - `engine`: canonical managed inference engine slot (e.g. `celeris.Celeris`), owned and
         cleaned up deterministically by `ResidentChainRunner` across hot-switches and unloads.
+      - `eos_ids` / `shared_cache` / `datasets`: typed fields replacing fragile raw `preloaded[...]` dicts.
       - `task_scratch`: per-task ephemeral dict wiped unconditionally after every task exits.
-      - `extras`: legacy per-model shared cache (kept synced with `engine` via `"celeris_engine"`).
+      - `extras`: optional extension dict (kept synced with `engine` via `"celeris_engine"`).
     """
 
     model_id: str
@@ -264,6 +269,9 @@ class ResidentModelContext:
     load_s: float = 0.0
     current_assets: dict[str, Any] = field(default_factory=dict)
     engine: Any = None
+    eos_ids: set[int] = field(default_factory=set)
+    shared_cache: dict[str, Any] = field(default_factory=dict)
+    datasets: Any = None
     task_scratch: dict[str, Any] = field(default_factory=dict)
 
     def get_or_create_engine(self, factory: Callable[[], Any]) -> Any:
@@ -299,6 +307,24 @@ class ResidentModelContext:
             if eng is None:
                 eng = legacy
         if eng is not None:
+            close_fn = getattr(eng, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
+    @contextlib.contextmanager
+    def scoped_engine(self, factory: Callable[[], Any], *, reuse: bool = True) -> Any:
+        """RAII engine checkout: reuses `self.engine` when `reuse=True`, or creates & closes an isolated engine."""
+        if reuse:
+            yield self.get_or_create_engine(factory)
+            return
+        self.close_engine()
+        eng = factory()
+        try:
+            yield eng
+        finally:
             close_fn = getattr(eng, "close", None)
             if callable(close_fn):
                 try:

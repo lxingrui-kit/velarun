@@ -29,6 +29,7 @@ every shortcut as P0 (hard failure):
   - `BOUND_METHOD_CYCLE_RESTORE` (P1): `finally:` restoring `obj.method = orig` from `getattr(obj, "method")` (creates self-ref cycle leaking GPU caches!)
   - `UNBOUNDED_CPU_TENSOR_CACHE` (P1): `HybridPrefixCache(max_cpu_mb=0/>8192)` or CPU cache cloning into a dict without byte-budget eviction
   - `UNMANAGED_RESIDENT_ENGINE` (P1): `preloaded.get("engine")` alongside `Celeris(...)` instead of `ctx.get_or_create_engine(...)` / `resident_extras["celeris_engine"]`
+  - `DUPLICATED_MODEL_CONFIG_GUESS` (P1): hand-rolled `getattr(cfg, "mamba_n_heads"|"mamba_num_heads"|"ssm_state_size"|...)` in user code instead of `celeris.inspect_model_geometry(model)` / `adapter.geometry`
   - `UNAUTHORIZED_RESUME_DISABLE` (P0) & `MISSING_ITEM_RESUME` (P1)
 
 Usage:
@@ -834,6 +835,19 @@ def _looks_like_bound_method_attr(attr: str) -> bool:
     return attr.startswith(_METHOD_CYCLE_ATTR_PREFIXES) or attr.endswith(_METHOD_CYCLE_ATTR_SUFFIXES)
 
 
+_DUPLICATED_MODEL_CFG_ATTRS = frozenset({
+    "mamba_n_heads",
+    "mamba_num_heads",
+    "mamba_d_head",
+    "mamba_head_dim",
+    "mamba_d_state",
+    "ssm_state_size",
+    "linear_num_value_heads",
+    "linear_key_head_dim",
+    "linear_value_head_dim",
+})
+
+
 def _check_zero_trust_anti_bugs_in_scope(
     stmts: Sequence[ast.stmt],
     *,
@@ -979,6 +993,38 @@ def _check_zero_trust_anti_bugs_in_scope(
                         ),
                     )
                 )
+
+    # --- 2b) DUPLICATED_MODEL_CONFIG_GUESS (hand-rolled HF Mamba/Linear config getattr drift) ---
+    if "celeris" in imported_names or "Celeris" in imported_names or "InferenceEngine" in imported_names:
+        seen_guess_lines: set[int] = set()
+        for stmt in scope_stmts:
+            for sub in _iter_scope_exprs(stmt):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "getattr"
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[1], ast.Constant)
+                    and isinstance(sub.args[1].value, str)
+                    and sub.args[1].value in _DUPLICATED_MODEL_CFG_ATTRS
+                ):
+                    ln = getattr(sub, "lineno", 1)
+                    if ln not in seen_guess_lines and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                        seen_guess_lines.add(ln)
+                        attr_s = sub.args[1].value
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P1",
+                                code="DUPLICATED_MODEL_CONFIG_GUESS",
+                                message=(
+                                    f"Hand-rolled `getattr(..., {attr_s!r})` duplicates HF config field guessing and breaks "
+                                    "across model families (Granite vs Nemotron-H vs Mamba2)! Use Single-Source "
+                                    "`celeris.inspect_model_geometry(model)` / `adapter.geometry` or `# vr-lint-allow: <reason>`."
+                                ),
+                            )
+                        )
 
     # --- 3) UNBOUNDED_CPU_TENSOR_CACHE (dict storing CPU-cloned cache without byte budget) ---
     cpu_clone_calls: list[int] = []
