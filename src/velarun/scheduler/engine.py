@@ -47,6 +47,7 @@ from velarun.scheduler.gpu import (
     gpu_used,
     gpus,
     host_avail_ram_gb,
+    is_deterministic_nonretryable_log,
     is_model_load_oom_log,
     is_oom_log,
     is_resident_isolated_failure_log,
@@ -1304,7 +1305,24 @@ def run_batch(
                         on_job_done(job.name, False, elapsed_s, rc)
                     continue
 
-                # D. Non-OOM failure (including missing `done=` files): 1 retry (2 total attempts)
+                # D. Non-OOM failure (including missing `done=` files):
+                # Never blindly retry deterministic bypass/config/code errors (saves 10+ min of wasted I/O!).
+                det_exc = None if missing_done else is_deterministic_nonretryable_log(tail)
+                if det_exc is not None:
+                    print(
+                        runlog.paint(
+                            f"[vr-par] Skipping retry for {job.name}: deterministic {det_exc} (rc={rc})",
+                            "orange_red",
+                        ),
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    fail_list.append((job.name, f"deterministic {det_exc} (rc={rc})"))
+                    fail_set.add(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
+                    continue
+
                 if err_attempts.get(job.name, 0) < 1:
                     err_attempts[job.name] = err_attempts.get(job.name, 0) + 1
                     ready_after_ts[job.name] = time.monotonic() + retry_backoff_s

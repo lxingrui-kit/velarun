@@ -334,20 +334,28 @@ class Monitor:
             self.load1 = l1
             self.n_cpu = ncpu
             self._last_sample_mono = time.monotonic()
+            # Sync live VRAM watermarks FIRST so `live_peak_gb` is current on this tick before
+            # evaluating whether a GPU worker has loaded model weights for `rss_baseline_gb` latching!
+            self._sync_live_vram_watermarks_locked(used, apps, util=util, mem_util=mem_u, power_w=pwr)
             for nm, rss_v in job_rss.items():
                 rec = self._active.get(nm)
                 if rec is None:
                     continue
                 rec["live_rss_gb"] = round(float(rss_v), 3)
                 rec["peak_rss_gb"] = round(max(float(rec.get("peak_rss_gb") or 0.0), float(rss_v)), 3)
-                # Latch baseline RSS once worker has been alive >= 15s AND has moved past empty shell/prefetch
-                # (avoids false HOST_RAM_GROWTH alerts from a 0.14 GiB shell baseline when a 7B/9B model loads!)
+                # Latch baseline RSS ONLY after a GPU worker has loaded model weights onto GPU
+                # (live_peak_gb >= 1.5) or entered active graph execution (`graph_mode`), never during
+                # cold `import torch/transformers/PIL` when RSS is already ~1.1 GiB before `from_pretrained`!
                 started_m = float(rec.get("started") or 0.0)
-                past_boot = (
-                    float(rss_v) >= 1.0
-                    or float(rec.get("live_peak_gb") or 0.0) >= 0.5
-                    or bool(rec.get("graph_mode"))
-                )
+                gpu_slot = rec.get("gpu")
+                is_gpu_job = isinstance(gpu_slot, int) and gpu_slot >= 0
+                if is_gpu_job:
+                    past_boot = (
+                        float(rec.get("live_peak_gb") or 0.0) >= 1.5
+                        or bool(rec.get("graph_mode"))
+                    )
+                else:
+                    past_boot = float(rss_v) >= 0.5
                 if (
                     rec.get("rss_baseline_gb") is None
                     and started_m > 0.0
@@ -359,7 +367,6 @@ class Monitor:
                 rss_list = tel.setdefault("rss_gb", [])
                 if len(rss_list) < 20000:
                     rss_list.append(round(float(rss_v), 3))
-            self._sync_live_vram_watermarks_locked(used, apps, util=util, mem_util=mem_u, power_w=pwr)
             snap_jobs = {
                 name: {
                     "gpu": rec.get("gpu"),

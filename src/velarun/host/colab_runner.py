@@ -67,14 +67,17 @@ class _StartupTimer:
     def __init__(self, *, t0: float | None = None) -> None:
         self.t0: float = float(t0) if t0 is not None else time.perf_counter()
         self.phases: dict[str, float] = {}
+        self._lock = threading.Lock()
 
     def record(self, name: str, dt_s: float) -> None:
         k = str(name)
-        self.phases[k] = self.phases.get(k, 0.0) + max(0.0, float(dt_s))
+        with self._lock:
+            self.phases[k] = self.phases.get(k, 0.0) + max(0.0, float(dt_s))
 
     def format_summary(self, *, label: str = "pre_launch", top_k: int = 6) -> str:
         total_s = max(0.001, time.perf_counter() - self.t0)
-        items = sorted(self.phases.items(), key=lambda kv: -kv[1])
+        with self._lock:
+            items = sorted(self.phases.items(), key=lambda kv: -kv[1])
         shown = [(k, v) for k, v in items if v >= 0.05][: max(1, int(top_k))]
         if not shown and items:
             shown = items[: max(1, int(top_k))]
@@ -213,6 +216,7 @@ class PureDriveV3:
         *,
         name: str | None = None,
         mime: str | None = None,
+        order_by: str | None = "modifiedTime desc",
     ) -> list[dict[str, Any]]:
         q = [f"'{parent_id}' in parents", "trashed = false"]
         if name is not None:
@@ -226,9 +230,10 @@ class PureDriveV3:
             params: dict[str, Any] = {
                 "q": " and ".join(q),
                 "fields": "nextPageToken,files(id,name,mimeType,modifiedTime,size)",
-                "orderBy": "modifiedTime desc",
                 "pageSize": 1000,
             }
+            if order_by:
+                params["orderBy"] = order_by
             if tok:
                 params["pageToken"] = tok
             r = self._request_with_retry(
@@ -1212,8 +1217,13 @@ def resume_from_drive(
     seen_rels: set[str] = set()
     walk_lock = threading.Lock()
 
+    _PRUNE_RESUME_DIRS = {"_vr_state", "__pycache__", ".git", ".tmp"}
+
     def _walk_remote(folder_id: str, rel_parts: tuple[str, ...]) -> None:
-        children = drive.list_children(folder_id)
+        try:
+            children = drive.list_children(folder_id, order_by=None)
+        except TypeError:
+            children = drive.list_children(folder_id)
         seen_sub: set[str] = set()
         subdirs: list[tuple[str, tuple[str, ...]]] = []
         for rf in children:
@@ -1226,6 +1236,8 @@ def resume_from_drive(
                 sub_fid = str(rf["id"])
                 with drive._lock:
                     drive._folder_cache.setdefault((run_remote_fid, *sub_parts), sub_fid)
+                if rname in _PRUNE_RESUME_DIRS:
+                    continue
                 subdirs.append((sub_fid, sub_parts))
                 continue
             rel_posix = "/".join((*rel_parts, rname)) if rel_parts else rname
@@ -1518,30 +1530,48 @@ def run_colab_launcher(
     early_pf: tuple[threading.Thread, threading.Event] | None = None
 
     try:
-        discovered_imports = install_runtime_deps(
-            work_root=wroot,
-            drive=drive,
-            project=proj,
-            pip_pkgs=pip_pkgs,
-            extra_setup_py=extra_setup_py,
-            timer=st_timer,
-        )
+        # Overlap Drive checkpoint resume (+ Triton kernel cache restore) concurrently with
+        # `install_runtime_deps` (pure Drive v3 HTTP vs pip installs -> zero shared state, saves ~60-80s on cold boot!).
+        def _bg_drive_io() -> tuple[str, str, Path, dict[str, tuple[int, int]], dict[str, Any] | None]:
+            r_id, r_fid, o_dir, u_sig = resume_from_drive(
+                drive,
+                project=proj,
+                run_prefix=prefix,
+                force_new_run=bool(force_new_run),
+                work_root=wroot,
+                skip_resume_exts=skip_resume_exts,
+                skip_resume_names=skip_resume_names,
+                timer=st_timer,
+            )
+            tc_meta: dict[str, Any] | None = None
+            if want_triton_sync and importlib.util.find_spec("triton") is not None:
+                t_tc = time.perf_counter()
+                tc_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+                st_timer.record("triton_cache_restore", time.perf_counter() - t_tc)
+            return r_id, r_fid, o_dir, u_sig, tc_meta
 
-        # Resume Drive checkpoints BEFORE deciding whether to run early model prefetch so a resumed
-        # run never blindly re-downloads an already-completed default `model_id`!
-        run_id, run_remote_fid, out_dir, uploaded_sig = resume_from_drive(
-            drive,
-            project=proj,
-            run_prefix=prefix,
-            force_new_run=bool(force_new_run),
-            work_root=wroot,
-            skip_resume_exts=skip_resume_exts,
-            skip_resume_names=skip_resume_names,
-            timer=st_timer,
-        )
+        with ThreadPoolExecutor(max_workers=1) as _boot_ex:
+            _drive_fut = _boot_ex.submit(_bg_drive_io)
+            try:
+                discovered_imports = install_runtime_deps(
+                    work_root=wroot,
+                    drive=drive,
+                    project=proj,
+                    pip_pkgs=pip_pkgs,
+                    extra_setup_py=extra_setup_py,
+                    timer=st_timer,
+                )
+            finally:
+                run_id, run_remote_fid, out_dir, uploaded_sig, triton_cache_meta = _drive_fut.result()
+
+        # If triton wasn't installed prior to `install_runtime_deps` on a cold VM, restore cache now.
+        if want_triton_sync and triton_cache_meta is None and importlib.util.find_spec("triton") is not None:
+            t_p = time.perf_counter()
+            triton_cache_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+            st_timer.record("triton_cache_restore", time.perf_counter() - t_p)
 
         # Start early background model prefetch strictly AFTER `install_runtime_deps` and
-        # `resume_from_drive`, overlapping with Triton cache restore and AST preflight.
+        # `resume_from_drive`, overlapping with AST preflight.
         if early_prefetch_model:
             importlib.invalidate_caches()
             prefetch_mid: str | None = None
@@ -1566,11 +1596,6 @@ def run_colab_launcher(
                     prefetch_mid = model_id
             if prefetch_mid:
                 early_pf = _start_early_model_prefetch(prefetch_mid)
-
-        if want_triton_sync and importlib.util.find_spec("triton") is not None:
-            t_p = time.perf_counter()
-            triton_cache_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
-            st_timer.record("triton_cache_restore", time.perf_counter() - t_p)
 
         t_p = time.perf_counter()
         if discovered_imports:

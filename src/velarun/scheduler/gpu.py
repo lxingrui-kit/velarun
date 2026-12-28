@@ -106,6 +106,30 @@ def is_resident_isolated_failure_log(log_text: str) -> bool:
     return bool(_RESIDENT_ISOLATED_FAIL_PAT.search(log_text or ""))
 
 
+_DETERMINISTIC_NONRETRYABLE_PAT = re.compile(
+    r"(?m)^(?:[\w.]+?\.)?"
+    r"(VelarunBypassError|CelerisBypassError|ModuleNotFoundError|ImportError|"
+    r"SyntaxError|IndentationError|NameError|TypeError|AttributeError|UnboundLocalError)\s*:"
+)
+
+
+def is_deterministic_nonretryable_log(log_text: str) -> str | None:
+    """Return deterministic exception class name when retrying a failed job cannot possibly succeed.
+
+    Inspects the final Python traceback block (if any) so transient network/IO errors remain
+    retryable while deterministic config/bypass/code bugs fail fast without burning GPU minutes.
+    """
+    text = log_text or ""
+    if not text or is_oom_log(text):
+        return None
+    tb_parts = re.split(r"(?=Traceback \(most recent call last\):)", text)
+    target = tb_parts[-1] if tb_parts else text
+    matches = list(_DETERMINISTIC_NONRETRYABLE_PAT.finditer(target))
+    if not matches:
+        return None
+    return matches[-1].group(1)
+
+
 def is_model_load_oom_log(log_text: str) -> bool:
     """Return True when every fatal CUDA OOM in `log_text` occurred during model load, not batch execution.
 
