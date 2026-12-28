@@ -19,6 +19,7 @@ from velarun.models.download import (
     cached_snapshot,
     can_prefetch_model,
     download_source,
+    evict_hf_model_cache,
     fetch_repo,
     has_hf_token,
     hf_endpoints,
@@ -33,6 +34,7 @@ from velarun.models.download import (
     probe_repo,
     prune_unused_hf_models,
     repo_candidates,
+    resolve_hf_model_cache_root,
     resolve_model_path,
     xet_cache_dir,
 )
@@ -55,6 +57,7 @@ __all__ = [
     "cached_snapshot",
     "can_prefetch_model",
     "download_source",
+    "evict_hf_model_cache",
     "fetch_repo",
     "has_hf_token",
     "hf_endpoints",
@@ -69,6 +72,7 @@ __all__ = [
     "probe_repo",
     "prune_unused_hf_models",
     "repo_candidates",
+    "resolve_hf_model_cache_root",
     "resolve_model_path",
     "xet_cache_dir",
 ]

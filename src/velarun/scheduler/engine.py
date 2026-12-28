@@ -137,6 +137,7 @@ class SchedOptions:
     exclusive_gpu_lock: bool | None = None
     gpu_lock_timeout_s: float | None = None
     offline_if_cached: bool = False
+    auto_evict_hf_models: str = "auto"  # "auto" (cloud-only RAII) | "always" | "off"
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
 
 
@@ -363,6 +364,7 @@ def run_batch(
     exclusive_gpu_lock: bool | None = None,
     gpu_lock_timeout_s: float | None = None,
     offline_if_cached: bool = False,
+    auto_evict_hf_models: str = "auto",
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None,
 ) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
@@ -383,6 +385,7 @@ def run_batch(
     st.setdefault("hot_upshifts", 0)
     st.setdefault("taint_recycles", 0)
     st.setdefault("ram_recycles", 0)
+    st.setdefault("evicted_hf_models", [])
 
     nogo_signal_path = os.path.join(log_dir, ".vr_nogo.json")
     nogo_verdict_path = os.path.join(log_dir, "nogo_verdict.json")
@@ -553,6 +556,68 @@ def run_batch(
     ram_growth_alerted_jobs: set[str] = set()
     low_ram_streak: int = 0
     last_low_ram_ts: float = 0.0
+
+    # Native Zero-Wiring Model Disk RAII: track per-job model_key references across the DAG.
+    # In cloud mode (`auto_evict_hf_models="auto"` and `not is_local()`), the moment the LAST
+    # pending/inflight job referencing a model finishes, its full HF `models--*` cache (incl. `blobs/`)
+    # is evicted immediately without any per-project `AsyncAssetPool` boilerplate.
+    evict_mode = str(auto_evict_hf_models or "auto").strip().lower()
+    if evict_mode in ("off", "0", "false", "no", "none"):
+        eff_auto_evict_models = False
+    elif evict_mode in ("always", "1", "true", "yes", "on"):
+        eff_auto_evict_models = True
+    else:
+        try:
+            from velarun.host.detector import is_local as _is_local_host
+
+            eff_auto_evict_models = not _is_local_host()
+        except Exception:
+            eff_auto_evict_models = False
+
+    job_model_keys: dict[str, str] = {}
+    for j in job_list:
+        mk_j = plug.model_key(j.cmd) if hasattr(plug, "model_key") else None
+        if not mk_j:
+            raw_attr_m = str(j.attrs.get("model") or j.attrs.get("model_id") or "").strip()
+            if raw_attr_m:
+                cleaned_m = raw_attr_m.rstrip("/\\").replace("\\", "/")
+                parts_m = [p for p in cleaned_m.split("/") if p]
+                mk_j = "/".join(parts_m[-2:]).lower() if len(parts_m) >= 2 else parts_m[0].lower()
+        if mk_j:
+            job_model_keys[j.name] = mk_j
+    launched_models: set[str] = set()
+    evicted_models: set[str] = set()
+
+    def _reap_exhausted_models() -> None:
+        if not eff_auto_evict_models or not launched_models:
+            return
+        still_needed: set[str] = set()
+        for nm in pending:
+            mk_p = job_model_keys.get(nm)
+            if mk_p:
+                still_needed.add(mk_p)
+        for m_inf in inflight.values():
+            mk_i = job_model_keys.get(m_inf["name"])
+            if mk_i:
+                still_needed.add(mk_i)
+        dead_models = sorted(launched_models - still_needed - evicted_models)
+        if not dead_models:
+            return
+        from velarun.models.download import evict_hf_model_cache
+
+        allow_loc = evict_mode in ("always", "1", "true", "yes", "on")
+        for mk_dead in dead_models:
+            evicted_models.add(mk_dead)
+            try:
+                removed_dirs = evict_hf_model_cache(
+                    mk_dead,
+                    allow_local=allow_loc,
+                    tag="[vr-par][model-raii]",
+                )
+                if removed_dirs:
+                    st["evicted_hf_models"].extend(removed_dirs)
+            except Exception:
+                pass
 
     # Active futures
     # fut -> {name, gpu, variant, cost, started, ctrl, hot_state, lanes_at_start}
@@ -1005,6 +1070,9 @@ def run_batch(
                 running_models[dev].add(mk)
         if job.group:
             running_groups[job.group] = running_groups.get(job.group, 0) + 1
+        mk_launch = job_model_keys.get(job.name)
+        if mk_launch:
+            launched_models.add(mk_launch)
 
         meta = {
             "name": job.name,
@@ -1413,6 +1481,9 @@ def run_batch(
 
             # 2. Prune orphans whose upstream producers failed or were NO-GO'd
             _prune_orphans()
+
+            # 2b. Zero-wiring Model Disk RAII: evict HF `models--*` caches (incl. `blobs/`) whose last user exited
+            _reap_exhausted_models()
 
             # 3. Check session deadline before admitting new work
             if pending and should_stop_for_deadline():
@@ -2108,6 +2179,7 @@ class Scheduler:
             exclusive_gpu_lock=opts.exclusive_gpu_lock,
             gpu_lock_timeout_s=opts.gpu_lock_timeout_s,
             offline_if_cached=opts.offline_if_cached,
+            auto_evict_hf_models=opts.auto_evict_hf_models,
             nogo_check=opts.nogo_check,
         )
         if st.get("deadline_stopped"):

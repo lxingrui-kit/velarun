@@ -83,7 +83,7 @@ def parse_batch_value(cmd: str) -> int | None:
 
 
 def parse_job_scale(cmd: str, default_scale: str | None = None) -> str | None:
-    raw = flag_val(cmd, "--model", "--model-path", "--model_path", "--base-model")
+    raw = flag_val(cmd, "--model", "--model-id", "--model_id", "--model-path", "--model_path", "--base-model")
     if raw:
         m = re.search(r"(\d+(?:\.\d+)?)B", raw)
         if m:
@@ -92,8 +92,17 @@ def parse_job_scale(cmd: str, default_scale: str | None = None) -> str | None:
 
 
 def parse_model_key(cmd: str) -> str | None:
-    """Extract normalized model identifier from command flags for co-residency affinity."""
-    raw = flag_val(cmd, "--model", "--model-path", "--model_path", "--base-model", "--checkpoint")
+    """Extract normalized model identifier from command flags for co-residency affinity & disk RAII."""
+    raw = flag_val(
+        cmd,
+        "--model",
+        "--model-id",
+        "--model_id",
+        "--model-path",
+        "--model_path",
+        "--base-model",
+        "--checkpoint",
+    )
     if not raw:
         return None
     cleaned = raw.strip().rstrip("/\\").replace("\\", "/")

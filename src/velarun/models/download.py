@@ -870,6 +870,157 @@ def model_cache_dir_names(
     return {f"models--{str(r).strip().replace('/', '--')}".lower() for r in repos if str(r).strip()}
 
 
+def _hf_hub_dir(hf_home: str | Path | None = None) -> Path:
+    if hf_home is not None:
+        return Path(hf_home) / "hub"
+    env_hub = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
+    if env_hub:
+        return Path(env_hub)
+    base = Path(os.environ.get("HF_HOME") or os.path.expanduser("~/.cache/huggingface"))
+    return base / "hub"
+
+
+def resolve_hf_model_cache_root(
+    path_or_repo: str | os.PathLike[str],
+    *,
+    hf_home: str | Path | None = None,
+    fallback_mirrors: Mapping[str, Sequence[str]] | None = None,
+) -> Path | None:
+    """Resolve the `models--<org>--<repo>` HF Hub cache root (parent of `blobs/` & `snapshots/`).
+
+    Accepts either:
+      - A snapshot path returned by `resolve_model_path()` (e.g. `.../hub/models--Qwen--Qwen3.5-9B/snapshots/<rev>`),
+        walking upward to `models--*` so deleting it reclaims the actual multi-GB `blobs/` files instead of
+        only removing symlink stubs inside `snapshots/<rev>`.
+      - A repo ID string (e.g. `'Qwen/Qwen3.5-9B'` or lowercase `'qwen/qwen3.5-9b'`), resolved case-insensitively
+        against `HF_HUB_CACHE` / `HF_HOME/hub`.
+    """
+    raw = str(path_or_repo or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    if p.exists():
+        cur = p if p.is_dir() else p.parent
+        for _ in range(5):
+            if cur.name.startswith("models--") and (
+                cur.parent.name == "hub"
+                or (cur / "blobs").is_dir()
+                or (cur / "snapshots").is_dir()
+                or (cur / "refs").is_dir()
+            ):
+                return cur
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return None
+
+    hub_dir = _hf_hub_dir(hf_home)
+    if not hub_dir.is_dir():
+        return None
+    targets = model_cache_dir_names(raw, fallback_mirrors=fallback_mirrors)
+    if not targets:
+        return None
+    try:
+        for d in sorted(hub_dir.iterdir()):
+            if d.is_dir() and d.name.lower() in targets:
+                return d
+    except OSError:
+        return None
+    return None
+
+
+def _dir_size_bytes_best_effort(root: Path) -> int:
+    total = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for fn in filenames:
+                fp = os.path.join(dirpath, fn)
+                try:
+                    if not os.path.islink(fp):
+                        total += os.path.getsize(fp)
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return total
+
+
+def evict_hf_model_cache(
+    path_or_repo: str | os.PathLike[str],
+    *,
+    hf_home: str | Path | None = None,
+    allow_local: bool = False,
+    fallback_mirrors: Mapping[str, Sequence[str]] | None = None,
+    tag: str = "[model-raii]",
+) -> list[str]:
+    """Delete the full HF Hub `models--*` cache root (including `blobs/` & `snapshots/`) for one model.
+
+    Automatically no-ops on local development machines (`velarun.host.detector.is_local()`) unless
+    `allow_local=True` or `VR_ALLOW_LOCAL_MODEL_EVICT=1`, so cloud containers reclaim multi-GB disk
+    space immediately on last-use without ever touching a developer's local HF cache.
+    """
+    if not allow_local and os.environ.get("VR_ALLOW_LOCAL_MODEL_EVICT", "0").strip() != "1":
+        try:
+            from velarun.host.detector import is_local
+
+            if is_local():
+                return []
+        except Exception:
+            return []
+
+    raw = str(path_or_repo or "").strip()
+    if not raw:
+        return []
+
+    roots: list[Path] = []
+    seen: set[str] = set()
+    direct = resolve_hf_model_cache_root(raw, hf_home=hf_home, fallback_mirrors=fallback_mirrors)
+    if direct is not None and direct.is_dir():
+        key = str(direct.resolve())
+        seen.add(key)
+        roots.append(direct)
+
+    # Also match mirror cache dirs when caller passed a repo ID string
+    if not Path(raw).exists():
+        hub_dir = _hf_hub_dir(hf_home)
+        if hub_dir.is_dir():
+            targets = model_cache_dir_names(raw, fallback_mirrors=fallback_mirrors)
+            try:
+                for d in sorted(hub_dir.iterdir()):
+                    if d.is_dir() and d.name.lower() in targets:
+                        k = str(d.resolve())
+                        if k not in seen:
+                            seen.add(k)
+                            roots.append(d)
+            except OSError:
+                pass
+
+    if not roots:
+        return []
+
+    removed: list[str] = []
+    reclaimed_b = 0
+    hub_parent = roots[0].parent
+    for r in roots:
+        reclaimed_b += _dir_size_bytes_best_effort(r)
+        shutil.rmtree(r, ignore_errors=True)
+        if not r.exists():
+            removed.append(r.name)
+
+    if removed:
+        try:
+            free_gb = float(shutil.disk_usage(hub_parent).free) / float(1024**3)
+        except OSError:
+            free_gb = -1.0
+        reclaimed_gb = float(reclaimed_b) / float(1024**3)
+        free_s = f", free={free_gb:.1f} GiB" if free_gb >= 0.0 else ""
+        print(
+            f"{tag} evicted HF cache {removed} (~{reclaimed_gb:.2f} GiB reclaimed{free_s})",
+            flush=True,
+        )
+    return removed
+
+
 def prune_unused_hf_models(
     keep_models: Sequence[str],
     *,

@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.10.1"
+__version__ = "0.10.2"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -65,8 +65,10 @@ from velarun.models import (
     ModelDownloader,
     SlowDownloadAbort,
     can_prefetch_model,
+    evict_hf_model_cache,
     probe_model_size_bytes,
     prune_unused_hf_models,
+    resolve_hf_model_cache_root,
     resolve_model_path,
 )
 from velarun.notify import FeishuNotifier, Notifier
@@ -415,6 +417,8 @@ __all__ = [
     "reset_console_color",
     "reset_managed_engine",
     "reset_sdpa_guard_state",
+    "resolve_hf_model_cache_root",
+    "evict_hf_model_cache",
     "ProcessMemoryGC",
     "ResourceScope",
     "resource_scope",

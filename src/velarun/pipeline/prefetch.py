@@ -620,14 +620,36 @@ class AsyncAssetPool:
         try:
             if spec.evict_fn is not None:
                 spec.evict_fn(val)
-            elif spec.evict_disk and isinstance(val, str) and os.path.exists(val):
-                if os.path.isdir(val):
-                    shutil.rmtree(val, ignore_errors=True)
-                else:
-                    try:
-                        os.remove(val)
-                    except OSError:
-                        pass
+            elif spec.evict_disk and isinstance(val, (str, os.PathLike)):
+                val_s = os.fspath(val)
+                if spec.kind == "model":
+                    from velarun.models.download import (
+                        evict_hf_model_cache,
+                        resolve_hf_model_cache_root,
+                    )
+
+                    # HF `resolve_model_path()` returns `.../hub/models--<org>--<repo>/snapshots/<rev>`,
+                    # which holds symlinks only while real multi-GB weights live in sibling `blobs/`.
+                    # Walk up to `models--*` and evict the full repo cache (no-op on local dev machines!).
+                    hf_root = resolve_hf_model_cache_root(val_s)
+                    if hf_root is not None:
+                        evict_hf_model_cache(hf_root, tag="[prefetch-raii]")
+                    elif os.path.exists(val_s):
+                        if os.path.isdir(val_s):
+                            shutil.rmtree(val_s, ignore_errors=True)
+                        else:
+                            try:
+                                os.remove(val_s)
+                            except OSError:
+                                pass
+                elif os.path.exists(val_s):
+                    if os.path.isdir(val_s):
+                        shutil.rmtree(val_s, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(val_s)
+                        except OSError:
+                            pass
             del val
             gc.collect()
             if spec.kind == "model":
