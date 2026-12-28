@@ -108,7 +108,7 @@ def is_resident_isolated_failure_log(log_text: str) -> bool:
 
 _DETERMINISTIC_NONRETRYABLE_PAT = re.compile(
     r"(?m)^(?:[\w.]+?\.)?"
-    r"(VelarunBypassError|CelerisBypassError|ModuleNotFoundError|ImportError|"
+    r"(VelarunBypassError|CelerisBypassError|GPUExclusiveLockTimeoutError|ModuleNotFoundError|ImportError|"
     r"SyntaxError|IndentationError|NameError|TypeError|AttributeError|UnboundLocalError)\s*:"
 )
 

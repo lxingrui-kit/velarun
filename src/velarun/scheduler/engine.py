@@ -28,6 +28,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from velarun.host import gpu_lock as gpu_lock_mod
 from velarun.host import gpu_profile, warm_state
 from velarun.logging import runlog
 from velarun.notify import feishu as notify
@@ -133,6 +134,8 @@ class SchedOptions:
     allow_multilane_upshift: bool = False
     enable_rollout: bool = True
     write_failed_json: bool = True
+    exclusive_gpu_lock: bool | None = None
+    gpu_lock_timeout_s: float | None = None
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
 
 
@@ -356,6 +359,8 @@ def run_batch(
     allow_multilane_upshift: bool = False,
     enable_rollout: bool = True,
     write_failed_json: bool = True,
+    exclusive_gpu_lock: bool | None = None,
+    gpu_lock_timeout_s: float | None = None,
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None,
 ) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
@@ -550,6 +555,48 @@ def run_batch(
     pool = ThreadPoolExecutor(max_workers=max_workers)
     last_hb_log = time.monotonic()
     hb_tick_n = 0
+
+    eff_exclusive_lock = (
+        bool(exclusive_gpu_lock)
+        if exclusive_gpu_lock is not None
+        else (runner is None)
+    ) and (not gpu_lock_mod.gpu_lock_disabled())
+    eff_lock_timeout_s = gpu_lock_mod.default_gpu_lock_wait_sec(gpu_lock_timeout_s)
+    held_gpu_locks: dict[int, str] = {}
+    ext_lock_wait_since: float | None = None
+    ext_lock_last_log: float = -1e9
+
+    def _detect_foreign_cuda_proc(card_g: int) -> tuple[int, float] | None:
+        if not eff_exclusive_lock:
+            return None
+        try:
+            apps = gpu_mod.smi_apps() or {}
+        except Exception:
+            return None
+        if not apps:
+            return None
+        own_pids: set[int] = {os.getpid()}
+        own_sids: set[int] = set()
+        for rec_a in monitor.active_jobs().values():
+            p_i = int(rec_a.get("pid") or 0)
+            s_i = int(rec_a.get("sid") or 0)
+            if p_i > 0:
+                own_pids.add(p_i)
+            if s_i > 0:
+                own_sids.add(s_i)
+        worst: tuple[int, float] | None = None
+        for fpid, (fg, fvram) in apps.items():
+            if int(fg) != int(card_g) or float(fvram) < 0.5:
+                continue
+            if int(fpid) in own_pids:
+                continue
+            if own_sids and os.name == "posix":
+                fsid = gpu_mod.sid_of(int(fpid))
+                if fsid is not None and int(fsid) in own_sids:
+                    continue
+            if worst is None or float(fvram) > worst[1]:
+                worst = (int(fpid), float(fvram))
+        return worst
 
     def _effective_variant_vram(job: Job, v: Variant, all_v: list[Variant]) -> float:
         if job.cpu:
@@ -819,6 +866,10 @@ def run_batch(
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
         if warm_bs_override is not None:
             env["VR_WARM_EVAL_BS"] = str(int(warm_bs_override))
+        if (not job.cpu) and dev in held_gpu_locks:
+            env[gpu_lock_mod.GPU_LOCK_HELD_ENV] = gpu_lock_mod.format_held_env_value(
+                held_gpu_locks[dev], env.get(gpu_lock_mod.GPU_LOCK_HELD_ENV)
+            )
 
         def _on_hb(jname: str, hb: dict) -> None:
             new_phase = str(hb.get("phase") or "")
@@ -990,6 +1041,9 @@ def run_batch(
                     running_cnt[dev] = max(0, running_cnt.get(dev, 0) - 1)
                     if running_cnt[dev] == 0:
                         running_models[dev].clear()
+                        lk_key = held_gpu_locks.pop(dev, None)
+                        if lk_key is not None:
+                            gpu_lock_mod.release_gpu_lock(lk_key)
                 if job.group:
                     running_groups[job.group] = max(0, running_groups.get(job.group, 0) - 1)
 
@@ -1696,31 +1750,111 @@ def run_batch(
                             "opts": opts,
                         })
 
-                    admit_plan = plan_admit(
-                        cands,
-                        cards=card_ids,
-                        acct_rem_by_card=acct_rem_by_card,
-                        free_rem_by_card=free_rem_by_card,
-                        slot_cap_by_card=slot_cap_by_card,
-                        running_cnt_by_card=running_cnt,
-                        running_models_by_card=running_models,
-                        card_total_gb=card_totals,
-                        cpu_rem=cpu_rem,
-                        ram_rem=ram_rem,
-                        group_rem=group_rem,
-                        perf_profile=pprof,
-                        gpu_name=g_name,
-                        enable_rollout=enable_rollout,
-                        edges=edges,
-                    )
+                    # Machine-wide OS-kernel exclusive GPU lock + NVML foreign-process anti-collision guard:
+                    # Never co-load two models from separate agents/processes onto the same GPU!
+                    ext_blocked: dict[int, tuple[str, Any]] = {}
+                    probed_locks: list[int] = []
+                    if eff_exclusive_lock:
+                        lead_lbl = gpu_ready[0]
+                        for g in card_ids:
+                            if running_cnt.get(g, 0) > 0:
+                                continue
+                            if g not in held_gpu_locks:
+                                ok_lk, lk_key, owner_inf = gpu_lock_mod.try_acquire_gpu_lock(
+                                    g, owner="velarun", label=lead_lbl
+                                )
+                                if not ok_lk:
+                                    ext_blocked[g] = ("lock", owner_inf)
+                                    continue
+                                foreign_hit = _detect_foreign_cuda_proc(g)
+                                if foreign_hit is not None:
+                                    gpu_lock_mod.release_gpu_lock(lk_key)
+                                    ext_blocked[g] = ("nvml", foreign_hit)
+                                    continue
+                                held_gpu_locks[g] = lk_key
+                                probed_locks.append(g)
+                    avail_cards = [g for g in card_ids if g not in ext_blocked]
 
-                    # Solo fallback: if nothing is running on an idle card and a job's estimate slightly
-                    # exceeds card budget, still run the smallest rung solo rather than deadlocking.
-                    if not admit_plan and not inflight and cands:
-                        idle_g = card_ids[0]
-                        top_c = max(cands, key=lambda c: c["prio_w"])
-                        smallest_opt = min(top_c["opts"], key=lambda o: o["cost"])
-                        admit_plan = [(idle_g, top_c, smallest_opt)]
+                    if not avail_cards:
+                        now_lk = time.monotonic()
+                        if ext_lock_wait_since is None:
+                            ext_lock_wait_since = now_lk
+                        waited_lk = now_lk - ext_lock_wait_since
+                        g0_b = card_ids[0]
+                        b_kind, b_info = ext_blocked[g0_b]
+                        g0_key = gpu_lock_mod.gpu_lock_key(g0_b)
+                        if eff_lock_timeout_s <= 0.0 or waited_lk >= eff_lock_timeout_s:
+                            if b_kind == "nvml":
+                                t_msg = gpu_lock_mod.format_timeout_message(
+                                    g0_key,
+                                    waited_s=waited_lk,
+                                    timeout_s=eff_lock_timeout_s,
+                                    foreign_pid=b_info[0],
+                                    foreign_vram_gb=b_info[1],
+                                )
+                            else:
+                                t_msg = gpu_lock_mod.format_timeout_message(
+                                    g0_key,
+                                    waited_s=waited_lk,
+                                    timeout_s=eff_lock_timeout_s,
+                                    owner_info=b_info,
+                                )
+                            print(runlog.paint(t_msg, "orange_red"), file=sys.stderr, flush=True)
+                            for nm_b in list(gpu_ready):
+                                if nm_b in pending:
+                                    pending.remove(nm_b)
+                                    fail_list.append((nm_b, t_msg))
+                                    fail_set.add(nm_b)
+                                    if on_job_done:
+                                        on_job_done(nm_b, False, waited_lk, 1)
+                            ext_lock_wait_since = None
+                            admit_plan = []
+                        else:
+                            if (now_lk - ext_lock_last_log) >= 15.0:
+                                if b_kind == "nvml":
+                                    w_msg = gpu_lock_mod.format_wait_message(
+                                        g0_key,
+                                        waited_s=waited_lk,
+                                        timeout_s=eff_lock_timeout_s,
+                                        foreign_pid=b_info[0],
+                                        foreign_vram_gb=b_info[1],
+                                    )
+                                else:
+                                    w_msg = gpu_lock_mod.format_wait_message(
+                                        g0_key,
+                                        owner_info=b_info,
+                                        waited_s=waited_lk,
+                                        timeout_s=eff_lock_timeout_s,
+                                    )
+                                print(runlog.paint(w_msg, "yellow"), file=sys.stderr, flush=True)
+                                ext_lock_last_log = now_lk
+                            admit_plan = []
+                    else:
+                        ext_lock_wait_since = None
+                        admit_plan = plan_admit(
+                            cands,
+                            cards=avail_cards,
+                            acct_rem_by_card=acct_rem_by_card,
+                            free_rem_by_card=free_rem_by_card,
+                            slot_cap_by_card=slot_cap_by_card,
+                            running_cnt_by_card=running_cnt,
+                            running_models_by_card=running_models,
+                            card_total_gb=card_totals,
+                            cpu_rem=cpu_rem,
+                            ram_rem=ram_rem,
+                            group_rem=group_rem,
+                            perf_profile=pprof,
+                            gpu_name=g_name,
+                            enable_rollout=enable_rollout,
+                            edges=edges,
+                        )
+
+                        # Solo fallback: ONLY on an idle, lock-owned, foreign-free card (never collide with another agent!)
+                        if not admit_plan and not inflight and cands and avail_cards:
+                            idle_g = avail_cards[0]
+                            top_c = max(cands, key=lambda c: c["prio_w"])
+                            smallest_opt = min(top_c["opts"], key=lambda o: o["cost"])
+                            admit_plan = [(idle_g, top_c, smallest_opt)]
 
                     admitted_now = 0
                     for dev, cand, opt in admit_plan:
@@ -1734,6 +1868,10 @@ def run_batch(
                         pending.remove(nm)
                         _submit_job(by_name[nm], dev, opt["variant"], float(opt["cost"]))
                         admitted_now += 1
+                    # Release any speculatively probed locks for cards that received no job on this tick
+                    for g_p in probed_locks:
+                        if running_cnt.get(g_p, 0) == 0 and g_p in held_gpu_locks:
+                            gpu_lock_mod.release_gpu_lock(held_gpu_locks.pop(g_p))
                     if admitted_now > 0:
                         starve_since = None
 
@@ -1781,6 +1919,9 @@ def run_batch(
     finally:
         monitor.stop()
         pool.shutdown(wait=True)
+        for _g_rem, _lk_rem in list(held_gpu_locks.items()):
+            gpu_lock_mod.release_gpu_lock(_lk_rem)
+        held_gpu_locks.clear()
 
     wall_s = round(time.monotonic() - t_batch0, 2)
     st["wall_s"] = wall_s
@@ -1945,6 +2086,8 @@ class Scheduler:
             allow_multilane_upshift=opts.allow_multilane_upshift,
             enable_rollout=opts.enable_rollout,
             write_failed_json=opts.write_failed_json,
+            exclusive_gpu_lock=opts.exclusive_gpu_lock,
+            gpu_lock_timeout_s=opts.gpu_lock_timeout_s,
             nogo_check=opts.nogo_check,
         )
         if st.get("deadline_stopped"):

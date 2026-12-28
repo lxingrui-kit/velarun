@@ -1,7 +1,16 @@
 """Host detection, hardware profiling, warm state, cloud shutdown, and orphan reaper."""
 
-from velarun.host import colab_watchdog, live_status
+from velarun.host import colab_watchdog, gpu_lock, live_status
 from velarun.host.colab_watchdog import call_colab_runtime_unassign
+from velarun.host.gpu_lock import (
+    GPUExclusiveLock,
+    GPUExclusiveLockTimeoutError,
+    acquire_gpu_lock,
+    gpu_exclusive_lock,
+    gpu_lock_key,
+    release_gpu_lock,
+    try_acquire_gpu_lock,
+)
 from velarun.host.detector import (
     IS_COLAB,
     IS_LOCAL,
@@ -57,10 +66,13 @@ from velarun.host.warm_state import (
 
 __all__ = [
     "DEFAULT_SCALE_VRAM",
+    "GPUExclusiveLock",
+    "GPUExclusiveLockTimeoutError",
     "IS_COLAB",
     "IS_LOCAL",
     "IS_VAST",
     "LiveStatusRenderer",
+    "acquire_gpu_lock",
     "call_colab_runtime_unassign",
     "clear_warm_state",
     "colab_cell",
@@ -71,7 +83,10 @@ __all__ = [
     "cpu_single_core_bench",
     "cpu_single_core_info",
     "default_vram",
+    "gpu_exclusive_lock",
     "gpu_info",
+    "gpu_lock",
+    "gpu_lock_key",
     "gpu_summary",
     "is_bootstrap_warm",
     "is_colab",
@@ -96,12 +111,14 @@ __all__ = [
     "record_resolved_model",
     "record_vram_peak",
     "refuse_local",
+    "release_gpu_lock",
     "render_colab_cell",
     "run_colab_launcher",
     "scan",
     "stop_cmds",
     "stop_pod",
     "tail_lines",
+    "try_acquire_gpu_lock",
     "update_warm_state",
     "vast_action",
     "vast_api_key",
