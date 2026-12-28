@@ -502,6 +502,7 @@ class EvalBatchPlugin(DefaultTaskPlugin):
         scripts: tuple[str, ...] = (),
         hot_upshift: bool = True,
         roofline_knee: float = 64.0,
+        require_batch_flag: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -516,6 +517,14 @@ class EvalBatchPlugin(DefaultTaskPlugin):
         self.eval_scripts = frozenset(tuple(eval_scripts or ()) + tuple(scripts or ()))
         self.hot_upshift = True
         self.roofline_knee = float(roofline_knee)
+        self.require_batch_flag = bool(require_batch_flag)
+
+    def matches_eval_script(self, cmd: str) -> bool:
+        """Return True when `eval_scripts` is configured and `cmd` invokes one of those scripts."""
+        if not self.eval_scripts:
+            return False
+        toks = cmd_tokens(cmd)
+        return any(os.path.basename(t) in self.eval_scripts for t in toks)
 
     @staticmethod
     def parse_eval_bs(cmd: str) -> int | None:
@@ -543,7 +552,11 @@ class EvalBatchPlugin(DefaultTaskPlugin):
             return False
         if job_attrs and str(job_attrs.get("fixed_batch", "")).lower() in ("1", "true", "yes"):
             return False
-        return self.is_eval_flex(cmd)
+        if self.is_eval_flex(cmd):
+            return True
+        # Matching `eval_scripts` injects `VR_EVAL_BS_CTRL` directly even if CLI omitted `--batch-size`
+        # (unless `require_batch_flag=True`, which fails fast at t=0.0s before spawning the process).
+        return (not self.require_batch_flag) and self.matches_eval_script(cmd)
 
     def estimate_eval_vram(
         self,
@@ -607,6 +620,7 @@ class AdaptiveTaskPlugin(FlexBatchPlugin):
         eval_scripts: tuple[str, ...] = (),
         hot_upshift: bool = True,
         roofline_knee: float = 64.0,
+        require_batch_flag: bool = False,
         **kwargs,
     ) -> None:
         super().__init__(**kwargs)
@@ -615,10 +629,18 @@ class AdaptiveTaskPlugin(FlexBatchPlugin):
             eval_scripts=eval_scripts,
             hot_upshift=hot_upshift,
             roofline_knee=roofline_knee,
+            require_batch_flag=require_batch_flag,
             namespace=self._namespace,
             fallback_vram_gb=self._fallback_vram_gb,
             static_vram_by_scale=self._static_vram,
         )
+
+    def matches_eval_script(self, cmd: str) -> bool:
+        return self._eval.matches_eval_script(cmd)
+
+    @property
+    def require_batch_flag(self) -> bool:
+        return self._eval.require_batch_flag
 
     def is_hot_eval_bs(self, cmd: str, job_attrs: dict[str, str] | None = None) -> bool:
         if self.is_flex(cmd):

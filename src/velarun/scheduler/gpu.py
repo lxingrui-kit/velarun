@@ -1172,6 +1172,32 @@ def _autoprof_hook_dir() -> str:
     return str(Path(__file__).resolve().parent.parent / "profiler" / "hook")
 
 
+def _hf_model_is_locally_cached(model_id: str | None, env: dict[str, str] | None = None) -> bool:
+    """Return True if `model_id` is an existing local directory or has a cached HF hub snapshot on disk."""
+    raw = str(model_id or "").strip()
+    if not raw:
+        return False
+    if os.path.isdir(raw):
+        return True
+    e = env if env is not None else os.environ
+    hub_cache = e.get("HF_HUB_CACHE") or e.get("HUGGINGFACE_HUB_CACHE")
+    if not hub_cache:
+        hf_home = e.get("HF_HOME") or os.path.join(os.path.expanduser("~"), ".cache", "huggingface")
+        hub_cache = os.path.join(hf_home, "hub")
+    repo_dir = os.path.join(hub_cache, "models--" + raw.replace("/", "--"))
+    snaps_dir = os.path.join(repo_dir, "snapshots")
+    if not os.path.isdir(snaps_dir):
+        return False
+    try:
+        for entry in os.listdir(snaps_dir):
+            full = os.path.join(snaps_dir, entry)
+            if os.path.isdir(full) and os.path.isfile(os.path.join(full, "config.json")):
+                return True
+    except OSError:
+        return False
+    return False
+
+
 def task_env(
     device: int | None = None,
     *,
@@ -1189,6 +1215,8 @@ def task_env(
     autoprof_job: str | None = None,
     autoprof_root: str | None = None,
     worker_tmpdir: str | None = None,
+    offline_if_cached: bool = False,
+    model_hint: str | None = None,
 ) -> dict[str, str]:
     """Construct isolated child process environment (GPU visibility, allocator hygiene, tmpdir, IPC, autoprof)."""
     env = dict(os.environ if base is None else base)
@@ -1201,6 +1229,15 @@ def task_env(
     env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
     env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
     env.setdefault("USE_HUB_KERNELS", "0")
+    env.setdefault("TRANSFORMERS_NO_ADVISORY_WARNINGS", "1")
+    env.setdefault("HF_HUB_ETAG_TIMEOUT", "5")
+    env.setdefault("HF_HUB_DOWNLOAD_TIMEOUT", "30")
+    want_offline = bool(offline_if_cached) or (
+        str(env.get("VR_OFFLINE_IF_CACHED", "")).strip().lower() in ("1", "true", "yes")
+    )
+    if want_offline and _hf_model_is_locally_cached(model_hint, env):
+        env.setdefault("HF_HUB_OFFLINE", "1")
+        env.setdefault("TRANSFORMERS_OFFLINE", "1")
     if os.name == "posix" and env.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
         # Cap glibc per-thread malloc arenas and fix mmap threshold at 512 KiB so >=1 MiB
         # CPU tensor/state buffers unmap back to Linux immediately on free() instead of

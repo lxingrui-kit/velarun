@@ -136,6 +136,7 @@ class SchedOptions:
     write_failed_json: bool = True
     exclusive_gpu_lock: bool | None = None
     gpu_lock_timeout_s: float | None = None
+    offline_if_cached: bool = False
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
 
 
@@ -361,6 +362,7 @@ def run_batch(
     write_failed_json: bool = True,
     exclusive_gpu_lock: bool | None = None,
     gpu_lock_timeout_s: float | None = None,
+    offline_if_cached: bool = False,
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None,
 ) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
@@ -462,23 +464,34 @@ def run_batch(
             str(k): dict(v) for k, v in (wdoc.get("oom_context") or {}).items() if isinstance(v, dict)
         }
 
-    # Pre-compute variants, families, ranks
+    # Pre-compute variants, families, ranks (0.0s pre-launch EvalBatchPlugin handshake validation!)
     if runner is None:
         from velarun.worker.batch_client import VelarunBypassError
 
         for j in job_list:
             if j.cpu or j.fixed_batch:
                 continue
-            if EvalBatchPlugin.parse_eval_bs(j.cmd) is not None:
+            has_eval_flag = EvalBatchPlugin.parse_eval_bs(j.cmd) is not None
+            matches_eval_sc = bool(
+                hasattr(plug, "matches_eval_script") and plug.matches_eval_script(j.cmd)
+            )
+            if matches_eval_sc and (not has_eval_flag) and bool(getattr(plug, "require_batch_flag", False)):
+                raise VelarunBypassError(
+                    f"GPU eval job {j.name!r} matched eval_scripts ({j.cmd!r}) but is missing "
+                    "`--batch-size` / `--eval-bs` (checked at t=0.0s before launch)! "
+                    "Add `--batch-size <N>` to the command or set `require_batch_flag=False` on EvalBatchPlugin."
+                )
+            if has_eval_flag or matches_eval_sc:
                 if not enable_hot_eval_bs:
                     raise VelarunBypassError(
-                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs but `enable_hot_eval_bs=False`! "
-                        "Disabling live hot eval batch upshift is FORBIDDEN in VelaRun strict mode."
+                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs (or matches eval_scripts) "
+                        "but `enable_hot_eval_bs=False`! Disabling live hot eval batch upshift is FORBIDDEN "
+                        "in VelaRun strict mode."
                     )
                 if not (hasattr(plug, "is_hot_eval_bs") and bool(plug.is_hot_eval_bs(j.cmd, attrs_map.get(j.name)))):
                     raise VelarunBypassError(
-                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs but Scheduler plugin "
-                        f"`{type(plug).__name__}` does not enable hot eval upshift! "
+                        f"GPU eval job {j.name!r} carries --batch-size/--eval-bs (or matches eval_scripts) "
+                        f"but Scheduler plugin `{type(plug).__name__}` does not enable hot eval upshift! "
                         "Pass `plugin=EvalBatchPlugin()` or `plugin=AdaptiveTaskPlugin()`."
                     )
 
@@ -795,14 +808,17 @@ def run_batch(
             and bool(plug.is_hot_eval_bs(var.cmd, attrs_map.get(job.name)))
         )
         if is_hot and runner is None:
+            has_cli_bs = EvalBatchPlugin.parse_eval_bs(var.cmd) is not None
             base_bs = var.eval_bs or var.micro_bs or 1
             init_bs = base_bs
             if var.profile_key in warm_eval_safe:
                 init_bs = max(init_bs, warm_eval_safe[var.profile_key])
             if var.profile_key in warm_oom_caps and warm_oom_caps[var.profile_key] <= init_bs:
                 init_bs = max(1, warm_oom_caps[var.profile_key] - 1)
-            if init_bs != base_bs:
+            if has_cli_bs and init_bs != base_bs:
                 launch_cmd = EvalBatchPlugin.rewrite_eval_bs(var.cmd, init_bs)
+                warm_bs_override = init_bs
+            elif (not has_cli_bs) and init_bs > 1:
                 warm_bs_override = init_bs
             ctrl = EvalBatchController(job.name, init_bs, ctrl_dir=log_dir, max_bs=max_eval_bs)
             if var.profile_key in warm_oom_caps:
@@ -846,6 +862,7 @@ def run_batch(
                 worker_tmpdir = None
         cancel_ev = threading.Event()
         ram_recycle_ev = threading.Event()
+        model_hint_val = plug.model_key(var.cmd) if hasattr(plug, "model_key") else None
         env = task_env(
             device=None if job.cpu else dev,
             cpu=job.cpu,
@@ -861,6 +878,8 @@ def run_batch(
             autoprof_job=job.name,
             autoprof_root=root,
             worker_tmpdir=worker_tmpdir,
+            offline_if_cached=offline_if_cached,
+            model_hint=model_hint_val,
         )
         if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
@@ -2088,6 +2107,7 @@ class Scheduler:
             write_failed_json=opts.write_failed_json,
             exclusive_gpu_lock=opts.exclusive_gpu_lock,
             gpu_lock_timeout_s=opts.gpu_lock_timeout_s,
+            offline_if_cached=opts.offline_if_cached,
             nogo_check=opts.nogo_check,
         )
         if st.get("deadline_stopped"):

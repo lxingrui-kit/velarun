@@ -543,6 +543,7 @@ class AutoProfSampler:
         self._incl_func: Counter[str] = Counter()
         self._func_lines: dict[str, Counter[int]] = {}
         self._func_buckets: dict[str, Counter[str]] = {}
+        self._func_leaves: dict[str, Counter[str]] = {}
         self._buckets: Counter[str] = Counter()
         self._counters: Counter[str] = Counter()
         self._metrics: dict[str, Any] = {}
@@ -655,6 +656,7 @@ class AutoProfSampler:
 
         leaf_bucket: str | None = None
         leaf_ext_label: str | None = None
+        gc_leaf_hit: bool = False
         innermost_proj: tuple[str, int] | None = None
         innermost_proj_raw: tuple[str, int] | None = None
         seen_proj_funcs: set[str] = set()
@@ -690,6 +692,11 @@ class AutoProfSampler:
             else:
                 ext_bucket, _, ext_lbl = ext_meta.partition("\t")
                 if leaf_ext_label is None and ext_lbl and not ext_lbl.startswith(("threading:", "selectors:", "queue:")):
+                    if not gc_leaf_hit:
+                        src_ln = linecache.getline(code.co_filename, int(cur.f_lineno))
+                        if "gc.collect(" in src_ln:
+                            gc_leaf_hit = True
+                            ext_lbl = f"{ext_lbl}[gc.collect]"
                     leaf_ext_label = ext_lbl
                 if leaf_bucket is None and ext_bucket != "pure_python":
                     leaf_bucket = ext_bucket
@@ -708,10 +715,11 @@ class AutoProfSampler:
             bucket = line_bucket
         else:
             bucket = leaf_bucket or "pure_python"
+        ext_culprit = leaf_ext_label if leaf_ext_label else f"<external>:{bucket}"
         culprit_ref = (
             f"{innermost_proj[0]}:L{innermost_proj[1]}"
             if innermost_proj is not None
-            else f"<external>:{bucket}"
+            else ext_culprit
         )
         now_s = time.time()
         with self._lock:
@@ -723,13 +731,17 @@ class AutoProfSampler:
                 self._self_func[fkey] += 1
                 self._func_lines.setdefault(fkey, Counter())[ln] += 1
                 self._func_buckets.setdefault(fkey, Counter())[bucket] += 1
+                if leaf_ext_label:
+                    self._func_leaves.setdefault(fkey, Counter())[leaf_ext_label] += 1
             else:
-                ext_key = f"<external>:{bucket}"
-                self._self_func[ext_key] += 1
+                self._self_func[ext_culprit] += 1
+                self._func_buckets.setdefault(ext_culprit, Counter())[bucket] += 1
+                if leaf_ext_label:
+                    self._func_leaves.setdefault(ext_culprit, Counter())[leaf_ext_label] += 1
             if self._current_segment is not None:
                 self._segment_samples += 1
                 self._segment_buckets[bucket] += 1
-                seg_k = innermost_proj[0] if innermost_proj is not None else f"<external>:{bucket}"
+                seg_k = innermost_proj[0] if innermost_proj is not None else ext_culprit
                 self._segment_self_func[seg_k] += 1
             if not self._startup_done:
                 self._startup_samples += 1
@@ -851,6 +863,7 @@ class AutoProfSampler:
             incl_copy = dict(self._incl_func)
             lines_copy = {k: v.most_common(1) for k, v in self._func_lines.items()}
             fbuckets_copy = {k: v.most_common(1) for k, v in self._func_buckets.items()}
+            fleaves_copy = {k: v.most_common(1) for k, v in self._func_leaves.items()}
             counters_copy = {k: int(v) for k, v in self._counters.items()}
             metrics_copy = dict(self._metrics)
             gpu_tel_copy = self._build_gpu_telemetry_locked(elapsed_s)
@@ -874,14 +887,29 @@ class AutoProfSampler:
             hot_line = f"{fkey}:L{top_ln[0][0]}" if top_ln else fkey
             top_b = fbuckets_copy.get(fkey)
             via = top_b[0][0] if top_b else "pure_python"
-            top_funcs.append({
+            top_lf = fleaves_copy.get(fkey)
+            leaf_lbl = top_lf[0][0] if top_lf else ""
+            if (
+                leaf_lbl
+                and leaf_lbl != hot_line
+                and leaf_lbl != fkey
+                and (
+                    leaf_lbl.startswith(("velarun:", "gc:", "ssl:", "huggingface_hub:"))
+                    or "[gc.collect]" in leaf_lbl
+                )
+            ):
+                hot_line = f"{hot_line} ({leaf_lbl})"
+            tf_rec: dict[str, Any] = {
                 "func": fkey,
                 "self_pct": round(self_pct, 1),
                 "incl_pct": round(incl_pct, 1),
                 "est_s": round(est_s, 1),
                 "hot_line": hot_line,
                 "via": via,
-            })
+            }
+            if leaf_lbl:
+                tf_rec["leaf"] = leaf_lbl
+            top_funcs.append(tf_rec)
 
         anomalies = (
             []

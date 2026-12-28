@@ -691,6 +691,51 @@ class ByteBudgetCache(Generic[K, V]):
         self.clear()
 
 
+def _process_rss_bytes_fast() -> int:
+    """Best-effort fast (<0.05 ms) current process RSS in bytes (0 if unavailable)."""
+    if os.name == "posix":
+        try:
+            with open("/proc/self/statm", encoding="ascii") as fh:
+                parts = fh.read().split()
+            if len(parts) >= 2:
+                return int(parts[1]) * int(os.sysconf("SC_PAGE_SIZE"))
+        except Exception:
+            return 0
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            hproc = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
+                return int(pmc.WorkingSetSize)
+        except Exception:
+            return 0
+    return 0
+
+
+_LAST_SCOPE_GC_TS: float = 0.0
+_LAST_SCOPE_GC_RSS_B: int = 0
+_DEFAULT_SCOPE_GC_COOLDOWN_S: float = 10.0
+_SCOPE_GC_RSS_GROWTH_B: int = 128 * 1024 * 1024
+_SCOPE_GC_FREED_BYTES_THRESH: int = 32 * 1024 * 1024
+
+
 class ResourceScope:
     """Unified Pythonic RAII scope (`ExitStack`) combining hooks, patches, caches, tempdirs & GC.
 
@@ -700,16 +745,32 @@ class ResourceScope:
             scope.hooks.add(layer, my_hook)
             scope.patches.patch(obj, "fn", wrapped_fn)
             tmp = scope.tempdir()
-        # Deterministic LIFO teardown + gc.collect() + trim_host_heap() on normal exit OR error!
+        # Deterministic LIFO teardown; skips expensive full-heap `gc.collect()` when only
+        # lightweight hooks/patches were used, and applies cooldown/RSS gating otherwise!
     """
 
-    def __init__(self, label: str = "scope", *, trim_on_exit: bool = True) -> None:
+    def __init__(
+        self,
+        label: str = "scope",
+        *,
+        trim_on_exit: bool = True,
+        gc_cooldown_s: float | None = None,
+    ) -> None:
         self.label = str(label)
         self.trim_on_exit = bool(trim_on_exit)
+        if gc_cooldown_s is not None:
+            self._gc_cooldown_s = max(0.0, float(gc_cooldown_s))
+        else:
+            raw_cd = os.environ.get("VR_SCOPE_GC_COOLDOWN_S", "").strip()
+            try:
+                self._gc_cooldown_s = max(0.0, float(raw_cd)) if raw_cd else _DEFAULT_SCOPE_GC_COOLDOWN_S
+            except ValueError:
+                self._gc_cooldown_s = _DEFAULT_SCOPE_GC_COOLDOWN_S
         self._stack = ExitStack()
         self.hooks = ScopedHookGroup()
         self.patches = ScopedPatchGroup()
         self._caches: list[ByteBudgetCache[Any, Any]] = []
+        self._used_heavy_resources: bool = False
         self._closed: bool = False
         self._entered: bool = False
         self._stack.callback(self.hooks.remove_all)
@@ -724,6 +785,7 @@ class ResourceScope:
         reject_oversized: bool = True,
     ) -> ByteBudgetCache[Any, Any]:
         """Create a GC-governed `ByteBudgetCache` bound to this scope's lifetime."""
+        self._used_heavy_resources = True
         c: ByteBudgetCache[Any, Any] = ByteBudgetCache(
             max_mb=max_mb,
             max_entries=max_entries,
@@ -737,29 +799,56 @@ class ResourceScope:
 
     def tempdir(self, prefix: str = "vr_scope_") -> str:
         """Create a private scratch directory automatically deleted when this scope exits."""
+        self._used_heavy_resources = True
         d = tempfile.mkdtemp(prefix=prefix)
         self._stack.callback(shutil.rmtree, d, True)
         return d
 
     def enter_context(self, cm: Any) -> Any:
         """Enter any context manager (e.g. an inference engine or file) and auto-exit on scope close."""
+        self._used_heavy_resources = True
         return self._stack.enter_context(cm)
 
     def callback(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
         """Register an arbitrary LIFO cleanup callback."""
+        self._used_heavy_resources = True
         self._stack.callback(fn, *args, **kwargs)
 
-    def close(self) -> None:
+    def close(self, *, force_gc: bool = False) -> None:
+        global _LAST_SCOPE_GC_TS, _LAST_SCOPE_GC_RSS_B
         if self._closed:
             return
         self._closed = True
+        freed_cache_bytes = 0
+        for c in self._caches:
+            try:
+                freed_cache_bytes += int(getattr(c, "total_bytes", getattr(c, "nbytes", 0)) or 0)
+            except Exception:
+                pass
         try:
             self._stack.close()
         finally:
             self._caches.clear()
             if self.trim_on_exit:
-                gc.collect()
-                trim_host_heap()
+                should_gc = bool(force_gc)
+                if not should_gc and (self._used_heavy_resources or freed_cache_bytes > 0):
+                    if freed_cache_bytes >= _SCOPE_GC_FREED_BYTES_THRESH or self._gc_cooldown_s <= 0.0:
+                        should_gc = True
+                    else:
+                        now_m = time.monotonic()
+                        if _LAST_SCOPE_GC_TS <= 0.0 or (now_m - _LAST_SCOPE_GC_TS) >= self._gc_cooldown_s:
+                            should_gc = True
+                        else:
+                            cur_rss = _process_rss_bytes_fast()
+                            if cur_rss > 0 and _LAST_SCOPE_GC_RSS_B > 0 and (cur_rss - _LAST_SCOPE_GC_RSS_B) >= _SCOPE_GC_RSS_GROWTH_B:
+                                should_gc = True
+                if should_gc:
+                    gc.collect()
+                    trim_host_heap()
+                    _LAST_SCOPE_GC_TS = time.monotonic()
+                    rss_after = _process_rss_bytes_fast()
+                    if rss_after > 0:
+                        _LAST_SCOPE_GC_RSS_B = rss_after
 
     def __enter__(self) -> "ResourceScope":
         self._entered = True
@@ -783,9 +872,14 @@ class ResourceScope:
                 pass
 
 
-def resource_scope(label: str = "scope", *, trim_on_exit: bool = True) -> ResourceScope:
+def resource_scope(
+    label: str = "scope",
+    *,
+    trim_on_exit: bool = True,
+    gc_cooldown_s: float | None = None,
+) -> ResourceScope:
     """Create a unified Pythonic `ResourceScope` context manager."""
-    return ResourceScope(label=label, trim_on_exit=trim_on_exit)
+    return ResourceScope(label=label, trim_on_exit=trim_on_exit, gc_cooldown_s=gc_cooldown_s)
 
 
 __all__ = [
