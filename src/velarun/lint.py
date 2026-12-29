@@ -1239,6 +1239,7 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
     eval_ctl_call_count = 0
     eval_ctl_used_vars: set[str] = set()
     uses_celeris_resumable_helper = False
+    has_declarative_celeris = False
 
     parent_map: dict[ast.AST, ast.AST] = {}
     for par in ast.walk(tree):
@@ -1310,6 +1311,14 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
                 if _root_attr_name(node.func.value).lower() == "json":
                     writes_json = True
 
+            if cn in ("Celeris", "InferenceEngine"):
+                _explicit_dis = False
+                for kw in node.keywords:
+                    if kw.arg == "batch_ctl" and isinstance(kw.value, ast.Constant) and kw.value.value in (None, False, "none"):
+                        _explicit_dis = True
+                        break
+                if not _explicit_dis:
+                    has_declarative_celeris = True
             if cn in ("EvalBatchClient", "EvalBatchWorker"):
                 eval_ctl_call_count += 1
                 par = parent_map.get(node)
@@ -1347,10 +1356,13 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
 
     has_used_eval_batch_client = (
         uses_celeris_resumable_helper
+        or has_declarative_celeris
         or eval_ctl_inline_used
         or bool(eval_ctl_assigned_vars & eval_ctl_used_vars)
     )
-    has_dead_eval_batch_client = (eval_ctl_call_count > 0) and (not has_used_eval_batch_client)
+    has_dead_eval_batch_client = (eval_ctl_call_count > 0) and (
+        not (eval_ctl_inline_used or bool(eval_ctl_assigned_vars & eval_ctl_used_vars))
+    )
 
     return {
         "uses_inference": uses_inference,
@@ -1361,6 +1373,7 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
         "has_subprocess_worker_target": has_subprocess_worker_target,
         "model_var_names": model_var_names,
         "celeris_var_names": celeris_var_names,
+        "has_declarative_celeris": has_declarative_celeris,
         "has_used_eval_batch_client": has_used_eval_batch_client,
         "has_dead_eval_batch_client": has_dead_eval_batch_client,
     }
@@ -1397,8 +1410,21 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     has_subprocess_exec: bool = bool(markers["has_subprocess_exec"])
     has_subprocess_worker_target: bool = bool(markers["has_subprocess_worker_target"])
     model_var_names: set[str] = markers["model_var_names"]
+    has_declarative_celeris: bool = bool(markers.get("has_declarative_celeris", False))
     has_used_eval_batch_client: bool = bool(markers["has_used_eval_batch_client"])
     has_dead_eval_batch_client: bool = bool(markers["has_dead_eval_batch_client"])
+
+    def _small_bs_cap_literal(vnode: ast.AST, cur_env: dict[str, object], *, upper: int = 64) -> int | None:
+        """Detect hardcoded small BS cap literals (`2 <= c <= upper`) or `min(16, ...)` / `max(16, ...)` expressions."""
+        ok_v, val_v = _const_val(vnode, cur_env)
+        if ok_v and isinstance(val_v, int) and not isinstance(val_v, bool) and 2 <= val_v <= upper:
+            return int(val_v)
+        if isinstance(vnode, ast.Call) and _call_name(vnode) in ("min", "max"):
+            for arg in vnode.args:
+                hit = _small_bs_cap_literal(arg, cur_env, upper=upper)
+                if hit is not None:
+                    return hit
+        return None
 
     fname = p_obj.name.lower()
     is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
@@ -1606,18 +1632,50 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 message="EvalBatchClient(..., 1) locks max_batch_size=1 and defeats hot upshifting.",
                             )
                         )
-                for kw_name, _vnode, ok_c, val, kln in eff_kws:
-                    if kw_name == "max_batch_size" and ok_c and val == 1:
-                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
-                            findings.append(
-                                LintFinding(
-                                    path=path,
-                                    lineno=kln,
-                                    priority="P0",
-                                    code="LOCKED_EVAL_BS_ONE",
-                                    message="EvalBatchClient(max_batch_size=1) is a hollow bypass locking batch size to 1.",
+                for kw_name, vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "max_batch_size":
+                        if ok_c and val == 1:
+                            if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                findings.append(
+                                    LintFinding(
+                                        path=path,
+                                        lineno=kln,
+                                        priority="P0",
+                                        code="LOCKED_EVAL_BS_ONE",
+                                        message="EvalBatchClient(max_batch_size=1) is a hollow bypass locking batch size to 1.",
+                                    )
                                 )
+                        elif not is_internal and not is_test:
+                            small_cap = _small_bs_cap_literal(vnode, env, upper=64)
+                            if small_cap is not None and not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                findings.append(
+                                    LintFinding(
+                                        path=path,
+                                        lineno=kln,
+                                        priority="P0",
+                                        code="HARDCODED_BS_CAP",
+                                        message=(
+                                            f"Hardcoded small BS ceiling `max_batch_size` (contains {small_cap} <= 64) "
+                                            "throttles 40G-96G GPUs! Omit `EvalBatchClient` (let `Celeris` own BS automatically) "
+                                            "or use `max_batch_size=0` (uncapped) / `# celeris-allow: <reason>`."
+                                        ),
+                                    )
+                                )
+                if has_declarative_celeris and is_eval_script and not is_internal and not is_test:
+                    if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P1",
+                                code="MANUAL_BS_CONTROL_BOILERPLATE",
+                                message=(
+                                    "Manual `EvalBatchClient(...)` boilerplate is unnecessary when using `Celeris(...)`! "
+                                    "`Celeris` auto-manages VRAM pool sizing & `velarun` BS IPC declaratively; delete "
+                                    "manual BS wiring or use `override=EngineOverride(...)` / `# celeris-allow: <reason>`."
+                                ),
                             )
+                        )
 
             if cname == "OomBackoffController":
                 for kw_name, _vnode, ok_c, val, kln in eff_kws:
@@ -1634,18 +1692,35 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             )
 
             if cname == "poll_batch":
-                for kw_name, _vnode, ok_c, val, kln in eff_kws:
-                    if kw_name == "cap" and ok_c and val == 1:
-                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
-                            findings.append(
-                                LintFinding(
-                                    path=path,
-                                    lineno=kln,
-                                    priority="P0",
-                                    code="LOCKED_EVAL_BS_ONE",
-                                    message="`poll_batch(..., cap=1)` artificially clamps dynamic upshift to B=1.",
+                for kw_name, vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "cap":
+                        if ok_c and val == 1:
+                            if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                findings.append(
+                                    LintFinding(
+                                        path=path,
+                                        lineno=kln,
+                                        priority="P0",
+                                        code="LOCKED_EVAL_BS_ONE",
+                                        message="`poll_batch(..., cap=1)` artificially clamps dynamic upshift to B=1.",
+                                    )
                                 )
-                            )
+                        elif not is_internal and not is_test:
+                            small_cap = _small_bs_cap_literal(vnode, env, upper=64)
+                            if small_cap is not None and not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                findings.append(
+                                    LintFinding(
+                                        path=path,
+                                        lineno=kln,
+                                        priority="P0",
+                                        code="HARDCODED_BS_CAP",
+                                        message=(
+                                            f"`poll_batch(..., cap=...)` hardcodes a small BS cap ({small_cap} <= 64) "
+                                            "that starves large-VRAM GPUs! Let `Celeris` manage BS declaratively without `cap=` "
+                                            "or annotate `# celeris-allow: <reason>`."
+                                        ),
+                                    )
+                                )
 
             # 1) Raw HF `model.generate(...)` or `getattr(model, "generate")(...)` bypassing Celeris
             if isinstance(node.func, ast.Attribute) and node.func.attr == "generate":
@@ -1718,28 +1793,72 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                             )
                         )
 
-            # 1b) Celeris / ContinuousBatchDecoder invoked in a velarun-importing file WITHOUT batch_ctl= (or batch_ctl=None!)
+            # 1b) Celeris / ContinuousBatchDecoder BS & pool anti-bypass + declarative guardrails:
+            #   - `Celeris` / `InferenceEngine` auto-wires `batch_ctl="auto"` & `vram_utilization="auto"` by default!
+            #     Only flag `MISSING_BATCH_CTL_WIRE` if caller EXPLICITLY disables `batch_ctl=None/False/"none"`.
+            #   - Low-level `ContinuousBatchDecoder` still requires explicit `batch_ctl=`.
+            #   - Flag hardcoded `num_blocks=<int>` or `vram_utilization=None` on `Celeris` (`HARDCODED_POOL_CAP`)
+            #     unless routed through explicit `override=EngineOverride(...)` or `# celeris-allow: <reason>`.
             if (
-                imports_velarun
-                and not is_internal
+                not is_internal
                 and not is_test
                 and cname in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder")
             ):
                 bctl_entries = [(ok_c, val, kln) for k, _vn, ok_c, val, kln in eff_kws if k == "batch_ctl"]
-                missing_or_none = (not bctl_entries) or any(ok_c and val is None for ok_c, val, _kln in bctl_entries)
-                if missing_or_none and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
-                    findings.append(
-                        LintFinding(
-                            path=path,
-                            lineno=ln,
-                            priority="P0",
-                            code="MISSING_BATCH_CTL_WIRE",
-                            message=(
-                                f"`{cname}(...)` called in a `velarun`-importing file without a live `batch_ctl=EvalBatchClient(...)` "
-                                "(omitted or `batch_ctl=None`); wire `batch_ctl=` so Scheduler live hot-upshift controls decode concurrency."
-                            ),
+                explicitly_disabled_ctl = any(
+                    ok_c and val in (None, False, "none") for ok_c, val, _kln in bctl_entries
+                )
+                if imports_velarun:
+                    if cname == "ContinuousBatchDecoder":
+                        missing_or_none = (not bctl_entries) or explicitly_disabled_ctl
+                    else:
+                        missing_or_none = explicitly_disabled_ctl
+                    if missing_or_none and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=ln,
+                                priority="P0",
+                                code="MISSING_BATCH_CTL_WIRE",
+                                message=(
+                                    f"`{cname}(...)` explicitly disabled `batch_ctl` (or omitted it on low-level `ContinuousBatchDecoder`); "
+                                    "leave `batch_ctl='auto'` on `Celeris(...)` or wire a live `EvalBatchClient`."
+                                ),
+                            )
                         )
-                    )
+                if cname in ("Celeris", "InferenceEngine") and (uses_ecosystem or imports_celeris):
+                    has_override_kw = any(k == "override" for k, *_ in eff_kws)
+                    if not has_override_kw:
+                        for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                            if kw_name == "num_blocks" and ok_c and isinstance(val, int) and val > 0:
+                                if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                    findings.append(
+                                        LintFinding(
+                                            path=path,
+                                            lineno=kln,
+                                            priority="P0",
+                                            code="HARDCODED_POOL_CAP",
+                                            message=(
+                                                f"Hardcoded `Celeris(..., num_blocks={val})` disables auto unified VRAM pool sizing "
+                                                "and locks 40G-96G GPUs to a tiny KV pool! Omit `num_blocks` (default auto) or "
+                                                "use explicit `override=EngineOverride(num_blocks=..., reason=...)` / `# celeris-allow: <reason>`."
+                                            ),
+                                        )
+                                    )
+                            elif kw_name == "vram_utilization" and ok_c and val is None:
+                                if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                    findings.append(
+                                        LintFinding(
+                                            path=path,
+                                            lineno=kln,
+                                            priority="P0",
+                                            code="HARDCODED_POOL_CAP",
+                                            message=(
+                                                "Hardcoded `Celeris(..., vram_utilization=None)` disables auto unified VRAM pool sizing! "
+                                                "Omit `vram_utilization` (default `'auto'`) or use `override=EngineOverride(...)` / `# celeris-allow: <reason>`."
+                                            ),
+                                        )
+                                    )
 
             # 1c) Static batch_size=1 / init_batch_size=1 on Celeris / ContinuousBatchDecoder
             if uses_ecosystem and not is_internal and not is_test and cname in ("generate", "run"):

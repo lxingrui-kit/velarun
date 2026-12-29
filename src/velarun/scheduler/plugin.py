@@ -563,9 +563,15 @@ class EvalBatchPlugin(DefaultTaskPlugin):
             return False
         if self.is_eval_flex(cmd):
             return True
-        # Matching `eval_scripts` injects `VR_EVAL_BS_CTRL` directly even if CLI omitted `--batch-size`
-        # (unless `require_batch_flag=True`, which fails fast at t=0.0s before spawning the process).
-        return (not self.require_batch_flag) and self.matches_eval_script(cmd)
+        if self.require_batch_flag:
+            return False
+        # Declarative zero-flag support: if `eval_scripts` is configured, match those scripts;
+        # if `eval_scripts=()` (default), EVERY non-fixed_batch GPU job under `EvalBatchPlugin`
+        # receives `VR_EVAL_BS_CTRL` automatically so declarative `Celeris(model, tokenizer)` works
+        # without requiring `--batch-size` on the CLI!
+        if self.eval_scripts:
+            return self.matches_eval_script(cmd)
+        return True
 
     def estimate_eval_vram(
         self,
