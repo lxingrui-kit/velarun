@@ -171,6 +171,36 @@ def _looks_startup_load(target: str) -> bool:
     return any(tok in low for tok in _STARTUP_LOAD_MARKERS)
 
 
+_COALESCED_SYNC_MARKERS: tuple[str, ...] = (
+    "_flush_step_tokens",
+    "_drain_async_token_flush",
+    "batch_flush",
+    "wait_stream",
+    "drain_async",
+)
+
+
+def _is_coalesced_sync_boundary(target: str) -> bool:
+    """Return True when the sync call site is a known coalesced batch-boundary flush."""
+    low = (target or "").lower()
+    return any(tok in low for tok in _COALESCED_SYNC_MARKERS)
+
+
+def _is_healthy_gpu_async_wait(gpu_util_pct: float | None, culprit: str) -> bool:
+    """Return True when high GPU util shows CPU is merely awaiting async GPU kernels, not stalling them.
+
+    - Coalesced batch-boundary flushes (e.g. every N decode steps) naturally block CPU while waiting
+      for queued CUDA Graph replays / kernels to finish: >= 55% GPU util is healthy async wait.
+    - Arbitrary call sites (e.g. inner-loop `.item()`) stay flagged up to 75% GPU util so genuine
+      per-step host sync stalls are never masked.
+    """
+    if gpu_util_pct is None:
+        return False
+    if _is_coalesced_sync_boundary(culprit):
+        return float(gpu_util_pct) >= 55.0
+    return float(gpu_util_pct) >= 75.0
+
+
 def detect_profile_anomalies(
     *,
     elapsed_s: float,
@@ -180,6 +210,7 @@ def detect_profile_anomalies(
     top_funcs: list[dict[str, Any]],
     min_elapsed_s: float = 30.0,
     min_samples: int = 20,
+    gpu_util_mean: float | None = None,
 ) -> list[dict[str, Any]]:
     """Detect coarse performance outliers (dominant hotspot, CPU stall, I/O stall on GPU job)."""
     if elapsed_s < min_elapsed_s or samples < min_samples:
@@ -233,16 +264,24 @@ def detect_profile_anomalies(
                 top_funcs[0] if top_funcs else None,
             )
             culprit = _short_func_label(str(sync_cand.get("hot_line") or sync_cand.get("func") or "unknown")) if sync_cand else "unknown"
+            healthy_async_wait = _is_healthy_gpu_async_wait(gpu_util_mean, culprit)
             anomalies.append({
                 "kind": "CUDA_HOST_SYNC",
-                "severity": "WARN",
+                "severity": "INFO" if healthy_async_wait else "WARN",
                 "target": culprit,
                 "pct": round(sync_pct, 1),
                 "est_s": round(sync_est_s, 1),
                 "via": "cuda_host_sync",
                 "summary": (
-                    f"GPU job spent {sync_pct:.0f}% (~{sync_est_s / 60.0:.1f}m) blocked on CUDA host syncs "
-                    f"(.item()/.tolist()/.cpu()/synchronize at {culprit})"
+                    (
+                        f"Coalesced GPU sync wait ({sync_pct:.0f}%, ~{sync_est_s / 60.0:.1f}m at {culprit}) "
+                        f"while GPU is healthy (gpu_util={gpu_util_mean:.0f}%)"
+                    )
+                    if healthy_async_wait and gpu_util_mean is not None
+                    else (
+                        f"GPU job spent {sync_pct:.0f}% (~{sync_est_s / 60.0:.1f}m) blocked on CUDA host syncs "
+                        f"(.item()/.tolist()/.cpu()/synchronize at {culprit})"
+                    )
                 ),
             })
 
@@ -911,6 +950,11 @@ class AutoProfSampler:
                 tf_rec["leaf"] = leaf_lbl
             top_funcs.append(tf_rec)
 
+        _gpu_util_mean_snap: float | None = None
+        if isinstance(gpu_tel_copy, dict):
+            _gu_d = gpu_tel_copy.get("gpu_util_pct")
+            if isinstance(_gu_d, dict) and _gu_d.get("mean") is not None:
+                _gpu_util_mean_snap = float(_gu_d["mean"])
         anomalies = (
             []
             if getattr(self, "_is_orchestrator", False)
@@ -922,6 +966,7 @@ class AutoProfSampler:
                 top_funcs=top_funcs,
                 min_elapsed_s=self.min_anomaly_elapsed_s,
                 min_samples=self.min_anomaly_samples,
+                gpu_util_mean=_gpu_util_mean_snap,
             )
         )
 
@@ -1058,23 +1103,24 @@ class AutoProfSampler:
 
         # 2) Dedicated CUDA host-sync stall alert
         sync_pct = win_sync_pct if win_sync_pct is not None else float(bp.get("cuda_host_sync", 0.0))
-        if sync_pct >= thresh_pct and not (eff_gpu_util is not None and eff_gpu_util >= 75.0):
-            if self._cuda_sync_alert_ts == 0.0 or (now - self._cuda_sync_alert_ts) >= self._py_overhead_alert_cooldown_s:
-                top_funcs = snap.get("top_funcs") or []
-                sy_cand = next((f for f in top_funcs if str(f.get("via") or "") == "cuda_host_sync"), None)
-                sy_culprit = _short_func_label(
-                    win_sync_culprit
-                    or (str(sy_cand.get("hot_line") or sy_cand.get("func") or "?") if sy_cand else "?")
-                )
-                self._cuda_sync_alert_ts = now
-                msg = (
-                    f"[ALERT][CUDA_HOST_SYNC] job={self.job_name} cuda_host_sync={sync_pct:.1f}% >= {thresh_pct:.0f}% "
-                    f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={sy_culprit})! "
-                    f"Eliminate per-step `.item()`/`.tolist()`/`.cpu()`/`cuda.synchronize()` host stalls inside GPU loops."
-                )
-                self.alerts_emitted.append(msg)
-                print(msg, flush=True)
-                return msg
+        if sync_pct >= thresh_pct:
+            top_funcs = snap.get("top_funcs") or []
+            sy_cand = next((f for f in top_funcs if str(f.get("via") or "") == "cuda_host_sync"), None)
+            sy_culprit = _short_func_label(
+                win_sync_culprit
+                or (str(sy_cand.get("hot_line") or sy_cand.get("func") or "?") if sy_cand else "?")
+            )
+            if not _is_healthy_gpu_async_wait(eff_gpu_util, sy_culprit):
+                if self._cuda_sync_alert_ts == 0.0 or (now - self._cuda_sync_alert_ts) >= self._py_overhead_alert_cooldown_s:
+                    self._cuda_sync_alert_ts = now
+                    msg = (
+                        f"[ALERT][CUDA_HOST_SYNC] job={self.job_name} cuda_host_sync={sync_pct:.1f}% >= {thresh_pct:.0f}% "
+                        f"(elapsed={elapsed_s:.0f}s, samples={eff_samples}{gpu_note}, top={sy_culprit})! "
+                        f"Eliminate per-step `.item()`/`.tolist()`/`.cpu()`/`cuda.synchronize()` host stalls inside GPU loops."
+                    )
+                    self.alerts_emitted.append(msg)
+                    print(msg, flush=True)
+                    return msg
 
         if win_py_pct is not None:
             py_pct = win_py_pct
@@ -1478,11 +1524,19 @@ def build_perf_tickets(
         existing_codes = {t["code"] for t in tickets if t.get("job") == job} if dedup_anomalies else set()
         buckets = j.get("buckets_pct") or {}
         torch_pct = float(buckets.get("torch_ops", 0.0))
+        _gpu_tel_j = j.get("gpu_telemetry")
+        _gpu_mean_j: float | None = None
+        if isinstance(_gpu_tel_j, dict):
+            _gu_j = _gpu_tel_j.get("gpu_util_pct")
+            if isinstance(_gu_j, dict) and _gu_j.get("mean") is not None:
+                _gpu_mean_j = float(_gu_j["mean"])
         for an in j.get("anomalies") or []:
             sev = str(an.get("severity") or "").upper()
             if sev == "INFO":
                 continue
             kind = str(an.get("kind") or "ANOMALY")
+            if kind == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(_gpu_mean_j, str(an.get("target") or "")):
+                continue
             if dedup_anomalies and kind in existing_codes:
                 continue
             via_an = str(an.get("via") or "")
@@ -1772,6 +1826,14 @@ def summarize_run_profiles(
                 for an in anomalies:
                     if an.get("kind") == "DOMINANT_HOTSPOT" and (
                         an.get("via") == "torch_ops" or "via torch_ops" in str(an.get("summary") or "")
+                    ):
+                        an["severity"] = "INFO"
+
+            # Downgrade coalesced/saturated CUDA_HOST_SYNC wait noise when GPU util is healthy.
+            if gpu_u:
+                for an in anomalies:
+                    if an.get("kind") == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(
+                        gpu_mean, str(an.get("target") or "")
                     ):
                         an["severity"] = "INFO"
 
