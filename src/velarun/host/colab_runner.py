@@ -553,6 +553,9 @@ def check_min_gpu_spec(
     return info
 
 
+_LAST_GPU_CLEAN_INFO: dict[str, Any] = {}
+
+
 def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[str, Any]]:
     killed_any = bool(_reap_pattern_safe(reap_pattern))
     gpu_pids = subprocess.run(
@@ -580,6 +583,8 @@ def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[st
     )
     out_s = smi.stdout.strip()
     info = _parse_smi_gpu_line(out_s)
+    _LAST_GPU_CLEAN_INFO.clear()
+    _LAST_GPU_CLEAN_INFO.update(info)
     sm_tag: str | None = info.get("sm_tag")
     if out_s:
         first_ln = out_s.splitlines()[0].strip()
@@ -1656,30 +1661,33 @@ def run_colab_launcher(
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
     t_p = time.perf_counter()
-    sm_tag_hint, gpu_info_hint = _clean_gpu_orphans_with_info(reap_pat)
+    _LAST_GPU_CLEAN_INFO.clear()
+    sm_tag_hint = clean_gpu_orphans(reap_pat)
+    gpu_info_hint = dict(_LAST_GPU_CLEAN_INFO)
     st_timer.record("clean_gpu_orphans", time.perf_counter() - t_p)
 
     # Fail-fast before pip / Drive resume / model download if Colab silently downgraded to a sub-L4 GPU (e.g. Tesla T4)!
-    try:
-        check_min_gpu_spec(
-            gpu_info=gpu_info_hint,
-            min_vram_gb=float(min_gpu_vram_gb),
-            min_compute_cap=min_compute_cap,
-            query_smi=not bool(gpu_info_hint.get("name")),
-        )
-    except ColabGpuBelowFloorError:
-        if auto_unassign:
-            print("[Colab] Auto-unassigning downgraded sub-L4 runtime cleanly...", flush=True)
-            try:
-                from velarun.host.colab_watchdog import call_colab_runtime_unassign, unassign_runtime
+    if gpu_info_hint.get("name"):
+        try:
+            check_min_gpu_spec(
+                gpu_info=gpu_info_hint,
+                min_vram_gb=float(min_gpu_vram_gb),
+                min_compute_cap=min_compute_cap,
+                query_smi=False,
+            )
+        except ColabGpuBelowFloorError:
+            if auto_unassign:
+                print("[Colab] Auto-unassigning downgraded sub-L4 runtime cleanly...", flush=True)
+                try:
+                    from velarun.host.colab_watchdog import call_colab_runtime_unassign, unassign_runtime
 
-                ok_un, note = call_colab_runtime_unassign()
-                if not ok_un:
-                    print(f"[Colab] direct unassign fallback ({note})", flush=True)
-                    unassign_runtime(keep_pod=False)
-            except Exception as exc:
-                print(f"[Colab] unassign failed (non-fatal): {exc}", flush=True)
-        raise
+                    ok_un, note = call_colab_runtime_unassign()
+                    if not ok_un:
+                        print(f"[Colab] direct unassign fallback ({note})", flush=True)
+                        unassign_runtime(keep_pod=False)
+                except Exception as exc:
+                    print(f"[Colab] unassign failed (non-fatal): {exc}", flush=True)
+            raise
 
     t_p = time.perf_counter()
     inject_hf_token()

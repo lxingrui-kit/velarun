@@ -105,6 +105,8 @@ class SchedOptions:
     disk_warn_gb: float = 4.0
     disk_abort_gb: float = 1.5
     no_disk_notify: bool = False
+    task_offset: int = 0
+    task_total: int = 0
     no_gpu_probe: bool = False
     no_cpu_probe: bool = False
     no_ram_probe: bool = False
@@ -365,6 +367,8 @@ def run_batch(
     gpu_lock_timeout_s: float | None = None,
     offline_if_cached: bool = False,
     auto_evict_hf_models: str = "auto",
+    task_offset: int = 0,
+    task_total: int = 0,
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None,
 ) -> tuple[list[tuple[str, float]], list[tuple[str, str]]]:
@@ -529,6 +533,8 @@ def run_batch(
         disk_probe=_disk_fn,
         ram_probe=_ram_fn,
         active_snapshot_path=os.path.join(log_dir, ".active_jobs.json") if sample_s > 0 else None,
+        task_offset=int(task_offset),
+        task_total=int(task_total),
     )
     monitor.start()
     disk_warned = False
@@ -2159,6 +2165,8 @@ class Scheduler:
             ram_reserve_gb=opts.ram_reserve_gb,
             ram_warn_gb=opts.ram_warn_gb,
             ram_recycle_gb=opts.ram_recycle_gb,
+            task_offset=opts.task_offset,
+            task_total=opts.task_total,
             ram_growth_alert_gb=opts.ram_growth_alert_gb,
             isolate_worker_tmpdir=opts.isolate_worker_tmpdir,
             max_taint_recycles=opts.max_taint_recycles,

@@ -230,6 +230,8 @@ class Monitor:
         disk_probe: Callable[[], float] | None = None,
         ram_probe: Callable[[], float | None] | None = None,
         active_snapshot_path: str | None = None,
+        task_offset: int = 0,
+        task_total: int = 0,
     ) -> None:
         self.sample_s = max(0.0, float(sample_s))
         self._gpu_used_probe = gpu_used_probe
@@ -239,6 +241,8 @@ class Monitor:
         self._disk_probe = disk_probe
         self._ram_probe = ram_probe
         self.active_snapshot_path = active_snapshot_path
+        self._task_offset = max(0, int(task_offset))
+        self._task_total = max(0, int(task_total))
 
         self._lock = threading.Lock()
         self._stop = threading.Event()
@@ -507,6 +511,35 @@ class Monitor:
         except OSError:
             pass
 
+    def _global_task_window(
+        self,
+        *,
+        done_n: int,
+        fail_n: int,
+        pending_n: int,
+        active_n: int,
+    ) -> tuple[int, int, int]:
+        """Return `(cur_lo, cur_hi, total_tasks)` across the full DAG (and optional outer wave env)."""
+        off = self._task_offset
+        tot_hint = self._task_total
+        if off <= 0:
+            try:
+                off = max(0, int(os.environ.get("VR_DAG_TASK_OFFSET", "0") or 0))
+            except ValueError:
+                off = 0
+        if tot_hint <= 0:
+            try:
+                tot_hint = max(0, int(os.environ.get("VR_DAG_TASK_TOTAL", "0") or 0))
+            except ValueError:
+                tot_hint = 0
+        local_tot = max(0, int(done_n) + int(fail_n) + int(pending_n) + int(active_n))
+        dag_tot = max(1, local_tot, tot_hint, off + local_tot)
+        done_before = off + int(done_n) + int(fail_n)
+        act = max(1, int(active_n))
+        lo = min(dag_tot, done_before + 1)
+        hi = min(dag_tot, done_before + act)
+        return lo, hi, dag_tot
+
     def format_status_line(
         self,
         *,
@@ -527,8 +560,16 @@ class Monitor:
                 if overall_mode
                 else runlog.paint(f"[{ts_str}]", "dim")
             )
+            active_n = len(self._active)
+            lo_t, _hi_t, dag_tot = self._global_task_window(
+                done_n=done_n,
+                fail_n=fail_n,
+                pending_n=pending_n,
+                active_n=active_n,
+            )
+            fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
             parts: list[str] = []
-            for nm, rec in sorted(self._active.items()):
+            for idx_pos, (nm, rec) in enumerate(sorted(self._active.items())):
                 gm = str(rec.get("graph_mode") or "").strip().lower()
                 if gm in ("full", "piecewise", "eager"):
                     mode_s = runlog.paint_graph_mode(gm)
@@ -544,13 +585,14 @@ class Monitor:
                 c_idx = int(rec.get("chain_idx") or 0)
                 c_task = str(rec.get("chain_task") or "").strip()
                 c_fail = int(rec.get("chain_fail") or 0)
-                if c_tot > 1 and c_task:
+                if c_tot > 1 and c_task and active_n == 1 and done_n == 0 and fail_n == 0 and pending_n == 0:
                     cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
                     lbl = f"task={c_idx}/{c_tot}{cf_seg}"
-                elif done_n == 0 and fail_n == 0 and pending_n == 0 and len(self._active) == 1:
-                    lbl = "task=1/1"
+                elif active_n == 1:
+                    lbl = f"task={lo_t}/{dag_tot}{fail_seg}"
                 else:
-                    lbl = nm
+                    cur_i = min(dag_tot, lo_t + idx_pos)
+                    lbl = f"task={cur_i}/{dag_tot} {nm}"
                 parts.append(f"{lbl} {mode_s}{dt_s}")
         if not parts:
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
@@ -667,14 +709,22 @@ class Monitor:
                 cf_seg = f" {runlog.paint(f'fail={c_fail}', 'bold_red')}" if c_fail > 0 else ""
                 active_tail = f" {active_bits[0]}" if active_bits else ""
                 return runlog.wrap_line(f"{tag_s} task={c_idx}/{c_tot}{cf_seg} {gpu_s}{active_tail}")
-            if is_single_direct and only_rec is not None:
-                active_tail = f" {active_bits[0]}" if active_bits else ""
-                return runlog.wrap_line(f"{tag_s} task=1/1 {gpu_s}{active_tail}")
+            lo_t, hi_t, dag_tot = self._global_task_window(
+                done_n=done_n,
+                fail_n=fail_n,
+                pending_n=pending_n,
+                active_n=len(self._active),
+            )
             fail_seg = f" {runlog.paint(f'fail={fail_n}', 'bold_red')}" if fail_n > 0 else ""
-            active_s = f" active={','.join(active_bits[:6])}" if active_bits else ""
+            if len(self._active) == 1:
+                active_tail = f" {active_bits[0]}" if active_bits else ""
+                return runlog.wrap_line(f"{tag_s} task={lo_t}/{dag_tot}{fail_seg} {gpu_s}{active_tail}")
+            if len(self._active) > 1:
+                active_tail = f" {','.join(active_bits[:6])}" if active_bits else ""
+                return runlog.wrap_line(f"{tag_s} task={lo_t}-{hi_t}/{dag_tot}{fail_seg} {gpu_s}{active_tail}")
             return runlog.wrap_line(
                 f"{tag_s} done={done_n}{fail_seg} pend={pending_n} "
-                f"run={len(self._active)} {gpu_s}{active_s}"
+                f"run=0 {gpu_s}"
             )
 
     def _loop(self) -> None:
