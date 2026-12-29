@@ -1167,6 +1167,42 @@ def _check_zero_trust_anti_bugs_in_scope(
                     )
                 )
 
+    # --- 3b) UNMANAGED_PREFILL_CLOSURE_CACHE (P1): plain dict caching prefill closures across arms without eviction ---
+    pf_cache_writes: list[tuple[int, str]] = []
+    cleared_bases: set[str] = set()
+    for stmt in scope_stmts:
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in ("clear", "pop"):
+                cleared_bases.add(_root_attr_name(sub.func.value).lower())
+        if isinstance(stmt, ast.For):
+            for fsub in ast.walk(stmt):
+                if isinstance(fsub, ast.Assign) and isinstance(fsub.value, ast.Call):
+                    fcall_low = _call_name(fsub.value).lower()
+                    if "prefill" in fcall_low and ("make_" in fcall_low or "build_" in fcall_low or "create_" in fcall_low):
+                        for tgt in fsub.targets:
+                            if isinstance(tgt, ast.Subscript):
+                                bname = _root_attr_name(tgt.value).lower()
+                                pf_cache_writes.append((getattr(fsub, "lineno", 1), bname))
+    managed_cache_tokens = {"ManagedLRUCache", "ByteBudgetCache", "create_cache", "HybridPrefixCache", "ProcessMemoryGC"}
+    if pf_cache_writes and not (scope_tokens & managed_cache_tokens):
+        for ln, bname in pf_cache_writes:
+            if bname in cleared_bases:
+                continue
+            if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P1",
+                        code="UNMANAGED_PREFILL_CLOSURE_CACHE",
+                        message=(
+                            f"Plain dict `{bname}[...]` caches prefill closures/states across loop arms without `.clear()` "
+                            "or engine-managed eviction, leaking GPU/CPU prefix caches! Use `eng.create_cache(...)` / "
+                            "`ManagedLRUCache` / `ByteBudgetCache` or clear between arms (or `# vr-lint-allow: <reason>`)."
+                        ),
+                    )
+                )
+
 
 def _is_test_path(path: Path) -> bool:
     parts = {p.lower() for p in path.parts}
@@ -1859,6 +1895,43 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                             ),
                                         )
                                     )
+                            elif kw_name == "chunk_size" and ok_c and isinstance(val, int) and val > 0:
+                                if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                                    findings.append(
+                                        LintFinding(
+                                            path=path,
+                                            lineno=kln,
+                                            priority="P0",
+                                            code="HARDCODED_PREFILL_CHUNK",
+                                            message=(
+                                                f"Hardcoded `Celeris(..., chunk_size={val})` bypasses continuous VRAM-aware "
+                                                "auto prefill chunking and OOM halving! Omit `chunk_size` (default `'auto'`) or "
+                                                "use explicit `override=EngineOverride(chunk_size=..., reason=...)` / `# celeris-allow: <reason>`."
+                                            ),
+                                        )
+                                    )
+            if (
+                not is_internal
+                and not is_test
+                and cname == "SegmentedPrefillRunner"
+                and (uses_ecosystem or imports_celeris)
+            ):
+                for kw_name, _vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "chunk_size" and ok_c and isinstance(val, int) and val > 0:
+                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=kln,
+                                    priority="P0",
+                                    code="HARDCODED_PREFILL_CHUNK",
+                                    message=(
+                                        f"Hardcoded `SegmentedPrefillRunner(..., chunk_size={val})` disables automatic "
+                                        "VRAM-aware chunk sizing & OOM halving! Omit `chunk_size` (default `'auto'`) "
+                                        "or annotate `# celeris-allow: <reason>`."
+                                    ),
+                                )
+                            )
 
             # 1c) Static batch_size=1 / init_batch_size=1 on Celeris / ContinuousBatchDecoder
             if uses_ecosystem and not is_internal and not is_test and cname in ("generate", "run"):
@@ -2280,6 +2353,62 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         )
     for stmt in tree.body:
         _visit_node(stmt, mod_env, mod_celeris, mod_len, mod_cpu, in_loop=False, loop_ln=0)
+
+    # 3b) HARDCODED_VRAM_TIER (P0): GPU-VRAM tier ladders (`if tot_vram_gib < 36.0:` / `total_memory < 24e9`)
+    if not is_internal and not is_test and (uses_ecosystem or imports_ml_gpu):
+        _VRAM_TIER_NAMES = {
+            "tot_vram_gib",
+            "tot_vram_gb",
+            "total_vram_gib",
+            "total_vram_gb",
+            "gpu_vram_gb",
+            "gpu_vram_gib",
+            "gpu_mem_gb",
+            "gpu_mem_gib",
+            "vram_total_gb",
+            "vram_total_gib",
+            "total_memory",
+        }
+
+        def _has_vram_tier_ref(expr: ast.AST) -> str | None:
+            for sub in ast.walk(expr):
+                if isinstance(sub, ast.Name) and sub.id.lower() in _VRAM_TIER_NAMES:
+                    return sub.id
+                if isinstance(sub, ast.Attribute) and sub.attr.lower() in _VRAM_TIER_NAMES:
+                    return sub.attr
+            return None
+
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            if not any(isinstance(op, (ast.Lt, ast.LtE, ast.Gt, ast.GtE)) for op in node.ops):
+                continue
+            sides = [node.left, *node.comparators]
+            vram_sym: str | None = None
+            tier_num: float | None = None
+            for s in sides:
+                if vram_sym is None:
+                    vram_sym = _has_vram_tier_ref(s)
+                if isinstance(s, ast.Constant) and isinstance(s.value, (int, float)) and not isinstance(s.value, bool):
+                    fv = float(s.value)
+                    if 8.0 <= fv <= 128.0:
+                        tier_num = fv
+            if vram_sym is not None and tier_num is not None:
+                cln = getattr(node, "lineno", 1)
+                if not _has_pragma(lines, cln, _ALLOW_CELERIS_RE):
+                    findings.append(
+                        LintFinding(
+                            path=path,
+                            lineno=cln,
+                            priority="P0",
+                            code="HARDCODED_VRAM_TIER",
+                            message=(
+                                f"Hardcoded GPU VRAM tier comparison (`{vram_sym}` vs `{tier_num:g}`) embeds brittle "
+                                "card-specific branches! Let `Celeris` continuous pool/chunk sizing & OOM halving adapt "
+                                "automatically across 8G/24G/40G/80G/96G GPUs (or annotate `# vr-lint-allow: <reason>`)."
+                            ),
+                        )
+                    )
 
     # 4) Eval/bench/stage/runner script checks (pure AST markers + file-scoped pragmas!)
     if (
