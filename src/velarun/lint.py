@@ -1468,6 +1468,8 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
     cpu_returning_fns, fn_cpu_params = _analyze_module_cpu_provenance(tree)
     imported_names = _collect_imported_names(tree)
 
+    uses_segmented_prefill = "SegmentedPrefillRunner" in source
+
     def _visit_node(
         node: ast.AST,
         env: dict[str, object],
@@ -1476,6 +1478,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         scope_cpu_vars: set[str],
         in_loop: bool = False,
         loop_ln: int = 0,
+        loop_depth: int = 0,
         _skip_zt_check: bool = False,
     ) -> None:
         # 0) DISCARDED_POLL_BATCH_RESULT (P0): bare `ctl.poll_batch(...)` discarding returned batch size
@@ -1950,6 +1953,47 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                     ),
                                 )
                             )
+                # 1c-2) FRAGMENTED_BENCH_LOOP (P1): calling `eng.generate(...)` inside nested `for arm: for bench:` loops!
+                if cname == "generate" and isinstance(node.func, ast.Attribute):
+                    recv_low = _root_attr_name(node.func.value).lower()
+                    is_cel_recv = (recv_low in scope_celeris_vars) or (recv_low in ("eng", "engine", "celeris"))
+                    if is_cel_recv:
+                        if loop_depth >= 2 and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=ln,
+                                    priority="P1",
+                                    code="FRAGMENTED_BENCH_LOOP",
+                                    message=(
+                                        "`engine.generate(...)` called inside nested loops (depth >= 2) fragments a large "
+                                        "decode pool into tiny `sub=X/12` micro-batches! Flatten all decode-compatible arms "
+                                        "& benches into ONE `engine.generate(all_items)` using per-item `max_new_tokens` "
+                                        "and `prefill_group` (or annotate `# celeris-allow: <reason>` if global decode hooks "
+                                        "require per-arm isolation)."
+                                    ),
+                                )
+                            )
+                        kw_names_set = {k for k, *_ in eff_kws}
+                        if (
+                            "prefill_fn" in kw_names_set
+                            and "prefill_batch_fn" not in kw_names_set
+                            and not uses_segmented_prefill
+                            and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                        ):
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=ln,
+                                    priority="P1",
+                                    code="SERIAL_PREFILL_FN_CALLBACK",
+                                    message=(
+                                        "`engine.generate(..., prefill_fn=...)` without `prefill_batch_fn=...` forces "
+                                        "`B=1` serial prefill (~50% GPU util ceiling)! Supply `prefill_batch_fn` (auto-"
+                                        "grouped by `prefill_group`) or `SegmentedPrefillRunner` (or `# celeris-allow: <reason>`)."
+                                    ),
+                                )
+                            )
 
             # 1d) PREFILL_FULL_VOCAB_LOGITS (P1): `model(...)`, `self.model(...)`, `ctx.model(...)`, `eng.model(...)`, `model.forward(...)`
             if (
@@ -2313,7 +2357,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         findings=findings,
                     )
             for child in ast.iter_child_nodes(node):
-                _visit_node(child, child_env, child_celeris, child_len, child_cpu, in_loop=False, loop_ln=0)
+                _visit_node(child, child_env, child_celeris, child_len, child_cpu, in_loop=False, loop_ln=0, loop_depth=0)
         elif isinstance(node, (ast.For, ast.While)):
             cur_loop_ln = getattr(node, "lineno", loop_ln)
             for child in ast.iter_child_nodes(node):
@@ -2325,6 +2369,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     scope_cpu_vars,
                     in_loop=True,
                     loop_ln=cur_loop_ln,
+                    loop_depth=loop_depth + 1,
                 )
         else:
             for child in ast.iter_child_nodes(node):
@@ -2336,6 +2381,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     scope_cpu_vars,
                     in_loop=in_loop,
                     loop_ln=loop_ln,
+                    loop_depth=loop_depth,
                 )
 
     mod_env = _collect_scope_consts(tree.body)

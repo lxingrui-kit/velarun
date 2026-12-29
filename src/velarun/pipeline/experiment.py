@@ -88,30 +88,76 @@ def sanitize_json(obj: Any) -> Any:
 
 @dataclass(frozen=True)
 class EvalItem:
-    """One evaluation item shared across all compared arms."""
+    """One declarative evaluation item shared across arms & fused into one flat batch.
+
+    `bench` / `group` are pure aggregation metadata (NEVER execution barriers): items with
+    different `max_new_tokens` (e.g. Y/N=8, RULER=32, GSM8K=256) and `prefill_group`s fuse
+    seamlessly into ONE engine call without `sub=X/12` micro-batch fragmentation.
+    """
 
     id: str
     prompt: Any
     group: str = "default"
+    bench: str = ""
+    max_new_tokens: int | None = None
+    prefill_group: str | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not str(self.id or "").strip():
             raise ValueError("EvalItem.id must be a non-empty string")
+        if self.bench and self.group == "default":
+            object.__setattr__(self, "group", str(self.bench))
+        elif not self.bench:
+            object.__setattr__(self, "bench", str(self.group))
+        if self.max_new_tokens is not None and int(self.max_new_tokens) <= 0:
+            raise ValueError(f"EvalItem.max_new_tokens must be > 0, got {self.max_new_tokens!r}")
 
 
 @dataclass(frozen=True)
 class ArmSpec:
-    """One experimental arm / intervention configuration."""
+    """One experimental arm / intervention configuration.
+
+    `decode_compatible=True` (default): arm only modifies prompt/prefill state (no global
+    decode-time model hooks) and is automatically fused with all other `decode_compatible`
+    arms into ONE flat batch! Set `decode_compatible=False` ONLY when attaching global
+    decode-time hooks/patches that require per-arm RAII isolation.
+    """
 
     name: str
     description: str = ""
     config: dict[str, Any] = field(default_factory=dict)
     is_baseline: bool = False
+    decode_compatible: bool = True
 
     def __post_init__(self) -> None:
         if not str(self.name or "").strip():
             raise ValueError("ArmSpec.name must be a non-empty string")
+
+
+@dataclass(frozen=True)
+class FusedEvalTask:
+    """One `(arm, item)` unit inside a unified fused flat batch (zero backend coupling)."""
+
+    id: str
+    arm: ArmSpec
+    item: EvalItem
+    bench: str
+    max_new_tokens: int | None = None
+    prefill_group: str | None = None
+
+    def to_prompt_dict(self) -> dict[str, Any]:
+        """Convert to a flat declarative prompt dict consumable directly by Celeris/vLLM/HF."""
+        d: dict[str, Any] = dict(self.item.prompt) if isinstance(self.item.prompt, Mapping) else {"prompt": self.item.prompt}
+        d["id"] = self.id
+        d["arm"] = self.arm.name
+        d["bench"] = self.bench
+        if self.max_new_tokens is not None and "max_new_tokens" not in d:
+            d["max_new_tokens"] = int(self.max_new_tokens)
+        pg = self.prefill_group if self.prefill_group is not None else self.arm.name
+        if pg is not None and "prefill_group" not in d:
+            d["prefill_group"] = pg
+        return d
 
 
 @dataclass
@@ -583,14 +629,25 @@ class ArmExperimentRunner:
         self,
         items: Sequence[EvalItem],
         arms: Sequence[ArmSpec | str],
-        generate_arm_fn: Callable[..., Any],
-        grade_fn: Callable[..., GradeResult],
+        generate_arm_fn: Callable[..., Any] | None = None,
+        grade_fn: Callable[..., GradeResult] | None = None,
         *,
+        generate_fused_fn: Callable[..., Any] | None = None,
         extra_payload: dict[str, Any] | None = None,
         extra_verdict_sections: Sequence[tuple[str, str]] = (),
         verdict_title: str | None = None,
     ) -> ExperimentReport:
-        """Execute all `(arm, item)` pairs with resumable persistence, RAII arm cleanup, and typed grading."""
+        """Execute all `(arm, item)` pairs with resumable persistence, automatic flat-batch fusion, and typed grading.
+
+        When `generate_fused_fn` is provided, all `decode_compatible=True` arms × all benches are
+        fused into ONE flat `list[FusedEvalTask]` call (eliminating `sub=X/12` fragmentation!),
+        while `decode_compatible=False` arms run per-arm inside RAII hook/patch scopes via
+        `generate_arm_fn`.
+        """
+        if grade_fn is None:
+            raise ValueError("ArmExperimentRunner.run() requires `grade_fn`")
+        if generate_arm_fn is None and generate_fused_fn is None:
+            raise ValueError("ArmExperimentRunner.run() requires `generate_fused_fn` or `generate_arm_fn`")
         t0 = time.perf_counter()
         self.out_dir.mkdir(parents=True, exist_ok=True)
         norm_items = _coerce_items(items)
@@ -641,48 +698,105 @@ class ArmExperimentRunner:
         def _run_pending(pending: list[dict[str, Any]], emit_record: Callable[[dict[str, Any]], None]) -> None:
             if not pending:
                 return
+
+            def _emit_graded(arm_spec: ArmSpec, ev_item: EvalItem, raw_output: Any, emitted_ids: set[str]) -> None:
+                cid = f"{arm_spec.name}__{ev_item.id}"
+                if cid in emitted_ids:
+                    return
+                gr = grade_fn(ev_item, raw_output, arm_spec) if grade_wants_arm else grade_fn(ev_item, raw_output)
+                if not isinstance(gr, GradeResult):
+                    raise TypeError(
+                        f"grade_fn for experiment={self.experiment_name!r}, arm={arm_spec.name!r}, "
+                        f"item={ev_item.id!r} MUST return `velarun.GradeResult`, got {type(gr).__name__}! "
+                        "(Typed GradeResult prevents silent dict-key mismatches.)"
+                    )
+                emitted_ids.add(cid)
+                emit_record(
+                    sanitize_json(
+                        {
+                            "id": cid,
+                            "arm": arm_spec.name,
+                            "item_id": ev_item.id,
+                            "group": ev_item.group,
+                            "bench": ev_item.bench,
+                            "passed": gr.passed,
+                            "strict_all": gr.effective_strict_all,
+                            "valid": gr.valid,
+                            "score": gr.score,
+                            "metrics": dict(gr.metrics),
+                            "details": dict(gr.details),
+                        }
+                    )
+                )
+
+            # 1) Unified flat-batch fusion for ALL `decode_compatible=True` arms × ALL benches!
+            fused_arm_names = {a.name for a in norm_arms if a.decode_compatible} if generate_fused_fn is not None else set()
+            if fused_arm_names:
+                fused_tasks: list[FusedEvalTask] = []
+                for row in pending:
+                    aname = str(row["arm"])
+                    if aname not in fused_arm_names:
+                        continue
+                    a_sp = arm_map[aname]
+                    ev_it = item_map[str(row["item_id"])]
+                    fused_tasks.append(
+                        FusedEvalTask(
+                            id=str(row["id"]),
+                            arm=a_sp,
+                            item=ev_it,
+                            bench=ev_it.bench,
+                            max_new_tokens=ev_it.max_new_tokens,
+                            prefill_group=(ev_it.prefill_group if ev_it.prefill_group is not None else a_sp.name),
+                        )
+                    )
+                if fused_tasks:
+                    fused_emitted: set[str] = set()
+
+                    def _emit_fused(task: FusedEvalTask, raw_output: Any) -> None:
+                        _emit_graded(task.arm, task.item, raw_output, fused_emitted)
+
+                    ret_f = generate_fused_fn(fused_tasks, _emit_fused)
+                    if ret_f is not None and not fused_emitted:
+                        if isinstance(ret_f, Mapping):
+                            for ft in fused_tasks:
+                                if ft.id in ret_f:
+                                    _emit_fused(ft, ret_f[ft.id])
+                        elif isinstance(ret_f, Sequence) and not isinstance(ret_f, (str, bytes)):
+                            if len(ret_f) != len(fused_tasks):
+                                raise ValueError(
+                                    f"generate_fused_fn returned {len(ret_f)} outputs for {len(fused_tasks)} fused tasks"
+                                )
+                            for ft, raw_out in zip(fused_tasks, ret_f):
+                                _emit_fused(ft, raw_out)
+                    if self.trim_between_arms:
+                        gc.collect()
+                        trim_host_heap()
+
+            # 2) Per-arm RAII-isolated path for `decode_compatible=False` (or legacy `generate_arm_fn`-only) arms
             by_arm: dict[str, list[EvalItem]] = defaultdict(list)
             for row in pending:
-                by_arm[str(row["arm"])].append(item_map[str(row["item_id"])])
+                aname = str(row["arm"])
+                if aname in fused_arm_names:
+                    continue
+                by_arm[aname].append(item_map[str(row["item_id"])])
 
             for arm_spec in norm_arms:
                 sub_items = by_arm.get(arm_spec.name, [])
                 if not sub_items:
                     continue
+                if generate_arm_fn is None:
+                    raise ValueError(
+                        f"Arm {arm_spec.name!r} has decode_compatible=False (requires per-arm isolation), "
+                        "but `generate_arm_fn` was not provided!"
+                    )
                 emitted_ids: set[str] = set()
 
                 def _emit_output(ev_item: EvalItem, raw_output: Any) -> None:
-                    if ev_item.id in emitted_ids:
-                        return
-                    gr = grade_fn(ev_item, raw_output, arm_spec) if grade_wants_arm else grade_fn(ev_item, raw_output)
-                    if not isinstance(gr, GradeResult):
-                        raise TypeError(
-                            f"grade_fn for experiment={self.experiment_name!r}, arm={arm_spec.name!r}, "
-                            f"item={ev_item.id!r} MUST return `velarun.GradeResult`, got {type(gr).__name__}! "
-                            "(Typed GradeResult prevents silent dict-key mismatches.)"
-                        )
-                    emitted_ids.add(ev_item.id)
-                    emit_record(
-                        sanitize_json(
-                            {
-                                "id": f"{arm_spec.name}__{ev_item.id}",
-                                "arm": arm_spec.name,
-                                "item_id": ev_item.id,
-                                "group": ev_item.group,
-                                "passed": gr.passed,
-                                "strict_all": gr.effective_strict_all,
-                                "valid": gr.valid,
-                                "score": gr.score,
-                                "metrics": dict(gr.metrics),
-                                "details": dict(gr.details),
-                            }
-                        )
-                    )
+                    _emit_graded(arm_spec, ev_item, raw_output, emitted_ids)
 
                 with ScopedPatchGroup() as patches, ScopedHookGroup() as hooks:
                     arm_ctx = ArmRunContext(arm=arm_spec, patches=patches, hooks=hooks)
                     ret = _invoke_generate_arm(generate_arm_fn, arm_spec, sub_items, _emit_output, arm_ctx)
-                    # Support batch-returning generate_arm_fn when caller didn't stream via emit_output
                     if ret is not None and not emitted_ids:
                         if isinstance(ret, Mapping):
                             for ev_item in sub_items:

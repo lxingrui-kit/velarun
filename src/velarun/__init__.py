@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.11.3"
+__version__ = "0.12.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -84,6 +84,7 @@ from velarun.pipeline import (
     AsyncStagePrefetcher,
     EvalItem,
     ExperimentReport,
+    FusedEvalTask,
     Gate,
     GradeResult,
     IsolatedChainSummary,
@@ -282,6 +283,7 @@ __all__ = [
     "EvalItem",
     "ExperimentReport",
     "FLASH_EVICT_EXIT_CODE",
+    "FusedEvalTask",
     "FeishuNotifier",
     "FlexBatchPlugin",
     "GPUExclusiveLock",
