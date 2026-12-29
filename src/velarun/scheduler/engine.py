@@ -2109,6 +2109,22 @@ class Scheduler:
             g_name = "CPU"
             g_ids = opts.gpu_override or [0]
 
+        # Colab sub-L4 GPU floor fallback guard: even when `Scheduler` is invoked directly on Colab
+        # without `run_colab_launcher`, fail fast on silently downgraded Tesla T4 / V100 runtimes
+        # instead of crawling at b1 (override with `VR_ALLOW_SUB_L4=1`).
+        if (
+            not opts.dry_run
+            and not opts.no_gpu_probe
+            and detected
+            and any(not j.cpu for j in m.jobs)
+        ):
+            from velarun.host.detector import is_colab
+
+            if is_colab():
+                from velarun.host.colab_runner import check_min_gpu_spec
+
+                check_min_gpu_spec(query_smi=True)
+
         if opts.dry_run:
             edges = build_edges(m.jobs, attrs, plugin=self.plugin)
             fams = {j.name: self.plugin.shape_key(j.cmd, self.plugin.profile_namespace()) for j in m.jobs}

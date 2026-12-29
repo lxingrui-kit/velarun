@@ -447,11 +447,113 @@ def _reap_pattern_safe(reap_pattern: str) -> list[int]:
     return killed
 
 
-def clean_gpu_orphans(reap_pattern: str) -> str | None:
-    """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely.
+class ColabGpuBelowFloorError(RuntimeError):
+    """Raised when a Colab runtime silently downgrades to a sub-L4 GPU (e.g. Tesla T4, 15 GiB, sm75)."""
 
-    Returns cached GPU compute capability tag (e.g. `'sm89'`) probed in the same `nvidia-smi` call.
+
+def _parse_smi_gpu_line(out_s: str) -> dict[str, Any]:
+    """Parse first line of `nvidia-smi --query-gpu=name,memory.used,memory.total,compute_cap --format=csv,noheader`."""
+    info: dict[str, Any] = {"name": "", "total_vram_gb": None, "compute_cap": None, "sm_tag": None}
+    if not out_s:
+        return info
+    first_ln = out_s.splitlines()[0].strip()
+    parts = [p.strip() for p in first_ln.split(",")]
+    if parts:
+        info["name"] = parts[0]
+    if len(parts) >= 3:
+        m_tot = re.search(r"([0-9]+(?:\.[0-9]+)?)", parts[2])
+        if m_tot:
+            val = float(m_tot.group(1))
+            low_u = parts[2].lower()
+            info["total_vram_gb"] = (val / 1024.0) if ("mib" in low_u or "mb" in low_u or val > 512.0) else val
+    if len(parts) >= 4 and "." in parts[3]:
+        maj, min_ = parts[3].split(".", 1)
+        if maj.isdigit() and min_.isdigit():
+            info["compute_cap"] = (int(maj), int(min_))
+            info["sm_tag"] = f"sm{maj}{min_}"
+    return info
+
+
+def _parse_compute_cap_str(raw: str, default: tuple[int, int]) -> tuple[int, int]:
+    s = raw.strip().lower().lstrip("sm")
+    if not s:
+        return default
+    if s in ("0", "0.0", "none", "off", "false"):
+        return (0, 0)
+    if "." in s:
+        a, b = s.split(".", 1)
+        if a.isdigit() and b.isdigit():
+            return (int(a), int(b))
+    elif s.isdigit():
+        v = int(s)
+        return (v // 10, v % 10) if v >= 10 else (v, 0)
+    return default
+
+
+def check_min_gpu_spec(
+    *,
+    gpu_info: Mapping[str, Any] | None = None,
+    min_vram_gb: float = 20.0,
+    min_compute_cap: tuple[int, int] = (8, 0),
+    query_smi: bool = True,
+) -> dict[str, Any]:
+    """Fail-fast guard rejecting sub-L4 GPUs (e.g. Colab silently downgrading to Tesla T4 15 GiB / sm75).
+
+    Physics-based floor (`vram >= 20.0 GiB` and `compute_cap >= 8.0` for native BF16 Tensor Cores):
+      - Rejects Tesla T4 (15 GiB, sm75), V100 (16 GiB, sm70), P100 (16 GiB, sm60), K80.
+      - Passes NVIDIA L4 (22.5 GiB, sm89), A100 (40/80 GiB, sm80), L40S (48 GiB, sm89),
+        H100 (80 GiB, sm90), RTX PRO 6000 (96 GiB, sm120).
+      - Override with `VR_ALLOW_SUB_L4=1`, `VR_MIN_GPU_VRAM_GB=0`, or `VR_MIN_COMPUTE_CAP=0`.
     """
+    info: dict[str, Any] = dict(gpu_info) if gpu_info is not None else {}
+    if not info and query_smi:
+        try:
+            smi = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,memory.used,memory.total,compute_cap", "--format=csv,noheader"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            info = _parse_smi_gpu_line(smi.stdout.strip())
+        except OSError:
+            info = {}
+
+    if os.environ.get("VR_ALLOW_SUB_L4", "").strip().lower() in ("1", "true", "yes", "on"):
+        return info
+
+    eff_vram_floor = float(min_vram_gb)
+    raw_vram_env = os.environ.get("VR_MIN_GPU_VRAM_GB", "").strip()
+    if raw_vram_env:
+        try:
+            eff_vram_floor = float(raw_vram_env)
+        except ValueError:
+            pass
+    eff_sm_floor = _parse_compute_cap_str(os.environ.get("VR_MIN_COMPUTE_CAP", ""), min_compute_cap)
+
+    g_name = str(info.get("name") or "Unknown GPU")
+    tot_gb = info.get("total_vram_gb")
+    cc = info.get("compute_cap")
+    reasons: list[str] = []
+    if eff_vram_floor > 0.0 and isinstance(tot_gb, (int, float)) and float(tot_gb) < eff_vram_floor:
+        reasons.append(f"vram={float(tot_gb):.1f}GiB < floor={eff_vram_floor:.1f}GiB")
+    if eff_sm_floor > (0, 0) and isinstance(cc, tuple) and len(cc) == 2 and tuple(cc) < eff_sm_floor:
+        reasons.append(f"compute_cap={cc[0]}.{cc[1]} < floor={eff_sm_floor[0]}.{eff_sm_floor[1]}")
+
+    if reasons:
+        cc_str = f"sm{cc[0]}{cc[1]} ({cc[0]}.{cc[1]})" if (isinstance(cc, tuple) and len(cc) == 2) else "unknown-sm"
+        vram_str = f"{float(tot_gb):.1f} GiB" if isinstance(tot_gb, (int, float)) else "unknown-vram"
+        msg = (
+            f"[GPU Floor ABORT] Detected '{g_name}' ({vram_str}, {cc_str}) is below minimum Colab spec "
+            f"({', '.join(reasons)}; L4+ >=20 GiB & Ampere+ sm80+ required). "
+            "Aborting immediately before downloading deps/weights to avoid b1 crawl! "
+            "(Set VR_ALLOW_SUB_L4=1 to explicitly allow sub-L4 GPUs.)"
+        )
+        _cprint(msg)
+        raise ColabGpuBelowFloorError(msg)
+    return info
+
+
+def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[str, Any]]:
     killed_any = bool(_reap_pattern_safe(reap_pattern))
     gpu_pids = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
@@ -476,18 +578,25 @@ def clean_gpu_orphans(reap_pattern: str) -> str | None:
         text=True,
         check=False,
     )
-    sm_tag: str | None = None
     out_s = smi.stdout.strip()
+    info = _parse_smi_gpu_line(out_s)
+    sm_tag: str | None = info.get("sm_tag")
     if out_s:
         first_ln = out_s.splitlines()[0].strip()
         parts = [p.strip() for p in first_ln.split(",")]
         if len(parts) >= 4 and "." in parts[3]:
-            maj, min_ = parts[3].split(".", 1)
-            if maj.isdigit() and min_.isdigit():
-                sm_tag = f"sm{maj}{min_}"
             _cprint(f"[GPU Clean Check] {', '.join(parts[:3])}")
         else:
             _cprint(f"[GPU Clean Check] {out_s}")
+    return sm_tag, info
+
+
+def clean_gpu_orphans(reap_pattern: str) -> str | None:
+    """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely.
+
+    Returns cached GPU compute capability tag (e.g. `'sm89'`) probed in the same `nvidia-smi` call.
+    """
+    sm_tag, _info = _clean_gpu_orphans_with_info(reap_pattern)
     return sm_tag
 
 
@@ -1517,6 +1626,8 @@ def run_colab_launcher(
     early_prefetch_model: bool = True,
     early_prefetch_model_fn: Callable[[Path], str | None] | None = None,
     triton_cache_sync: bool = True,
+    min_gpu_vram_gb: float = 20.0,
+    min_compute_cap: tuple[int, int] = (8, 0),
     cell_t0: float | None = None,
 ) -> int:
     """Execute the full managed Colab run lifecycle after the slim stub extracts the bundle."""
@@ -1545,8 +1656,30 @@ def run_colab_launcher(
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
     t_p = time.perf_counter()
-    sm_tag_hint = clean_gpu_orphans(reap_pat)
+    sm_tag_hint, gpu_info_hint = _clean_gpu_orphans_with_info(reap_pat)
     st_timer.record("clean_gpu_orphans", time.perf_counter() - t_p)
+
+    # Fail-fast before pip / Drive resume / model download if Colab silently downgraded to a sub-L4 GPU (e.g. Tesla T4)!
+    try:
+        check_min_gpu_spec(
+            gpu_info=gpu_info_hint,
+            min_vram_gb=float(min_gpu_vram_gb),
+            min_compute_cap=min_compute_cap,
+            query_smi=not bool(gpu_info_hint.get("name")),
+        )
+    except ColabGpuBelowFloorError:
+        if auto_unassign:
+            print("[Colab] Auto-unassigning downgraded sub-L4 runtime cleanly...", flush=True)
+            try:
+                from velarun.host.colab_watchdog import call_colab_runtime_unassign, unassign_runtime
+
+                ok_un, note = call_colab_runtime_unassign()
+                if not ok_un:
+                    print(f"[Colab] direct unassign fallback ({note})", flush=True)
+                    unassign_runtime(keep_pod=False)
+            except Exception as exc:
+                print(f"[Colab] unassign failed (non-fatal): {exc}", flush=True)
+        raise
 
     t_p = time.perf_counter()
     inject_hf_token()
