@@ -34,6 +34,7 @@ class HotEvalState:
     peak_samples: deque[tuple[float, float]] = field(default_factory=deque)
     last_upshift_ts: float = 0.0
     upshifts: int = 0
+    phase_upshifts: int = 0
     saturated: bool = False
     oom_frozen: bool = False
     last_phase: str = ""
@@ -302,6 +303,7 @@ def manage_dyn_eval_bs(
     # Reset stale saturation/spill/pause locks on phase/client transitions (prevents bs=1 lock-in!)
     phase_changed = bool(ctrl.last_phase and state.last_phase and ctrl.last_phase != state.last_phase)
     if phase_changed or client_changed:
+        state.phase_upshifts = 0
         state.saturated = False
         state.oom_frozen = False
         state.wddm_spill_frozen = False
@@ -638,13 +640,14 @@ def manage_dyn_eval_bs(
     free_frac = free_gb / max(1.0, float(card_total_gb))
     eff_min_window_s = float(min_window_s)
     if (
-        state.upshifts == 0
-        and ctrl.oom_count == 0
+        (state.upshifts == 0 or state.phase_upshifts == 0)
+        and phase_ooms == 0
         and free_frac >= 0.45
         and abs(float(min_window_s) - 18.0) < 1e-6
     ):
-        # Fast-start cold upshift window on ample headroom (cuts first ramp-up wait 18s -> 8s)
-        eff_min_window_s = 8.0
+        # Fast-start upshift window on ample headroom (applies on first ramp-up of EVERY phase,
+        # not just phase 0, so short multi-arm phases on 40-96 GiB cards actually ramp up!).
+        eff_min_window_s = 6.0 if free_frac >= 0.60 else 8.0
     win_s = stabilization_window_s(
         free_gb,
         card_total_gb,
@@ -724,6 +727,7 @@ def manage_dyn_eval_bs(
     if applied <= ctrl.cur_bs:
         return None
     state.upshifts += 1
+    state.phase_upshifts += 1
     if cautious_reprobe:
         state.cooldown_reprobes += 1
     state.last_upshift_ts = t

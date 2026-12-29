@@ -355,6 +355,8 @@ class EvalBatchClient:
         self._sub_open: bool = False
         self._sub_unit: str = ""
         self._last_phase_prompt_len: int = 0
+        self._phase_anchor_bs: int = self.batch_size
+        self._phase_anchor_plen: int = 0
         self._last_cap: int = 0
         self._last_oom_was_capped: bool = False
         self._last_ack_mono: float = 0.0
@@ -558,6 +560,8 @@ class EvalBatchClient:
             restored_bs = min(restored_bs, self.max_batch_size)
         self.batch_size = restored_bs
         self._peak_bs_seen = self.batch_size
+        self._phase_anchor_bs = self.batch_size
+        self._phase_anchor_plen = 0
         self._ctrl_stat_sig = None
         if self.ack_path:
             self._acked_initial = True
@@ -695,20 +699,72 @@ class EvalBatchClient:
             upper_init = self.initial_batch_size
             if self.max_batch_size > 0:
                 upper_init = min(upper_init, self.max_batch_size)
+            # Query live CUDA free VRAM fraction (fast ~0.1ms driver query) so ample-headroom cards
+            # (e.g. A100 80G with 55+ GiB free and 0 OOMs) never self-throttle BS on phase transitions.
+            free_vram_frac: float | None = None
+            if _is_active_cuda_process():
+                try:
+                    import torch as _t
+
+                    if _t.cuda.is_available():
+                        _fb, _tb = _t.cuda.mem_get_info()
+                        if _tb > 0:
+                            free_vram_frac = float(_fb) / float(_tb)
+                except Exception:
+                    free_vram_frac = None
+
             if (not self._fixed_pool) and new_plen > 0 and prev_plen > 0 and new_plen > prev_plen:
-                # Longer prompts in the new phase (dynamic KV pool only) -> scale proportionally downward,
-                # preserving proven high BS above `initial_batch_size` instead of chopping to `upper_init`.
-                scaled = int(self.batch_size * prev_plen / new_plen)
-                target_bs_p = max(self.min_batch_size, scaled)
+                # Longer prompts in a new dynamic-KV phase:
+                # 1) If 0 OOMs and >=40% of the GPU is free, skip blind down-scaling completely.
+                # 2) Otherwise anchor scaling to `(_phase_anchor_bs, _phase_anchor_plen)` so alternating
+                #    short/long phases NEVER compound `<1` ratios into a B64 -> B1 death spiral.
+                ample_vram = (
+                    free_vram_frac is not None
+                    and free_vram_frac >= 0.40
+                    and self.oom_ceiling is None
+                    and self.oom_count == 0
+                )
+                if not ample_vram:
+                    if self._phase_anchor_plen <= 0:
+                        self._phase_anchor_bs = max(self._phase_anchor_bs, self.batch_size)
+                        self._phase_anchor_plen = prev_plen
+                    ref_bs = max(self.batch_size, self._phase_anchor_bs)
+                    ref_plen = self._phase_anchor_plen if self._phase_anchor_plen > 0 else prev_plen
+                    scaled = int(ref_bs * ref_plen / new_plen)
+                    target_bs_p = max(self.min_batch_size, scaled)
+                    if self.max_batch_size > 0:
+                        target_bs_p = min(target_bs_p, self.max_batch_size)
+                    if self.oom_ceiling is not None:
+                        target_bs_p = min(target_bs_p, max(self.min_batch_size, int(self.oom_ceiling) - 1))
+                    if target_bs_p < self.batch_size:
+                        old_bs = self.batch_size
+                        self.batch_size = target_bs_p
+                        changed = True
+                        print(
+                            f"{self.tag} B{old_bs} → B{target_bs_p}  "
+                            f"(phase={phase_s} plen {prev_plen}→{new_plen})",
+                            flush=True,
+                        )
+            elif (not self._fixed_pool) and (not was_oom_phase) and new_plen > 0 and prev_plen > 0 and new_plen < prev_plen:
+                # Symmetrically restore BS when returning from a long-prompt phase to a shorter phase
+                # (fixes one-way B64 -> B1 -> B4 -> B1 lock-in across alternating ruler/gsm8k or ocr/yn phases).
+                ref_bs = max(upper_init, int(self._phase_anchor_bs or upper_init))
+                ref_plen = int(self._phase_anchor_plen or 0)
+                if ref_plen > 0 and new_plen > ref_plen:
+                    restore_target = max(self.min_batch_size, int(ref_bs * ref_plen / new_plen))
+                else:
+                    restore_target = ref_bs
                 if self.max_batch_size > 0:
-                    target_bs_p = min(target_bs_p, self.max_batch_size)
-                if target_bs_p < self.batch_size:
+                    restore_target = min(restore_target, self.max_batch_size)
+                if self.oom_ceiling is not None:
+                    restore_target = min(restore_target, max(self.min_batch_size, int(self.oom_ceiling) - 1))
+                if restore_target > self.batch_size:
                     old_bs = self.batch_size
-                    self.batch_size = target_bs_p
+                    self.batch_size = restore_target
                     changed = True
                     print(
-                        f"{self.tag} B{old_bs} → B{target_bs_p}  "
-                        f"(phase={phase_s} plen {prev_plen}→{new_plen})",
+                        f"{self.tag} B{old_bs} → B{restore_target}  "
+                        f"(phase={phase_s} plen {prev_plen}→{new_plen} restore)",
                         flush=True,
                     )
             elif was_oom_phase:
@@ -750,6 +806,9 @@ class EvalBatchClient:
 
         if new_plen > 0:
             self._last_phase_prompt_len = new_plen
+            if self._phase_anchor_plen <= 0:
+                self._phase_anchor_bs = max(self._phase_anchor_bs, self.batch_size)
+                self._phase_anchor_plen = new_plen
         elif phase_changed:
             self._last_phase_prompt_len = 0
 
@@ -787,6 +846,10 @@ class EvalBatchClient:
                         self._safe_prev_bs = old_bs
                         self.batch_size = target_bs
                         self._peak_bs_seen = max(self._peak_bs_seen, self.batch_size)
+                        if self.batch_size > self._phase_anchor_bs:
+                            self._phase_anchor_bs = self.batch_size
+                            if new_plen > 0:
+                                self._phase_anchor_plen = new_plen
                         changed = True
                         print(f"{self.tag} B{old_bs} → B{target_bs}", flush=True)
                     elif target_bs < self.batch_size and (allow_downshift or force_downshift):
@@ -794,6 +857,9 @@ class EvalBatchClient:
                         new_bs = max(self.min_batch_size, target_bs)
                         if new_bs < old_bs:
                             self.batch_size = new_bs
+                            self._phase_anchor_bs = new_bs
+                            if new_plen > 0:
+                                self._phase_anchor_plen = new_plen
                             if self._safe_prev_bs is not None and self._safe_prev_bs > new_bs:
                                 self._safe_prev_bs = new_bs
                             changed = True

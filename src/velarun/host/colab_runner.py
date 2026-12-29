@@ -32,6 +32,7 @@ from pathlib import Path
 import platform
 import random
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -491,7 +492,12 @@ def clean_gpu_orphans(reap_pattern: str) -> str | None:
 
 
 def inject_hf_token() -> None:
-    """Inject HF_TOKEN from Colab Secrets if available (no-op outside Colab)."""
+    """Inject HF_TOKEN from Colab Secrets if available (no-op if already set or outside Colab)."""
+    existing = os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip()
+    if existing:
+        os.environ.setdefault("HF_TOKEN", existing)
+        os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", existing)
+        return
     try:
         from google.colab import userdata  # type: ignore[import-not-found]
 
@@ -763,6 +769,20 @@ def _safe_extract_tar(tf: tarfile.TarFile, dst_dir: Path) -> None:
     tf.extractall(dst_dir, members=members)
 
 
+def _fast_extract_tar_gz(tar_path: Path, dst_dir: Path) -> None:
+    """Extract `.tar.gz` using native GNU `tar` on POSIX (10x faster on 10k+ Triton cache files), fallback to tarfile."""
+    if os.name == "posix" and shutil.which("tar"):
+        r = subprocess.run(
+            ["tar", "-xzf", str(tar_path), "-C", str(dst_dir), "--no-same-owner"],
+            capture_output=True,
+            check=False,
+        )
+        if r.returncode == 0:
+            return
+    with tarfile.open(tar_path, "r:gz") as tf:
+        _safe_extract_tar(tf, dst_dir)
+
+
 def _restore_triton_cache(
     drive: PureDriveV3,
     project: str,
@@ -771,7 +791,9 @@ def _restore_triton_cache(
     env_tag: str | None = None,
     sm_tag_hint: str | None = None,
 ) -> dict[str, Any] | None:
-    """Restore Drive-backed `TRITON_CACHE_DIR` archive `<project>/_triton_cache/<env_tag>.tar.gz` (best-effort)."""
+    """Restore Drive-backed `TRITON_CACHE_DIR` from global `_shared_triton_cache/<env_tag>.tar.gz`
+    (with automatic fallback migration from legacy `<project>/_triton_cache/`).
+    """
     try:
         if env_tag:
             tag = env_tag
@@ -784,15 +806,29 @@ def _restore_triton_cache(
             tag = _probe_triton_cache_env_tag()
         if not tag:
             return None
-        cache_root = Path(work_root) / "_triton_cache"
+        # Share local Triton cache across projects on the same Colab VM (`/content/_vr_shared_triton_cache`)
+        # when running under `/content/...`, while keeping custom `work_root` isolated in tests.
+        wroot_p = Path(work_root)
+        if os.name == "posix" and str(wroot_p).startswith("/content/"):
+            cache_root = Path("/content/_vr_shared_triton_cache")
+        else:
+            cache_root = wroot_p / "_triton_cache"
         cache_dir = cache_root / tag
         cache_dir.mkdir(parents=True, exist_ok=True)
         os.environ["TRITON_CACHE_DIR"] = str(cache_dir)
 
         tar_name = f"{tag}.tar.gz"
         stamp_path = cache_dir / ".vr_drive_stamp.json"
-        cache_fid = drive.ensure_folder([project, "_triton_cache"])
-        hits = drive.list_children(cache_fid, name=tar_name)
+        shared_fid = drive.ensure_folder(["_shared_triton_cache"])
+        hits = drive.list_children(shared_fid, name=tar_name)
+        source_scope = "_shared_triton_cache"
+        if not hits and project:
+            legacy_fid = drive.ensure_folder([project, "_triton_cache"])
+            if legacy_fid != shared_fid:
+                legacy_hits = drive.list_children(legacy_fid, name=tar_name)
+                if legacy_hits:
+                    hits = legacy_hits
+                    source_scope = f"{project}/_triton_cache"
         restored = False
         skipped_warm = False
         t0 = time.perf_counter()
@@ -821,8 +857,7 @@ def _restore_triton_cache(
                 dl_tar = cache_root / f"{tag}.download.tar.gz"
                 try:
                     drive.download_file(str(remote_meta["id"]), dl_tar)
-                    with tarfile.open(dl_tar, "r:gz") as tf:
-                        _safe_extract_tar(tf, cache_dir)
+                    _fast_extract_tar_gz(dl_tar, cache_dir)
                     restored = True
                     try:
                         stamp_path.write_text(json.dumps(remote_sig), encoding="utf-8")
@@ -842,7 +877,7 @@ def _restore_triton_cache(
         elif restored:
             _cprint(
                 f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
-                f"in {time.perf_counter() - t0:.1f}s -> {cache_dir}"
+                f"from {source_scope} in {time.perf_counter() - t0:.1f}s -> {cache_dir}"
             )
         else:
             _cprint(
@@ -851,10 +886,11 @@ def _restore_triton_cache(
         return {
             "env_tag": tag,
             "cache_dir": str(cache_dir),
-            "cache_fid": cache_fid,
+            "cache_fid": shared_fid,
             "tar_name": tar_name,
             "initial_files": int(initial_files),
             "restored": bool(restored),
+            "migrated_from_legacy": bool(restored and source_scope != "_shared_triton_cache"),
         }
     except Exception as exc:
         print(f"[TritonCache] warn restore skipped: {exc}", flush=True)
@@ -881,10 +917,10 @@ def _save_triton_cache(
         stamp_path = cache_dir / ".vr_drive_stamp.json"
         init_files = int(meta.get("initial_files") or 0)
         cur_files = max(0, _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0))
-        if cur_files <= init_files:
+        if cur_files <= init_files and not bool(meta.get("migrated_from_legacy", False)):
             return False
 
-        cache_root = Path(work_root) / "_triton_cache"
+        cache_root = cache_dir.parent
         cache_root.mkdir(parents=True, exist_ok=True)
         tmp_tar = cache_root / f"{tag}.upload.{os.getpid()}.tar.gz"
         with tarfile.open(tmp_tar, "w:gz") as tf:
@@ -899,7 +935,7 @@ def _save_triton_cache(
                 flush=True,
             )
             return False
-        cache_fid = str(meta.get("cache_fid") or "") or drive.ensure_folder([project, "_triton_cache"])
+        cache_fid = str(meta.get("cache_fid") or "") or drive.ensure_folder(["_shared_triton_cache"])
         tar_name = str(meta.get("tar_name") or f"{tag}.tar.gz")
         drive.upload_or_update(cache_fid, tmp_tar, remote_name=tar_name)
         try:
@@ -918,8 +954,8 @@ def _save_triton_cache(
         except Exception:
             pass
         print(
-            f"[TritonCache] Uploaded {cur_files} kernel file(s) (+{cur_files - init_files} new, "
-            f"{tar_sz / float(1024**2):.2f} MiB) -> gdrive:{project}/_triton_cache/{tar_name}",
+            f"[TritonCache] Uploaded {cur_files} kernel file(s) (+{max(0, cur_files - init_files)} new, "
+            f"{tar_sz / float(1024**2):.2f} MiB) -> gdrive:_shared_triton_cache/{tar_name}",
             flush=True,
         )
         return True
@@ -1530,10 +1566,10 @@ def run_colab_launcher(
     early_pf: tuple[threading.Thread, threading.Event] | None = None
 
     try:
-        # Overlap Drive checkpoint resume (+ Triton kernel cache restore) concurrently with
-        # `install_runtime_deps` (pure Drive v3 HTTP vs pip installs -> zero shared state, saves ~60-80s on cold boot!).
-        def _bg_drive_io() -> tuple[str, str, Path, dict[str, tuple[int, int]], dict[str, Any] | None]:
-            r_id, r_fid, o_dir, u_sig = resume_from_drive(
+        # Overlap Drive checkpoint resume AND Triton kernel cache restore concurrently with
+        # `install_runtime_deps` (2 independent Drive HTTP/extract lanes + 1 pip lane -> saves 40-80s on cold boot!).
+        def _bg_resume() -> tuple[str, str, Path, dict[str, tuple[int, int]]]:
+            return resume_from_drive(
                 drive,
                 project=proj,
                 run_prefix=prefix,
@@ -1543,15 +1579,18 @@ def run_colab_launcher(
                 skip_resume_names=skip_resume_names,
                 timer=st_timer,
             )
-            tc_meta: dict[str, Any] | None = None
+
+        def _bg_triton() -> dict[str, Any] | None:
             if want_triton_sync and importlib.util.find_spec("triton") is not None:
                 t_tc = time.perf_counter()
-                tc_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+                res_tc = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
                 st_timer.record("triton_cache_restore", time.perf_counter() - t_tc)
-            return r_id, r_fid, o_dir, u_sig, tc_meta
+                return res_tc
+            return None
 
-        with ThreadPoolExecutor(max_workers=1) as _boot_ex:
-            _drive_fut = _boot_ex.submit(_bg_drive_io)
+        with ThreadPoolExecutor(max_workers=2) as _boot_ex:
+            _resume_fut = _boot_ex.submit(_bg_resume)
+            _triton_fut = _boot_ex.submit(_bg_triton)
             try:
                 discovered_imports = install_runtime_deps(
                     work_root=wroot,
@@ -1562,7 +1601,8 @@ def run_colab_launcher(
                     timer=st_timer,
                 )
             finally:
-                run_id, run_remote_fid, out_dir, uploaded_sig, triton_cache_meta = _drive_fut.result()
+                run_id, run_remote_fid, out_dir, uploaded_sig = _resume_fut.result()
+                triton_cache_meta = _triton_fut.result()
 
         # If triton wasn't installed prior to `install_runtime_deps` on a cold VM, restore cache now.
         if want_triton_sync and triton_cache_meta is None and importlib.util.find_spec("triton") is not None:
