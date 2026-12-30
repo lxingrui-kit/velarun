@@ -418,12 +418,41 @@ class AutoProfSampler:
         self._path_cache[raw_filename] = None
         return None
 
+    @staticmethod
+    def _is_unsafe_cross_thread_frame_walk(main_ident: int | None) -> bool:
+        """Guard against CPython 3.11 cross-thread `_PyInterpreterFrame` `f_back` segfaults (0xC0000005).
+
+        CPython 3.11 lazily materializes `PyFrameObject` wrappers pointing into another thread's
+        live C evaluation stack; walking `cur.f_back` from a background thread while the main
+        thread runs high-frequency C/Triton extensions can dereference a popped frame pointer.
+        Fixed in CPython 3.12+. Same-thread calls remain safe on all versions.
+        """
+        if sys.version_info[:2] != (3, 11):
+            return False
+        if threading.get_ident() == main_ident:
+            return False
+        return os.environ.get("VR_AUTOPROF_ALLOW_PY311_STACK", "").strip().lower() not in ("1", "true", "yes")
+
     def sample_once(self) -> bool:
         """Capture one call-stack snapshot of the main thread."""
+        if self._is_unsafe_cross_thread_frame_walk(self._main_ident):
+            return False
         frames = sys._current_frames()
         frame = frames.get(self._main_ident)
         if frame is None:
+            del frames
             return False
+
+        # Snapshot lightweight `(code, lineno, f_globals)` tuples with ZERO disk I/O
+        # and immediately release all live `PyFrameObject` references before classifying.
+        raw_frames: list[tuple[Any, int, Any]] = []
+        cur = frame
+        depth = 0
+        while cur is not None and depth < 128:
+            raw_frames.append((cur.f_code, int(cur.f_lineno), cur.f_globals))
+            cur = cur.f_back
+            depth += 1
+        del frames, frame, cur
 
         leaf_bucket: str | None = None
         leaf_ext_label: str | None = None
@@ -432,11 +461,8 @@ class AutoProfSampler:
         innermost_proj_raw: tuple[str, int] | None = None
         seen_proj_funcs: set[str] = set()
 
-        cur = frame
-        depth = 0
         code_cache = self._code_cache
-        while cur is not None and depth < 128:
-            code = cur.f_code
+        for code, lineno, f_globals in raw_frames:
             cached = code_cache.get(code)
             if cached is None:
                 fname = code.co_filename
@@ -445,7 +471,7 @@ class AutoProfSampler:
                 if rel is not None:
                     cached = (f"{rel}:{fn_name}", "")
                 else:
-                    mod_name = str(cur.f_globals.get("__name__", "")) if cur.f_globals else ""
+                    mod_name = str(f_globals.get("__name__", "")) if f_globals else ""
                     top_m = mod_name.split(".", 1)[0] if mod_name else ""
                     ext_b = _classify_external_bucket(fname, fn_name, mod_name)
                     ext_lbl = f"{top_m}:{fn_name}" if top_m else f"{os.path.basename(fname or '?')}:{fn_name}"
@@ -457,23 +483,20 @@ class AutoProfSampler:
             fkey_cached, ext_meta = cached
             if fkey_cached is not None:
                 if innermost_proj is None:
-                    innermost_proj = (fkey_cached, int(cur.f_lineno))
-                    innermost_proj_raw = (code.co_filename, int(cur.f_lineno))
+                    innermost_proj = (fkey_cached, lineno)
+                    innermost_proj_raw = (code.co_filename, lineno)
                 seen_proj_funcs.add(fkey_cached)
             else:
                 ext_bucket, _, ext_lbl = ext_meta.partition("\t")
                 if leaf_ext_label is None and ext_lbl and not ext_lbl.startswith(("threading:", "selectors:", "queue:")):
                     if not gc_leaf_hit:
-                        src_ln = linecache.getline(code.co_filename, int(cur.f_lineno))
+                        src_ln = linecache.getline(code.co_filename, lineno)
                         if "gc.collect(" in src_ln:
                             gc_leaf_hit = True
                             ext_lbl = f"{ext_lbl}[gc.collect]"
                     leaf_ext_label = ext_lbl
                 if leaf_bucket is None and ext_bucket != "pure_python":
                     leaf_bucket = ext_bucket
-
-            cur = cur.f_back
-            depth += 1
 
         if leaf_bucket is None and innermost_proj_raw is not None:
             lb_cache = self._line_bucket_cache
