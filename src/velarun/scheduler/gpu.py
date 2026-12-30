@@ -1563,7 +1563,15 @@ def run_one(
                             except Exception:
                                 print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[prefetch] downloading " in plain_line or "[prefetch] model " in plain_line:
-                        if plain_line and plain_line not in seen_alerts:
+                        # Dark Cockpit: suppress instant local cache hits (`ready (0.0s)` / `< 1.0s`)
+                        # unless `VR_VERBOSE_STARTUP=1`; still surface active downloads & real >=1s finishes.
+                        _suppress_pf = False
+                        if "[prefetch] downloading " not in plain_line and "ready (" in plain_line:
+                            _m_pf_s = re.search(r"ready\s*\(([0-9]+(?:\.[0-9]+)?)s\)", plain_line)
+                            if _m_pf_s and float(_m_pf_s.group(1)) < 1.0:
+                                _verbose_pf = os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+                                _suppress_pf = not _verbose_pf
+                        if not _suppress_pf and plain_line and plain_line not in seen_alerts:
                             seen_alerts.add(plain_line)
                             try:
                                 from velarun.logging import runlog as _rl

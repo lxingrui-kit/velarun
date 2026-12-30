@@ -460,6 +460,12 @@ def _parse_smi_gpu_line(out_s: str) -> dict[str, Any]:
     parts = [p.strip() for p in first_ln.split(",")]
     if parts:
         info["name"] = parts[0]
+    if len(parts) >= 2:
+        m_used = re.search(r"([0-9]+(?:\.[0-9]+)?)", parts[1])
+        if m_used:
+            val_u = float(m_used.group(1))
+            low_u1 = parts[1].lower()
+            info["used_vram_gb"] = (val_u / 1024.0) if ("mib" in low_u1 or "mb" in low_u1) else val_u
     if len(parts) >= 3:
         m_tot = re.search(r"([0-9]+(?:\.[0-9]+)?)", parts[2])
         if m_tot:
@@ -556,7 +562,7 @@ def check_min_gpu_spec(
 _LAST_GPU_CLEAN_INFO: dict[str, Any] = {}
 
 
-def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[str, Any]]:
+def _clean_gpu_orphans_with_info(reap_pattern: str, *, quiet: bool = False) -> tuple[str | None, dict[str, Any]]:
     killed_any = bool(_reap_pattern_safe(reap_pattern))
     gpu_pids = subprocess.run(
         ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader"],
@@ -586,7 +592,7 @@ def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[st
     _LAST_GPU_CLEAN_INFO.clear()
     _LAST_GPU_CLEAN_INFO.update(info)
     sm_tag: str | None = info.get("sm_tag")
-    if out_s:
+    if out_s and not quiet:
         first_ln = out_s.splitlines()[0].strip()
         parts = [p.strip() for p in first_ln.split(",")]
         if len(parts) >= 4 and "." in parts[3]:
@@ -596,22 +602,25 @@ def _clean_gpu_orphans_with_info(reap_pattern: str) -> tuple[str | None, dict[st
     return sm_tag, info
 
 
-def clean_gpu_orphans(reap_pattern: str) -> str | None:
+def clean_gpu_orphans(reap_pattern: str, *, quiet: bool = False) -> str | None:
     """Kill leftover GPU worker processes from a prior interrupted Colab cell run safely.
 
     Returns cached GPU compute capability tag (e.g. `'sm89'`) probed in the same `nvidia-smi` call.
     """
-    sm_tag, _info = _clean_gpu_orphans_with_info(reap_pattern)
+    sm_tag, _info = _clean_gpu_orphans_with_info(reap_pattern, quiet=quiet)
     return sm_tag
 
 
-def inject_hf_token() -> None:
-    """Inject HF_TOKEN from Colab Secrets if available (no-op if already set or outside Colab)."""
+def inject_hf_token(*, quiet: bool = False) -> str:
+    """Inject HF_TOKEN from Colab Secrets if available (no-op if already set or outside Colab).
+
+    Returns `'env'`, `'secret'`, or `'missing'`.
+    """
     existing = os.environ.get("HF_TOKEN", "").strip() or os.environ.get("HUGGING_FACE_HUB_TOKEN", "").strip()
     if existing:
         os.environ.setdefault("HF_TOKEN", existing)
         os.environ.setdefault("HUGGING_FACE_HUB_TOKEN", existing)
-        return
+        return "env"
     try:
         from google.colab import userdata  # type: ignore[import-not-found]
 
@@ -620,9 +629,14 @@ def inject_hf_token() -> None:
             tok = str(hf_tok).strip()
             os.environ["HF_TOKEN"] = tok
             os.environ["HUGGING_FACE_HUB_TOKEN"] = tok
-            print("[HF] Injected HF_TOKEN from Colab Secrets.", flush=True)
+            if not quiet:
+                print("[HF] Injected HF_TOKEN from Colab Secrets.", flush=True)
+            return "secret"
+        return "missing"
     except Exception as exc:
-        print(f"[HF] Note: HF_TOKEN secret not loaded ({exc}); proceeding with public access.", flush=True)
+        if not quiet:
+            print(f"[HF] Note: HF_TOKEN secret not loaded ({exc}); proceeding with public access.", flush=True)
+        return "missing"
 
 
 def _is_pip_pkg_installed(pkg_spec: str) -> bool:
@@ -904,6 +918,7 @@ def _restore_triton_cache(
     *,
     env_tag: str | None = None,
     sm_tag_hint: str | None = None,
+    quiet: bool = False,
 ) -> dict[str, Any] | None:
     """Restore Drive-backed `TRITON_CACHE_DIR` from global `_shared_triton_cache/<env_tag>.tar.gz`
     (with automatic fallback migration from legacy `<project>/_triton_cache/`).
@@ -983,20 +998,22 @@ def _restore_triton_cache(
                     except OSError:
                         pass
         initial_files = max(0, _count_files_recursive(cache_dir) - (1 if stamp_path.is_file() else 0))
-        if skipped_warm:
-            _cprint(
-                f"[TritonCache] Warm local cache up-to-date ({initial_files} kernel file(s) for {tag}, "
-                f"{time.perf_counter() - t0:.2f}s) -> {cache_dir}"
-            )
-        elif restored:
-            _cprint(
-                f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
-                f"from {source_scope} in {time.perf_counter() - t0:.1f}s -> {cache_dir}"
-            )
-        else:
-            _cprint(
-                f"[TritonCache] Cold cache initialized for {tag} -> {cache_dir} (local={initial_files} files)"
-            )
+        dt_tc = time.perf_counter() - t0
+        if not quiet:
+            if skipped_warm:
+                _cprint(
+                    f"[TritonCache] Warm local cache up-to-date ({initial_files} kernel file(s) for {tag}, "
+                    f"{dt_tc:.2f}s) -> {cache_dir}"
+                )
+            elif restored:
+                _cprint(
+                    f"[TritonCache] Restored {initial_files} cached kernel file(s) for {tag} "
+                    f"from {source_scope} in {dt_tc:.1f}s -> {cache_dir}"
+                )
+            else:
+                _cprint(
+                    f"[TritonCache] Cold cache initialized for {tag} -> {cache_dir} (local={initial_files} files)"
+                )
         return {
             "env_tag": tag,
             "cache_dir": str(cache_dir),
@@ -1004,6 +1021,8 @@ def _restore_triton_cache(
             "tar_name": tar_name,
             "initial_files": int(initial_files),
             "restored": bool(restored),
+            "skipped_warm": bool(skipped_warm),
+            "dt_s": round(float(dt_tc), 2),
             "migrated_from_legacy": bool(restored and source_scope != "_shared_triton_cache"),
         }
     except Exception as exc:
@@ -1164,6 +1183,8 @@ def install_runtime_deps(
     extra_setup_py: str = "",
     timer: _StartupTimer | None = None,
     discovered_imports: Sequence[str] | None = None,
+    quiet: bool = False,
+    accel_out: dict[str, str] | None = None,
 ) -> list[str]:
     """Install bundled editable `velarun`/`celeris` + required PyPI packages + zero-compile accelerators.
 
@@ -1222,7 +1243,8 @@ def install_runtime_deps(
     force_cc1d = os.environ.get("VR_FORCE_CAUSAL_CONV1D", "0").strip() == "1"
     triton_conv1d_ok = False if force_cc1d else _check_triton_conv1d_ok()
     if triton_conv1d_ok:
-        _cprint("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe")
+        if not quiet:
+            _cprint("[Accel] celeris.triton_conv1d=ok -> skipping causal-conv1d wheel probe")
     else:
         _try_fast_causal_conv1d_wheel(drive, project, work_root)
         importlib.invalidate_caches()
@@ -1245,13 +1267,17 @@ def install_runtime_deps(
         }
         st["triton_conv1d"] = "ok"
         st["triton_mamba2"] = "ok" if _check_triton_mamba2_ok() else "skip"
-        _cprint(f"[Accel] {st}")
+        if accel_out is not None:
+            accel_out.clear()
+            accel_out.update(st)
+        if not quiet:
+            _cprint(f"[Accel] {st}")
     else:
         accel_chk = subprocess.run(
             [
                 sys.executable,
                 "-c",
-                "import importlib.util as u\n"
+                "import importlib.util as u, json\n"
                 "st = {k: ('ok' if u.find_spec(k) else 'skip') for k in ('fla', 'liger_kernel', 'causal_conv1d', 'mamba_ssm', 'flashinfer')}\n"
                 "try:\n"
                 "    from celeris.triton_conv1d import triton_causal_conv1d_available as _tc\n"
@@ -1263,13 +1289,26 @@ def install_runtime_deps(
                 "    st['triton_mamba2'] = 'ok' if _tm() else 'skip'\n"
                 "except Exception:\n"
                 "    st['triton_mamba2'] = 'skip'\n"
-                "print('[Accel]', st)\n",
+                "print(json.dumps(st))\n",
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        _cprint(accel_chk.stdout.strip() or accel_chk.stderr[:200])
+        parsed_st: dict[str, str] | None = None
+        try:
+            raw_lines = [ln.strip() for ln in (accel_chk.stdout or "").splitlines() if ln.strip()]
+            if raw_lines:
+                obj = json.loads(raw_lines[-1])
+                if isinstance(obj, dict):
+                    parsed_st = {str(k): str(v) for k, v in obj.items()}
+        except Exception:
+            parsed_st = None
+        if parsed_st is not None and accel_out is not None:
+            accel_out.clear()
+            accel_out.update(parsed_st)
+        if not quiet:
+            _cprint(f"[Accel] {parsed_st}" if parsed_st is not None else (accel_chk.stdout.strip() or accel_chk.stderr[:200]))
     if timer is not None:
         timer.record("accel_probe", time.perf_counter() - t_acc)
 
@@ -1316,8 +1355,14 @@ def preflight_check_imports(
     proj_root: Path,
     *,
     cached_imports: Sequence[str] | None = None,
+    verbose: bool | None = None,
 ) -> list[str]:
-    """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec)."""
+    """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec).
+
+    Follows the Dark Cockpit Principle: silent on healthy package lists (1-line summary), loud on
+    missing packages or high-risk GPU/engine bypass overrides. Set `VR_VERBOSE_STARTUP=1` for full
+    import lists and folded low-risk pragmas.
+    """
     _refresh_editable_sys_path(proj_root.parent)
     if cached_imports:
         req_sorted = sorted(set(str(x) for x in cached_imports))
@@ -1328,21 +1373,58 @@ def preflight_check_imports(
     missing = sorted(m for m in req_sorted if importlib.util.find_spec(m) is None)
     if missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {missing}")
-    _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
+
+    is_verbose = (
+        os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+        if verbose is None
+        else bool(verbose)
+    )
+    audit_entries: list[Any] = []
+    audit_ok = False
     try:
         from velarun.lint import format_bypass_audit_lines, scan_bypass_audit
 
-        _audit_entries = scan_bypass_audit([proj_root])
+        audit_entries = scan_bypass_audit([proj_root])
+        audit_ok = True
+    except Exception:
+        audit_ok = False
+
+    if is_verbose:
+        _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
+        if audit_ok:
+            for _aline in format_bypass_audit_lines(
+                audit_entries,
+                root=proj_root,
+                max_items=20,
+                prefix="[BypassAudit]",
+                project_name=proj_root.name,
+                show_low_risk=True,
+            ):
+                _cprint(_aline)
+        return req_sorted
+
+    high_bp = [e for e in audit_entries if getattr(e, "risk", "high") != "low"]
+    low_bp = [e for e in audit_entries if getattr(e, "risk", "high") == "low"]
+    if not audit_ok:
+        _cprint(f"[Preflight OK] {len(req_sorted)} imports verified under {proj_root.name}")
+    elif not audit_entries:
+        _cprint(f"[Preflight OK] {len(req_sorted)} imports | 0 bypasses / overrides in {proj_root.name}")
+    elif not high_bp:
+        _cprint(
+            f"[Preflight OK] {len(req_sorted)} imports | "
+            f"0 GPU/engine overrides in {proj_root.name} ({len(low_bp)} low-risk cpu/io pragmas folded)"
+        )
+    else:
+        _cprint(f"[Preflight OK] {len(req_sorted)} imports")
         for _aline in format_bypass_audit_lines(
-            _audit_entries,
+            audit_entries,
             root=proj_root,
             max_items=20,
             prefix="[BypassAudit]",
             project_name=proj_root.name,
+            show_low_risk=False,
         ):
             _cprint(_aline)
-    except Exception:
-        pass
     return req_sorted
 
 
@@ -1356,6 +1438,8 @@ def resume_from_drive(
     skip_resume_exts: Sequence[str] = (".log", ".md", ".pt"),
     skip_resume_names: Sequence[str] = (),
     timer: _StartupTimer | None = None,
+    quiet: bool = False,
+    stats_out: dict[str, Any] | None = None,
 ) -> tuple[str, str, Path, dict[str, tuple[int, int]]]:
     """Match or create `RUN_ID` on Drive and recursively restore checkpoints in parallel (up to 8 workers)."""
     t_list = time.perf_counter()
@@ -1365,14 +1449,17 @@ def resume_from_drive(
         for f in drive.list_children(runs_fid, mime="application/vnd.google-apps.folder")
         if str(f["name"]).startswith(run_prefix)
     ]
-    if existing_runs and not force_new_run:
+    reused_run = bool(existing_runs and not force_new_run)
+    if reused_run:
         run_id = str(existing_runs[0]["name"])
         run_remote_fid = str(existing_runs[0]["id"])
-        _cprint(f"[Resume] Reusing latest Drive RUN_ID={run_id}")
+        if not quiet:
+            _cprint(f"[Resume] Reusing latest Drive RUN_ID={run_id}")
     else:
         run_id = run_prefix + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         run_remote_fid = drive.ensure_folder([project, "runs", run_id])
-        _cprint(f"[Resume] Created fresh RUN_ID={run_id}")
+        if not quiet:
+            _cprint(f"[Resume] Created fresh RUN_ID={run_id}")
 
     out_dir = work_root / "runs" / run_id
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -1465,9 +1552,9 @@ def resume_from_drive(
         return False
 
     to_download = [(rel, rf) for rel, rf in remote_entries if not _should_skip(rel, rf)]
+    res_n, res_bytes, dt_dl = 0, 0, 0.0
     if to_download:
         t0 = time.perf_counter()
-        res_n, res_bytes = 0, 0
 
         def _dl_one(entry: tuple[str, dict[str, Any]]) -> tuple[str, os.stat_result]:
             rel_posix, rf = entry
@@ -1485,9 +1572,23 @@ def resume_from_drive(
         dt_dl = time.perf_counter() - t0
         if timer is not None:
             timer.record("resume_download", dt_dl)
-        _cprint(
-            f"[Resume] Restored {res_n} file(s) ({res_bytes / 1024:.1f} KiB) in {dt_dl:.1f}s "
-            f"(parallel x8, recursive, skipped {len(remote_entries) - len(to_download)} logs/up-to-date)"
+        if not quiet:
+            _cprint(
+                f"[Resume] Restored {res_n} file(s) ({res_bytes / 1024:.1f} KiB) in {dt_dl:.1f}s "
+                f"(parallel x8, recursive, skipped {len(remote_entries) - len(to_download)} logs/up-to-date)"
+            )
+
+    if stats_out is not None:
+        stats_out.clear()
+        stats_out.update(
+            {
+                "reused": bool(reused_run),
+                "run_id": run_id,
+                "restored_files": int(res_n),
+                "restored_bytes": int(res_bytes),
+                "dt_s": round(float(dt_dl), 2),
+                "skipped_files": int(len(remote_entries) - len(to_download)),
+            }
         )
 
     return run_id, run_remote_fid, out_dir, uploaded_sig
@@ -1674,9 +1775,15 @@ def run_colab_launcher(
         os.environ.setdefault("MALLOC_MMAP_THRESHOLD_", "524288")
     os.environ.pop("HF_HUB_ENABLE_HF_TRANSFER", None)
 
+    verbose_st = os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+    quiet_boot = not verbose_st
+
     t_p = time.perf_counter()
     _LAST_GPU_CLEAN_INFO.clear()
-    sm_tag_hint = clean_gpu_orphans(reap_pat)
+    try:
+        sm_tag_hint = clean_gpu_orphans(reap_pat, quiet=quiet_boot)
+    except TypeError:
+        sm_tag_hint = clean_gpu_orphans(reap_pat)
     gpu_info_hint = dict(_LAST_GPU_CLEAN_INFO)
     st_timer.record("clean_gpu_orphans", time.perf_counter() - t_p)
 
@@ -1704,7 +1811,11 @@ def run_colab_launcher(
             raise
 
     t_p = time.perf_counter()
-    inject_hf_token()
+    try:
+        hf_status = inject_hf_token(quiet=quiet_boot)
+    except TypeError:
+        inject_hf_token()
+        hf_status = "unknown"
     st_timer.record("inject_hf_token", time.perf_counter() - t_p)
 
     drive = PureDriveV3(
@@ -1719,26 +1830,47 @@ def run_colab_launcher(
     )
     triton_cache_meta: dict[str, Any] | None = None
     early_pf: tuple[threading.Thread, threading.Event] | None = None
+    resume_stats: dict[str, Any] = {}
+    accel_stats: dict[str, str] = {}
 
     try:
         # Overlap Drive checkpoint resume AND Triton kernel cache restore concurrently with
         # `install_runtime_deps` (2 independent Drive HTTP/extract lanes + 1 pip lane -> saves 40-80s on cold boot!).
         def _bg_resume() -> tuple[str, str, Path, dict[str, tuple[int, int]]]:
-            return resume_from_drive(
-                drive,
-                project=proj,
-                run_prefix=prefix,
-                force_new_run=bool(force_new_run),
-                work_root=wroot,
-                skip_resume_exts=skip_resume_exts,
-                skip_resume_names=skip_resume_names,
-                timer=st_timer,
-            )
+            try:
+                return resume_from_drive(
+                    drive,
+                    project=proj,
+                    run_prefix=prefix,
+                    force_new_run=bool(force_new_run),
+                    work_root=wroot,
+                    skip_resume_exts=skip_resume_exts,
+                    skip_resume_names=skip_resume_names,
+                    timer=st_timer,
+                    quiet=quiet_boot,
+                    stats_out=resume_stats,
+                )
+            except TypeError:
+                return resume_from_drive(
+                    drive,
+                    project=proj,
+                    run_prefix=prefix,
+                    force_new_run=bool(force_new_run),
+                    work_root=wroot,
+                    skip_resume_exts=skip_resume_exts,
+                    skip_resume_names=skip_resume_names,
+                    timer=st_timer,
+                )
 
         def _bg_triton() -> dict[str, Any] | None:
             if want_triton_sync and importlib.util.find_spec("triton") is not None:
                 t_tc = time.perf_counter()
-                res_tc = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+                try:
+                    res_tc = _restore_triton_cache(
+                        drive, proj, wroot, sm_tag_hint=sm_tag_hint, quiet=quiet_boot
+                    )
+                except TypeError:
+                    res_tc = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
                 st_timer.record("triton_cache_restore", time.perf_counter() - t_tc)
                 return res_tc
             return None
@@ -1747,14 +1879,26 @@ def run_colab_launcher(
             _resume_fut = _boot_ex.submit(_bg_resume)
             _triton_fut = _boot_ex.submit(_bg_triton)
             try:
-                discovered_imports = install_runtime_deps(
-                    work_root=wroot,
-                    drive=drive,
-                    project=proj,
-                    pip_pkgs=pip_pkgs,
-                    extra_setup_py=extra_setup_py,
-                    timer=st_timer,
-                )
+                try:
+                    discovered_imports = install_runtime_deps(
+                        work_root=wroot,
+                        drive=drive,
+                        project=proj,
+                        pip_pkgs=pip_pkgs,
+                        extra_setup_py=extra_setup_py,
+                        timer=st_timer,
+                        quiet=quiet_boot,
+                        accel_out=accel_stats,
+                    )
+                except TypeError:
+                    discovered_imports = install_runtime_deps(
+                        work_root=wroot,
+                        drive=drive,
+                        project=proj,
+                        pip_pkgs=pip_pkgs,
+                        extra_setup_py=extra_setup_py,
+                        timer=st_timer,
+                    )
             finally:
                 run_id, run_remote_fid, out_dir, uploaded_sig = _resume_fut.result()
                 triton_cache_meta = _triton_fut.result()
@@ -1762,8 +1906,63 @@ def run_colab_launcher(
         # If triton wasn't installed prior to `install_runtime_deps` on a cold VM, restore cache now.
         if want_triton_sync and triton_cache_meta is None and importlib.util.find_spec("triton") is not None:
             t_p = time.perf_counter()
-            triton_cache_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
+            try:
+                triton_cache_meta = _restore_triton_cache(
+                    drive, proj, wroot, sm_tag_hint=sm_tag_hint, quiet=quiet_boot
+                )
+            except TypeError:
+                triton_cache_meta = _restore_triton_cache(drive, proj, wroot, sm_tag_hint=sm_tag_hint)
             st_timer.record("triton_cache_restore", time.perf_counter() - t_p)
+
+        # Dark Cockpit 2-line deterministic Boot + Sync digest (replaces 10+ interleaved startup prints).
+        if quiet_boot:
+            gpu_nm = str(gpu_info_hint.get("name") or "GPU")
+            tot_g = float(gpu_info_hint.get("total_vram_gb") or 0.0)
+            used_g = float(gpu_info_hint.get("used_vram_gb") or 0.0)
+            if tot_g > 0.0:
+                free_g = max(0.0, tot_g - used_g)
+                gpu_desc = (
+                    f"{gpu_nm} ({used_g:.1f}/{tot_g:.1f}G used)"
+                    if used_g >= 0.2
+                    else f"{gpu_nm} ({free_g:.1f}G free)"
+                )
+            else:
+                gpu_desc = gpu_nm
+            run_mode_s = "resumed" if resume_stats.get("reused", True) else "fresh"
+            hf_warn = " | HF_TOKEN=missing" if hf_status == "missing" else ""
+            _cprint(f"[Boot] {proj} | {gpu_desc} | RUN_ID={run_id} ({run_mode_s}){hf_warn}")
+
+            res_n = int(resume_stats.get("restored_files") or 0)
+            res_b = int(resume_stats.get("restored_bytes") or 0)
+            res_dt = float(resume_stats.get("dt_s") or 0.0)
+            if res_n > 0:
+                sz_s = (
+                    f"{res_b / (1024 * 1024):.1f} MiB"
+                    if res_b >= 1024 * 1024
+                    else f"{res_b / 1024.0:.1f} KiB"
+                )
+                res_s = f"Resume {res_n}f ({sz_s}, {res_dt:.1f}s)"
+            else:
+                res_s = "Resume up-to-date"
+
+            if triton_cache_meta:
+                tc_n = int(triton_cache_meta.get("initial_files") or 0)
+                tc_dt = float(triton_cache_meta.get("dt_s") or 0.0)
+                if triton_cache_meta.get("skipped_warm"):
+                    tc_s = f"TritonCache warm ({tc_n}k)"
+                elif triton_cache_meta.get("restored"):
+                    tc_s = f"TritonCache {tc_n}k ({tc_dt:.1f}s)"
+                else:
+                    tc_s = f"TritonCache cold ({tc_n}k)"
+            else:
+                tc_s = "TritonCache off"
+
+            if accel_stats:
+                ok_acc = [k for k, v in accel_stats.items() if v == "ok"]
+                acc_s = f"Accel OK ({', '.join(ok_acc)})" if ok_acc else "Accel WARN (none active)"
+            else:
+                acc_s = "Accel checked"
+            _cprint(f"[Sync] {res_s} | {tc_s} | {acc_s}")
 
         # Start early background model prefetch strictly AFTER `install_runtime_deps` and
         # `resume_from_drive`, overlapping with AST preflight.
@@ -1778,15 +1977,16 @@ def run_colab_launcher(
                         f"[Prefetch] early_prefetch_model_fn note ({exc}); skipping early prefetch"
                     )
                     prefetch_mid = None
-                if not prefetch_mid:
+                if not prefetch_mid and verbose_st:
                     _cprint("[Prefetch] Skipped early prefetch (early_prefetch_model_fn returned None)")
             else:
                 has_resumed_ckpts = bool(uploaded_sig) or _has_resumed_result_files(out_dir)
                 if has_resumed_ckpts:
-                    _cprint(
-                        f"[Prefetch] Skipped blind early prefetch of {model_id} on resumed run "
-                        "(letting worker fetch only pending models)"
-                    )
+                    if verbose_st:
+                        _cprint(
+                            f"[Prefetch] Skipped blind early prefetch of {model_id} on resumed run "
+                            "(letting worker fetch only pending models)"
+                        )
                 else:
                     prefetch_mid = model_id
             if prefetch_mid:
@@ -1795,11 +1995,14 @@ def run_colab_launcher(
         t_p = time.perf_counter()
         if discovered_imports:
             try:
-                preflight_check_imports(wroot / proj, cached_imports=discovered_imports)
+                preflight_check_imports(wroot / proj, cached_imports=discovered_imports, verbose=verbose_st)
             except TypeError:
                 preflight_check_imports(wroot / proj)
         else:
-            preflight_check_imports(wroot / proj)
+            try:
+                preflight_check_imports(wroot / proj, verbose=verbose_st)
+            except TypeError:
+                preflight_check_imports(wroot / proj)
         st_timer.record("preflight_ast", time.perf_counter() - t_p)
     except BaseException:
         if early_pf is not None:
@@ -1822,7 +2025,6 @@ def run_colab_launcher(
 
     pre_launch_dt = max(0.0, time.perf_counter() - st_timer.t0)
     pre_launch_msg = st_timer.format_summary(label="pre_launch", top_k=6)
-    verbose_st = os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
     try:
         slow_st_thr = float(os.environ.get("VR_SLOW_STARTUP_SEC", "") or 180.0)
     except ValueError:
@@ -1860,7 +2062,14 @@ def run_colab_launcher(
         str(suites),
         *[str(x) for x in extra_cli_args],
     ]
-    print(clip_console_line("[Launch] " + " ".join(cmd)), flush=True)
+    if verbose_st:
+        print(clip_console_line("[Launch] " + " ".join(cmd)), flush=True)
+    else:
+        extra_s = (" " + " ".join(str(x) for x in extra_cli_args)) if extra_cli_args else ""
+        print(
+            clip_console_line(f"[Launch] {entry_path.name} --model {model_id} --suites {suites}{extra_s}"),
+            flush=True,
+        )
 
     user_stopped = False
     rc = -1
