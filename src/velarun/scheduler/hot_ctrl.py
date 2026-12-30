@@ -269,6 +269,7 @@ def manage_dyn_eval_bs(
     unalloc_other_gb: float = 0.0,
     allow_multilane: bool = False,
     pending_peer_min_vram_gb: float | None = None,
+    proc_vram_gb: float | None = None,
     now: float | None = None,
     peak_rise_eps_gb: float = 0.4,
     min_window_s: float = 18.0,
@@ -413,10 +414,23 @@ def manage_dyn_eval_bs(
             return None
 
     # Real-time monotonic VRAM leak detector at constant steady-state batch size:
-    # Eliminates false positives during cold prefill, CUDA Graph capture, upshift ramp-up, and OOM recovery
-    # by requiring: (a) genuine GPU steps >= 2, (b) live active batch slots > 0 (when reported) and stable,
-    # (c) past post-transition warmup grace period, AND (d) VRAM rises across distinct advancing GPU steps.
-    cur_used_f = float(card_used_gb)
+    # Monitor PROCESS-LEVEL VRAM (`proc_vram_gb` / worker `torch_reserved_gb`) rather than whole-card
+    # total VRAM so co-scheduled sibling processes launching on the same card NEVER cause false positives!
+    # Fall back to `card_used_gb` ONLY when solo on card (`running_on_card <= 1`) and per-process VRAM is absent.
+    worker_torch_res_gb = float(getattr(ctrl, "torch_reserved_gb", 0.0) or 0.0)
+    if proc_vram_gb is not None and float(proc_vram_gb) > 0.0:
+        leak_used_gb: float | None = float(proc_vram_gb)
+        leak_src = "proc_vram"
+    elif worker_torch_res_gb > 0.0:
+        leak_used_gb = worker_torch_res_gb
+        leak_src = "torch_reserved"
+    elif int(running_on_card) <= 1:
+        leak_used_gb = float(card_used_gb)
+        leak_src = "card_solo"
+    else:
+        leak_used_gb = None
+        leak_src = "unavailable_multilane"
+
     cur_live_i = int(getattr(ctrl, "peak_live_bs", 0) or 0)
     cur_gpu_steps = int(getattr(ctrl, "gpu_steps", ctrl.step_count))
     live_bs_reported = bool(getattr(ctrl, "live_bs_reported", False))
@@ -424,67 +438,71 @@ def manage_dyn_eval_bs(
         state.leak_warmup_armed = True
         state.leak_warmup_until_ts = t + max(0.0, float(vram_leak_warmup_s))
     in_warmup = t < float(state.leak_warmup_until_ts)
-    if (
-        ctrl.step_count < 1
-        or cur_gpu_steps < 2
-        or in_warmup
-        or (live_bs_reported and cur_live_i <= 0)
-        or state.leak_bs <= 0
-        or state.leak_base_gb < 1.0
-        or ctrl.cur_bs != state.leak_bs
-        or (cur_live_i > 0 and cur_live_i != state.leak_live_bs)
-        or oom_just_happened
-        or phase_changed
-    ):
-        state.leak_bs = int(ctrl.cur_bs) if (ctrl.step_count >= 1 and cur_gpu_steps >= 2 and not in_warmup) else 0
-        state.leak_live_bs = cur_live_i
+    if leak_used_gb is None:
         state.leak_streak = 0
-        state.leak_base_gb = cur_used_f
-        state.leak_last_gb = cur_used_f
-        state.leak_last_step = cur_gpu_steps
-    elif cur_used_f > state.leak_last_gb + 0.5 and cur_gpu_steps > state.leak_last_step:
-        state.leak_streak += 1
-        state.leak_last_gb = cur_used_f
-        state.leak_last_step = cur_gpu_steps
-        if vram_leak_min_delta_gb is not None:
-            leak_thresh = float(vram_leak_min_delta_gb)
-        else:
-            try:
-                leak_thresh = float(os.environ.get("VR_ALERT_VRAM_LEAK_GB", "8.0"))
-            except ValueError:
-                leak_thresh = 8.0
-        delta_gb = cur_used_f - state.leak_base_gb
+    else:
+        cur_used_f = float(leak_used_gb)
         if (
-            leak_thresh > 0.0
-            and state.leak_streak >= max(2, int(vram_leak_min_steps))
-            and delta_gb >= leak_thresh
-            and state.leak_alerted_bs != int(ctrl.cur_bs)
+            ctrl.step_count < 1
+            or cur_gpu_steps < 2
+            or in_warmup
+            or (live_bs_reported and cur_live_i <= 0)
+            or state.leak_bs <= 0
+            or state.leak_base_gb < 1.0
+            or ctrl.cur_bs != state.leak_bs
+            or (cur_live_i > 0 and cur_live_i != state.leak_live_bs)
+            or oom_just_happened
+            or phase_changed
         ):
-            state.leak_alerted_bs = int(ctrl.cur_bs)
-            msg = (
-                f"[ALERT][VRAM_MONOTONIC_LEAK] job={ctrl.job_name} bs={ctrl.cur_bs} "
-                f"vram={state.leak_base_gb:.1f}->{cur_used_f:.1f}GiB (+{delta_gb:.1f}GiB over "
-                f"{state.leak_streak} consecutive step-advancing rises at steady bs)! Likely tensor/cache leak "
-                f"or CUDACachingAllocator fragmentation (e.g. Dynamo recompile on variable-length forward)."
-            )
-            state.last_leak_alert = msg
-            if on_alert is not None:
-                try:
-                    on_alert(ctrl.job_name, "VRAM_MONOTONIC_LEAK", msg)
-                except Exception:
-                    pass
+            state.leak_bs = int(ctrl.cur_bs) if (ctrl.step_count >= 1 and cur_gpu_steps >= 2 and not in_warmup) else 0
+            state.leak_live_bs = cur_live_i
+            state.leak_streak = 0
+            state.leak_base_gb = cur_used_f
+            state.leak_last_gb = cur_used_f
+            state.leak_last_step = cur_gpu_steps
+        elif cur_used_f > state.leak_last_gb + 0.5 and cur_gpu_steps > state.leak_last_step:
+            state.leak_streak += 1
+            state.leak_last_gb = cur_used_f
+            state.leak_last_step = cur_gpu_steps
+            if vram_leak_min_delta_gb is not None:
+                leak_thresh = float(vram_leak_min_delta_gb)
             else:
                 try:
-                    from velarun.logging import runlog as _rl
+                    leak_thresh = float(os.environ.get("VR_ALERT_VRAM_LEAK_GB", "8.0"))
+                except ValueError:
+                    leak_thresh = 8.0
+            delta_gb = cur_used_f - state.leak_base_gb
+            if (
+                leak_thresh > 0.0
+                and state.leak_streak >= max(2, int(vram_leak_min_steps))
+                and delta_gb >= leak_thresh
+                and state.leak_alerted_bs != int(ctrl.cur_bs)
+            ):
+                state.leak_alerted_bs = int(ctrl.cur_bs)
+                msg = (
+                    f"[ALERT][VRAM_MONOTONIC_LEAK] job={ctrl.job_name} bs={ctrl.cur_bs} "
+                    f"{leak_src}={state.leak_base_gb:.1f}->{cur_used_f:.1f}GiB (+{delta_gb:.1f}GiB over "
+                    f"{state.leak_streak} consecutive step-advancing rises at steady bs)! Likely tensor/cache leak "
+                    f"or CUDACachingAllocator fragmentation (e.g. Dynamo recompile on variable-length forward)."
+                )
+                state.last_leak_alert = msg
+                if on_alert is not None:
+                    try:
+                        on_alert(ctrl.job_name, "VRAM_MONOTONIC_LEAK", msg)
+                    except Exception:
+                        pass
+                else:
+                    try:
+                        from velarun.logging import runlog as _rl
 
-                    print(_rl.paint(msg, "orange_red"), flush=True)
-                except Exception:
-                    print(msg, flush=True)
-    elif cur_used_f < state.leak_last_gb - 1.0:
-        state.leak_streak = 0
-        state.leak_base_gb = cur_used_f
-        state.leak_last_gb = cur_used_f
-        state.leak_last_step = cur_gpu_steps
+                        print(_rl.paint(msg, "orange_red"), flush=True)
+                    except Exception:
+                        print(msg, flush=True)
+        elif cur_used_f < state.leak_last_gb - 1.0:
+            state.leak_streak = 0
+            state.leak_base_gb = cur_used_f
+            state.leak_last_gb = cur_used_f
+            state.leak_last_step = cur_gpu_steps
 
     # Track sliding-window VRAM high-water mark (30s+ horizon) to block empty_cache() valley mirages
     # without permanently locking out upshifts after a one-off outlier prompt completes.

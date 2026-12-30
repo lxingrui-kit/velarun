@@ -1217,6 +1217,7 @@ def task_env(
     worker_tmpdir: str | None = None,
     offline_if_cached: bool = False,
     model_hint: str | None = None,
+    vram_budget_gb: float | None = None,
 ) -> dict[str, str]:
     """Construct isolated child process environment (GPU visibility, allocator hygiene, tmpdir, IPC, autoprof)."""
     env = dict(os.environ if base is None else base)
@@ -1256,6 +1257,10 @@ def task_env(
             env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
         else:
             env.setdefault("VR_WDDM_SAFE_VRAM_FRAC", "0.86")
+        if vram_budget_gb is not None and float(vram_budget_gb) > 0.0:
+            env["VR_VRAM_BUDGET_GB"] = f"{float(vram_budget_gb):.2f}"
+        else:
+            env.pop("VR_VRAM_BUDGET_GB", None)
     if eval_bs_ctrl_path:
         ctrl_s = str(eval_bs_ctrl_path)
         ack_s = f"{ctrl_s}.ack"

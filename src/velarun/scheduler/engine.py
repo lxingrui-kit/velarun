@@ -875,7 +875,14 @@ def run_batch(
                         st["skipped"].append(nm)
                         changed = True
 
-    def _submit_job(job: Job, dev: int, var: Variant, cost_gb: float) -> None:
+    def _submit_job(
+        job: Job,
+        dev: int,
+        var: Variant,
+        cost_gb: float,
+        *,
+        vram_budget_gb: float | None = None,
+    ) -> None:
         nonlocal running_cpu_jobs
         ctrl: EvalBatchController | None = None
         hot_st: HotEvalState | None = None
@@ -961,6 +968,7 @@ def run_batch(
             worker_tmpdir=worker_tmpdir,
             offline_if_cached=offline_if_cached,
             model_hint=model_hint_val,
+            vram_budget_gb=vram_budget_gb,
         )
         if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
@@ -1096,6 +1104,7 @@ def run_batch(
             "gpu": -1 if job.cpu else dev,
             "variant": var,
             "cost": cost_gb,
+            "vram_budget_gb": vram_budget_gb,
             "started": time.monotonic(),
             "ctrl": ctrl,
             "hot_state": hot_st,
@@ -1640,6 +1649,14 @@ def run_batch(
                     )
                     peer_min_gb = min_shareable_peer_gb if card_can_cosched else None
                     cur_u = float(live_used.get(dev, meta["cost"]))
+                    mon_cur_rec = monitor.active_jobs().get(meta["name"]) or {}
+                    live_proc_gb = float(mon_cur_rec.get("live_cur_gb") or 0.0)
+                    worker_torch_gb = float(getattr(ctrl, "torch_reserved_gb", 0.0) or 0.0)
+                    eff_proc_vram_gb = (
+                        live_proc_gb
+                        if live_proc_gb > 0.0
+                        else (worker_torch_gb if worker_torch_gb > 0.0 else None)
+                    )
                     unalloc_other = sum(
                         max(0.0, float(m2["cost"]) - float(monitor.active_jobs().get(m2["name"], {}).get("live_cur_gb") or 0.0))
                         for m2 in inflight.values()
@@ -1676,6 +1693,7 @@ def run_batch(
                         unalloc_other_gb=unalloc_other,
                         allow_multilane=allow_multilane_upshift,
                         pending_peer_min_vram_gb=peer_min_gb,
+                        proc_vram_gb=eff_proc_vram_gb,
                         on_upshift=_on_hot_upshift,
                     )
                     if new_bs is not None:
@@ -2052,6 +2070,13 @@ def run_batch(
                             admit_plan = [(idle_g, top_c, smallest_opt)]
 
                     admitted_now = 0
+                    # Compute per-process VR_VRAM_BUDGET_GB when co-scheduling multiple workers on the same GPU card
+                    # so process #1 never grabs 100% of card VRAM into its t=0 KV pool and starves process #2!
+                    admit_by_dev: dict[int, list[tuple[str, float]]] = {}
+                    for d_a, c_a, o_a in admit_plan:
+                        if c_a["name"] in pending:
+                            admit_by_dev.setdefault(d_a, []).append((c_a["name"], float(o_a["cost"])))
+                    eff_mpc_lim = int(max_per_card) if int(max_per_card) > 0 else 16
                     for dev, cand, opt in admit_plan:
                         nm = cand["name"]
                         if nm not in pending:
@@ -2060,8 +2085,50 @@ def run_batch(
                             last_t = last_launch_ts.get(dev, 0.0)
                             if (time.monotonic() - last_t) < float(start_gap_s):
                                 continue
+                        j_obj = by_name[nm]
+                        j_cost = float(opt["cost"])
+                        proc_vram_budget: float | None = None
+                        if (not j_obj.cpu) and (not j_obj.exclusive) and eff_mpc_lim > 1:
+                            # Gather all concurrent / co-admitted / co-schedulable shareable lanes on this card
+                            card_bgt = float(budget_by_card.get(dev, card_totals.get(dev, float(total_vram_gb))))
+                            inflight_on_dev = [
+                                (str(m_d["name"]), float(m_d["cost"]))
+                                for m_d in inflight.values()
+                                if int(m_d.get("gpu", -1)) == dev
+                            ]
+                            planned_on_dev = [
+                                (n_d, c_d)
+                                for (n_d, c_d) in admit_by_dev.get(dev, ())
+                                if n_d != nm and n_d not in {x[0] for x in inflight_on_dev}
+                            ]
+                            # Also account for pending shareable peer(s) that fit alongside this job on `dev`
+                            # even if staggered across adjacent ticks (e.g. start_gap_s > 0)!
+                            known_names = {nm} | {x[0] for x in inflight_on_dev} | {x[0] for x in planned_on_dev}
+                            peer_costs_extra: list[tuple[str, float]] = []
+                            rem_bgt = card_bgt - j_cost - sum(c for _, c in inflight_on_dev) - sum(c for _, c in planned_on_dev)
+                            cur_lanes = 1 + len(inflight_on_dev) + len(planned_on_dev)
+                            for p_nm in pending:
+                                if cur_lanes >= eff_mpc_lim:
+                                    break
+                                if p_nm in known_names:
+                                    continue
+                                pj = by_name[p_nm]
+                                if pj.cpu or pj.exclusive or not edges.get(p_nm, set()).issubset(done_set):
+                                    continue
+                                p_c = float(pj.vram_gb)
+                                if p_c <= rem_bgt:
+                                    peer_costs_extra.append((p_nm, p_c))
+                                    rem_bgt -= p_c
+                                    cur_lanes += 1
+                            all_peers = inflight_on_dev + planned_on_dev + peer_costs_extra
+                            if all_peers:
+                                tot_c = j_cost + sum(c for _, c in all_peers)
+                                sum_other = sum(c for _, c in all_peers)
+                                max_share = max(j_cost, card_bgt - sum_other)
+                                prop_share = card_bgt * (j_cost / max(1e-6, tot_c))
+                                proc_vram_budget = round(max(j_cost, min(max_share, prop_share)), 2)
                         pending.remove(nm)
-                        _submit_job(by_name[nm], dev, opt["variant"], float(opt["cost"]))
+                        _submit_job(j_obj, dev, opt["variant"], j_cost, vram_budget_gb=proc_vram_budget)
                         admitted_now += 1
                     # Release any speculatively probed locks for cards that received no job on this tick
                     for g_p in probed_locks:
