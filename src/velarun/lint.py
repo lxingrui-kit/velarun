@@ -135,6 +135,18 @@ _SKIP_DIRS = frozenset({
     ".git", ".venv", "venv", "__pycache__", "build", "dist", "node_modules", ".pytest_cache",
 })
 
+# A-Class Zero-Exception Invariants: NEVER honor `# celeris-allow:` / `# vr-lint-allow:` pragmas!
+# Legitimate algorithm-level escape hatches belong in B-Class (`EngineOverride`, `AttentionIntervention`,
+# `perf_mode`, `prefill_fn`, etc.), which are surfaced loudly on console via `scan_bypass_audit()`.
+A_CLASS_ZERO_EXCEPTION_RULES = frozenset({
+    "RAW_AUTOREGRESSIVE_LOOP",
+    "BYPASSED_VELARUN_SCHEDULER",
+    "LOCKED_EVAL_BS_ONE",
+    "HARDCODED_BS_CAP",
+    "HARDCODED_VRAM_TIER",
+    "BYPASS_STRICT_GUARD",
+})
+
 _UNSET = object()
 
 
@@ -145,6 +157,17 @@ class LintFinding:
     priority: str  # "P0" | "P1"
     code: str
     message: str
+
+
+@dataclass(frozen=True)
+class BypassAuditEntry:
+    """One glass-box audited pragma or explicit `EngineOverride(...)` surfaced directly to console."""
+
+    path: str
+    lineno: int
+    kind: str  # "pragma_inline" | "pragma_file" | "pragma_no_resume" | "engine_override"
+    detail: str
+    snippet: str = ""
 
 
 def _has_pragma(lines: list[str], lineno: int, pattern: re.Pattern[str], *, whole_file: bool = False) -> bool:
@@ -1243,8 +1266,6 @@ def lint_shell_source(source: str, *, path: str = "<shell>") -> list[LintFinding
         if _SHELL_DIRECT_WORKER_RE.search(stripped):
             if any(fl in stripped for fl in ("--dry-run", "--self-check", "--cpu-preflight", "--help")):
                 continue
-            if _has_pragma(lines, idx, _ALLOW_CELERIS_RE):
-                continue
             findings.append(
                 LintFinding(
                     path=path,
@@ -1252,8 +1273,8 @@ def lint_shell_source(source: str, *, path: str = "<shell>") -> list[LintFinding
                     priority="P0",
                     code="BYPASSED_VELARUN_SCHEDULER",
                     message=(
-                        "Shell script invokes an evaluation/benchmark worker directly, bypassing `velarun.Scheduler` / `vr-par` "
-                        "(which disables live hot eval batch upshift & AutoProf). Route through `vr-par` / `velarun.Scheduler`."
+                        "[A-CLASS ZERO-EXCEPTION] Shell script invokes an evaluation/benchmark worker directly, "
+                        "bypassing `velarun.Scheduler` / `vr-par` (pragmas ignored). Route through `vr-par` / `velarun.Scheduler`."
                     ),
                 )
             )
@@ -1661,32 +1682,37 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             if cname in ("EvalBatchClient", "EvalBatchWorker"):
                 if len(node.args) >= 3:
                     ok_p, pval = _const_val(node.args[2], env)
-                    if ok_p and pval == 1 and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                    if ok_p and pval == 1:
                         findings.append(
                             LintFinding(
                                 path=path,
                                 lineno=ln,
                                 priority="P0",
                                 code="LOCKED_EVAL_BS_ONE",
-                                message="EvalBatchClient(..., 1) locks max_batch_size=1 and defeats hot upshifting.",
+                                message=(
+                                    "[A-CLASS ZERO-EXCEPTION] EvalBatchClient(..., 1) locks max_batch_size=1 "
+                                    "and defeats hot upshifting (pragmas ignored)."
+                                ),
                             )
                         )
                 for kw_name, vnode, ok_c, val, kln in eff_kws:
                     if kw_name == "max_batch_size":
                         if ok_c and val == 1:
-                            if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
-                                findings.append(
-                                    LintFinding(
-                                        path=path,
-                                        lineno=kln,
-                                        priority="P0",
-                                        code="LOCKED_EVAL_BS_ONE",
-                                        message="EvalBatchClient(max_batch_size=1) is a hollow bypass locking batch size to 1.",
-                                    )
+                            findings.append(
+                                LintFinding(
+                                    path=path,
+                                    lineno=kln,
+                                    priority="P0",
+                                    code="LOCKED_EVAL_BS_ONE",
+                                    message=(
+                                        "[A-CLASS ZERO-EXCEPTION] EvalBatchClient(max_batch_size=1) is a hollow bypass "
+                                        "locking batch size to 1 (pragmas ignored)."
+                                    ),
                                 )
+                            )
                         elif not is_internal and not is_test:
                             small_cap = _small_bs_cap_literal(vnode, env, upper=64)
-                            if small_cap is not None and not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                            if small_cap is not None:
                                 findings.append(
                                     LintFinding(
                                         path=path,
@@ -1694,9 +1720,9 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                         priority="P0",
                                         code="HARDCODED_BS_CAP",
                                         message=(
-                                            f"Hardcoded small BS ceiling `max_batch_size` (contains {small_cap} <= 64) "
-                                            "throttles 40G-96G GPUs! Omit `EvalBatchClient` (let `Celeris` own BS automatically) "
-                                            "or use `max_batch_size=0` (uncapped) / `# celeris-allow: <reason>`."
+                                            f"[A-CLASS ZERO-EXCEPTION] Hardcoded small BS ceiling `max_batch_size` "
+                                            f"(contains {small_cap} <= 64) throttles 40G-96G GPUs (pragmas ignored)! "
+                                            "Omit `EvalBatchClient` (let `Celeris` own BS automatically) or use `max_batch_size=0`."
                                         ),
                                     )
                                 )
@@ -1719,34 +1745,32 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             if cname == "OomBackoffController":
                 for kw_name, _vnode, ok_c, val, kln in eff_kws:
                     if kw_name == "max_batch_size" and ok_c and val == 1:
-                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=kln,
+                                priority="P0",
+                                code="LOCKED_EVAL_BS_ONE",
+                                message="[A-CLASS ZERO-EXCEPTION] OomBackoffController(max_batch_size=1) locks batch size to 1 (pragmas ignored).",
+                            )
+                        )
+
+            if cname == "poll_batch":
+                for kw_name, vnode, ok_c, val, kln in eff_kws:
+                    if kw_name == "cap":
+                        if ok_c and val == 1:
                             findings.append(
                                 LintFinding(
                                     path=path,
                                     lineno=kln,
                                     priority="P0",
                                     code="LOCKED_EVAL_BS_ONE",
-                                    message="OomBackoffController(max_batch_size=1) locks batch size to 1.",
+                                    message="[A-CLASS ZERO-EXCEPTION] `poll_batch(..., cap=1)` artificially clamps dynamic upshift to B=1 (pragmas ignored).",
                                 )
                             )
-
-            if cname == "poll_batch":
-                for kw_name, vnode, ok_c, val, kln in eff_kws:
-                    if kw_name == "cap":
-                        if ok_c and val == 1:
-                            if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
-                                findings.append(
-                                    LintFinding(
-                                        path=path,
-                                        lineno=kln,
-                                        priority="P0",
-                                        code="LOCKED_EVAL_BS_ONE",
-                                        message="`poll_batch(..., cap=1)` artificially clamps dynamic upshift to B=1.",
-                                    )
-                                )
                         elif not is_internal and not is_test:
                             small_cap = _small_bs_cap_literal(vnode, env, upper=64)
-                            if small_cap is not None and not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
+                            if small_cap is not None:
                                 findings.append(
                                     LintFinding(
                                         path=path,
@@ -1754,9 +1778,9 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                         priority="P0",
                                         code="HARDCODED_BS_CAP",
                                         message=(
-                                            f"`poll_batch(..., cap=...)` hardcodes a small BS cap ({small_cap} <= 64) "
-                                            "that starves large-VRAM GPUs! Let `Celeris` manage BS declaratively without `cap=` "
-                                            "or annotate `# celeris-allow: <reason>`."
+                                            f"[A-CLASS ZERO-EXCEPTION] `poll_batch(..., cap=...)` hardcodes a small BS cap "
+                                            f"({small_cap} <= 64) that starves large-VRAM GPUs (pragmas ignored)! "
+                                            "Let `Celeris` manage BS declaratively without `cap=`."
                                         ),
                                     )
                                 )
@@ -1936,23 +1960,22 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                                 )
                             )
 
-            # 1c) Static batch_size=1 / init_batch_size=1 on Celeris / ContinuousBatchDecoder
+            # 1c) Static batch_size=1 / init_batch_size=1 on Celeris / ContinuousBatchDecoder (A-CLASS ZERO-EXCEPTION)
             if uses_ecosystem and not is_internal and not is_test and cname in ("generate", "run"):
                 for kw_name, _vnode, ok_c, val, kln in eff_kws:
                     if kw_name in ("batch_size", "init_batch_size") and ok_c and val == 1:
-                        if not _has_pragma(lines, kln, _ALLOW_CELERIS_RE):
-                            findings.append(
-                                LintFinding(
-                                    path=path,
-                                    lineno=kln,
-                                    priority="P0",
-                                    code="LOCKED_EVAL_BS_ONE",
-                                    message=(
-                                        f"Hardcoded `{kw_name}=1` in `{cname}(...)` defeats continuous batching; "
-                                        "drive batch size via `EvalBatchClient` or pass > 1."
-                                    ),
-                                )
+                        findings.append(
+                            LintFinding(
+                                path=path,
+                                lineno=kln,
+                                priority="P0",
+                                code="LOCKED_EVAL_BS_ONE",
+                                message=(
+                                    f"[A-CLASS ZERO-EXCEPTION] Hardcoded `{kw_name}=1` in `{cname}(...)` defeats "
+                                    "continuous batching (pragmas ignored); let `Celeris` / `EvalBatchClient` drive BS."
+                                ),
                             )
+                        )
                 # 1c-2) FRAGMENTED_BENCH_LOOP (P1): calling `eng.generate(...)` inside nested `for arm: for bench:` loops!
                 if cname == "generate" and isinstance(node.func, ast.Attribute):
                     recv_low = _root_attr_name(node.func.value).lower()
@@ -2296,20 +2319,19 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     if cn.lower() in model_var_names and cn.lower() not in scope_celeris_vars:
                         has_model_call = True
             if (("forward_decode" in loop_calls) or has_model_call) and ({"argmax", "multinomial"} & loop_calls):
-                if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
-                    findings.append(
-                        LintFinding(
-                            path=path,
-                            lineno=ln,
-                            priority="P0",
-                            code="RAW_AUTOREGRESSIVE_LOOP",
-                            message=(
-                                "Hand-rolled token-by-token decode loop (`forward_decode`/`model(...)` + `argmax`/`multinomial`) "
-                                "bypasses `celeris.Celeris` / `ContinuousBatchDecoder`! Route through Celeris or "
-                                "justify with `# celeris-allow: <reason>`."
-                            ),
-                        )
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P0",
+                        code="RAW_AUTOREGRESSIVE_LOOP",
+                        message=(
+                            "[A-CLASS ZERO-EXCEPTION] Hand-rolled token-by-token decode loop (`forward_decode`/`model(...)` + "
+                            "`argmax`/`multinomial`) bypasses `celeris.Celeris` (pragmas ignored)! Use `Celeris.generate()` "
+                            "with native `attn_intervention=AttentionIntervention(...)` or `step_hook=` instead."
+                        ),
                     )
+                )
 
         # Recurse with per-function scoped constant propagation, Celeris vars, len vars, CPU provenance & loop tracking
         if isinstance(node, ast.ClassDef):
@@ -2441,20 +2463,19 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         tier_num = fv
             if vram_sym is not None and tier_num is not None:
                 cln = getattr(node, "lineno", 1)
-                if not _has_pragma(lines, cln, _ALLOW_CELERIS_RE):
-                    findings.append(
-                        LintFinding(
-                            path=path,
-                            lineno=cln,
-                            priority="P0",
-                            code="HARDCODED_VRAM_TIER",
-                            message=(
-                                f"Hardcoded GPU VRAM tier comparison (`{vram_sym}` vs `{tier_num:g}`) embeds brittle "
-                                "card-specific branches! Let `Celeris` continuous pool/chunk sizing & OOM halving adapt "
-                                "automatically across 8G/24G/40G/80G/96G GPUs (or annotate `# vr-lint-allow: <reason>`)."
-                            ),
-                        )
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=cln,
+                        priority="P0",
+                        code="HARDCODED_VRAM_TIER",
+                        message=(
+                            f"[A-CLASS ZERO-EXCEPTION] Hardcoded GPU VRAM tier comparison (`{vram_sym}` vs `{tier_num:g}`) "
+                            "embeds brittle card-specific branches (pragmas ignored)! Let `Celeris` continuous pool/chunk "
+                            "sizing & OOM halving adapt automatically across 8G/24G/40G/80G/96G GPUs."
+                        ),
                     )
+                )
 
     # 4) Eval/bench/stage/runner script checks (pure AST markers + file-scoped pragmas!)
     if (
@@ -2531,7 +2552,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
             )
         )
 
-    # 6) Launcher script bypassing velarun.Scheduler / vr-par via direct subprocess
+    # 6) Launcher script bypassing velarun.Scheduler / vr-par via direct subprocess (A-CLASS ZERO-EXCEPTION)
     if (
         _LAUNCHER_FILENAME_RE.search(fname)
         and has_subprocess_exec
@@ -2539,7 +2560,6 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         and not has_sched_markers
         and not is_internal
         and not is_test
-        and not _has_file_pragma(lines, "BYPASSED_VELARUN_SCHEDULER")
     ):
         findings.append(
             LintFinding(
@@ -2548,13 +2568,155 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 priority="P0",
                 code="BYPASSED_VELARUN_SCHEDULER",
                 message=(
-                    "Launcher script invokes an eval/stage worker directly via subprocess without `velarun.Scheduler` / `vr-par`! "
-                    "Launch workers through `velarun.Scheduler(plugin=EvalBatchPlugin(hot_upshift=True))`."
+                    "[A-CLASS ZERO-EXCEPTION] Launcher script invokes an eval/stage worker directly via subprocess "
+                    "without `velarun.Scheduler` / `vr-par` (pragmas ignored)! Launch workers through `velarun.Scheduler`."
                 ),
             )
         )
 
     return findings
+
+
+def scan_bypass_audit_source(source: str, *, path: str = "<string>") -> list[BypassAuditEntry]:
+    """Scan a single `.py`/`.sh` file for ALL explicit bypass pragmas & `EngineOverride(...)` calls.
+
+    Pure in-memory AST + regex audit (ZERO disk files written) so Colab startup & `vr-lint`
+    surface every single escape hatch directly to console logs.
+    """
+    entries: list[BypassAuditEntry] = []
+    lines = source.splitlines()
+    for idx, ln in enumerate(lines, start=1):
+        m_file = _ALLOW_FILE_RE.search(ln)
+        if m_file:
+            codes_s = (m_file.group(1) or "ALL").strip()
+            reason_s = (m_file.group(2) or "").strip()
+            entries.append(
+                BypassAuditEntry(
+                    path=path,
+                    lineno=idx,
+                    kind="pragma_file",
+                    detail=f"[{codes_s}] {reason_s}",
+                    snippet=ln.strip()[:120],
+                )
+            )
+            continue
+        m_inline = _ALLOW_CELERIS_RE.search(ln)
+        if m_inline:
+            entries.append(
+                BypassAuditEntry(
+                    path=path,
+                    lineno=idx,
+                    kind="pragma_inline",
+                    detail=(m_inline.group(1) or "").strip(),
+                    snippet=ln.strip()[:120],
+                )
+            )
+            continue
+        m_nores = _ALLOW_NO_RESUME_RE.search(ln)
+        if m_nores:
+            entries.append(
+                BypassAuditEntry(
+                    path=path,
+                    lineno=idx,
+                    kind="pragma_no_resume",
+                    detail=(m_nores.group(1) or "").strip(),
+                    snippet=ln.strip()[:120],
+                )
+            )
+
+    if path.lower().endswith(".sh"):
+        return entries
+
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError:
+        return entries
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        cname = _call_name(node)
+        if cname != "EngineOverride":
+            continue
+        ln_no = int(getattr(node, "lineno", 1))
+        parts: list[str] = []
+        for a in node.args:
+            try:
+                parts.append(ast.unparse(a))
+            except Exception:
+                parts.append("...")
+        for kw in node.keywords:
+            if kw.arg is None:
+                parts.append("**kwargs")
+            else:
+                try:
+                    parts.append(f"{kw.arg}={ast.unparse(kw.value)}")
+                except Exception:
+                    parts.append(f"{kw.arg}=...")
+        detail = ", ".join(parts) if parts else "(empty)"
+        if len(detail) > 140:
+            detail = detail[:137] + "..."
+        snip = lines[ln_no - 1].strip()[:120] if 1 <= ln_no <= len(lines) else ""
+        entries.append(
+            BypassAuditEntry(
+                path=path,
+                lineno=ln_no,
+                kind="engine_override",
+                detail=detail,
+                snippet=snip,
+            )
+        )
+    entries.sort(key=lambda e: (e.lineno, e.kind))
+    return entries
+
+
+def scan_bypass_audit(
+    paths: Sequence[str | os.PathLike[str]],
+    *,
+    include_tests: bool = False,
+) -> list[BypassAuditEntry]:
+    """Scan all `.py`/`.sh` files under `paths` for glass-box audited bypasses & `EngineOverride`s."""
+    out: list[BypassAuditEntry] = []
+    for fp in iter_lint_files(paths, include_tests=include_tests):
+        try:
+            src = fp.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        out.extend(scan_bypass_audit_source(src, path=str(fp)))
+    return out
+
+
+def format_bypass_audit_lines(
+    entries: Sequence[BypassAuditEntry],
+    *,
+    root: Path | None = None,
+    max_items: int = 20,
+    prefix: str = "[BypassAudit]",
+    project_name: str = "",
+) -> list[str]:
+    """Format glass-box bypass audit entries into concise console-ready lines (ZERO disk files)."""
+    scope_s = f" in {project_name}" if project_name else ""
+    if not entries:
+        return [f"{prefix} 0 bypasses / overrides{scope_s} (100% default engine path)"]
+    n_files = len({e.path for e in entries})
+    out_lines = [
+        f"{prefix} {len(entries)} explicit bypass/override(s){scope_s} across {n_files} file(s) (GLASS-BOX AUDIT):"
+    ]
+    shown = list(entries[:max_items])
+    for e in shown:
+        disp_path = e.path
+        if root is not None:
+            try:
+                disp_path = str(Path(e.path).resolve().relative_to(root.resolve())).replace("\\", "/")
+            except Exception:
+                disp_path = Path(e.path).name
+        det = e.detail.replace("\n", " ").strip()
+        if len(det) > 100:
+            det = det[:97] + "..."
+        out_lines.append(f"  - {disp_path}:{e.lineno} [{e.kind}] {det}")
+    if len(entries) > len(shown):
+        out_lines.append(f"  ... (+{len(entries) - len(shown)} more audited bypass/override(s))")
+    return out_lines
 
 
 def iter_lint_files(paths: Sequence[str | os.PathLike[str]], *, include_tests: bool = False) -> Iterable[Path]:
@@ -2602,6 +2764,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     findings = lint_paths(args.paths, include_tests=args.include_tests)
+    bypasses = scan_bypass_audit(args.paths, include_tests=args.include_tests)
     n_p0 = sum(1 for f in findings if f.priority == "P0")
     n_p1 = sum(1 for f in findings if f.priority == "P1")
 
@@ -2612,8 +2775,15 @@ def main(argv: list[str] | None = None) -> int:
         else:
             term.p1("vr-lint", msg)
 
+    if bypasses:
+        for line in format_bypass_audit_lines(bypasses, prefix="[BYPASS AUDIT]"):
+            term.warn("vr-lint", line)
+
     if not findings:
-        term.ok("vr-lint", "CLEAN (0 P0, 0 P1)")
+        if bypasses:
+            term.ok("vr-lint", f"CLEAN (0 P0, 0 P1; {len(bypasses)} audited bypass/override(s) shown above)")
+        else:
+            term.ok("vr-lint", "CLEAN (0 P0, 0 P1, 0 bypasses)")
         return 0
     if n_p0 > 0 or (args.strict and n_p1 > 0):
         term.err("vr-lint", f"FAILED ({n_p0} P0, {n_p1} P1)")

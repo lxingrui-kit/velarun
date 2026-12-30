@@ -1528,6 +1528,35 @@ def run_one(
                                         print(msg_s, flush=True)
                                     except Exception:
                                         print(f"[vr-par] {name}: {plain_line}", flush=True)
+                            elif any(
+                                tag in plain_line
+                                for tag in ("[BYPASS]", "[INTERVENTION]", "[AUDIT]")
+                            ):
+                                if plain_line not in seen_alerts:
+                                    seen_alerts.add(plain_line)
+                                    try:
+                                        from velarun.logging import runlog as _rl
+
+                                        c_tag = "yellow" if ("[BYPASS]" in plain_line or "custom_prefill_only=True" in plain_line) else "cyan"
+                                        print(
+                                            _rl.wrap_line(_rl.paint(f"[vr-par] {name}: {plain_line}", c_tag)),
+                                            flush=True,
+                                        )
+                                    except Exception:
+                                        print(f"[vr-par] {name}: {plain_line}", flush=True)
+                    elif any(tag in plain_line for tag in ("[FidelityAudit]", "[BypassAudit]", "[BYPASS]", "[INTERVENTION]", "[AUDIT]")):
+                        if plain_line and plain_line not in seen_alerts:
+                            seen_alerts.add(plain_line)
+                            try:
+                                from velarun.logging import runlog as _rl
+
+                                c_tag = "yellow" if ("[BYPASS]" in plain_line or "[BypassAudit]" in plain_line or "custom_prefill_only=True" in plain_line) else "cyan"
+                                print(
+                                    _rl.wrap_line(_rl.paint(f"[vr-par] {name}: {plain_line}", c_tag)),
+                                    flush=True,
+                                )
+                            except Exception:
+                                print(f"[vr-par] {name}: {plain_line}", flush=True)
                     elif "[prefetch] downloading " in plain_line or "[prefetch] model " in plain_line:
                         if plain_line and plain_line not in seen_alerts:
                             seen_alerts.add(plain_line)

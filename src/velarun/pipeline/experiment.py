@@ -129,6 +129,7 @@ class ArmSpec:
     config: dict[str, Any] = field(default_factory=dict)
     is_baseline: bool = False
     decode_compatible: bool = True
+    fidelity_note: str = ""
 
     def __post_init__(self) -> None:
         if not str(self.name or "").strip():
@@ -211,6 +212,12 @@ class ArmRunContext:
     arm: ArmSpec
     patches: ScopedPatchGroup
     hooks: ScopedHookGroup
+    audit_info: dict[str, Any] = field(default_factory=dict)
+
+    def record_audit(self, **fields: Any) -> None:
+        """Record live execution proof (e.g. `decode_attn_calls=`, `mode=`) printed to console."""
+        for k, v in fields.items():
+            self.audit_info[str(k)] = v
 
 
 @dataclass
@@ -780,6 +787,11 @@ class ArmExperimentRunner:
                     continue
                 by_arm[aname].append(item_map[str(row["item_id"])])
 
+            arm_audit_records: dict[str, dict[str, Any]] = {}
+            for a_sp in norm_arms:
+                if a_sp.fidelity_note:
+                    arm_audit_records[a_sp.name] = {"fidelity_note": a_sp.fidelity_note}
+
             for arm_spec in norm_arms:
                 sub_items = by_arm.get(arm_spec.name, [])
                 if not sub_items:
@@ -797,6 +809,8 @@ class ArmExperimentRunner:
                 with ScopedPatchGroup() as patches, ScopedHookGroup() as hooks:
                     arm_ctx = ArmRunContext(arm=arm_spec, patches=patches, hooks=hooks)
                     ret = _invoke_generate_arm(generate_arm_fn, arm_spec, sub_items, _emit_output, arm_ctx)
+                    if arm_ctx.audit_info:
+                        arm_audit_records.setdefault(arm_spec.name, {}).update(arm_ctx.audit_info)
                     if ret is not None and not emitted_ids:
                         if isinstance(ret, Mapping):
                             for ev_item in sub_items:
@@ -814,6 +828,10 @@ class ArmExperimentRunner:
                 if self.trim_between_arms:
                     gc.collect()
                     trim_host_heap()
+
+            for aname, ainfo in arm_audit_records.items():
+                kv_s = " ".join(f"{k}={v}" for k, v in ainfo.items())
+                print(f"[FidelityAudit] {self.experiment_name}::{aname} {kv_s}", flush=True)
 
         final_report_box: list[ExperimentReport] = []
 

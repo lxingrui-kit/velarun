@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.12.0"
+__version__ = "0.13.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -47,7 +47,16 @@ from velarun.host import (
     vast_instance_id,
     vast_stop_cmds,
 )
-from velarun.lint import LintFinding, lint_paths, lint_source
+from velarun.lint import (
+    A_CLASS_ZERO_EXCEPTION_RULES,
+    BypassAuditEntry,
+    LintFinding,
+    format_bypass_audit_lines,
+    lint_paths,
+    lint_source,
+    scan_bypass_audit,
+    scan_bypass_audit_source,
+)
 from velarun.logging import (
     CleanConsoleHandle,
     LogSpamDeduplicator,
@@ -347,6 +356,8 @@ __all__ = [
     "TaskSandbox",
     "TieredStoreClient",
     "VALID_NOGO_SCOPES",
+    "A_CLASS_ZERO_EXCEPTION_RULES",
+    "BypassAuditEntry",
     "Variant",
     "VelarunBypassError",
     "Versus",
@@ -382,8 +393,11 @@ __all__ = [
     "is_local",
     "is_nogo_triggered",
     "is_vast",
+    "format_bypass_audit_lines",
     "lint_paths",
     "lint_source",
+    "scan_bypass_audit",
+    "scan_bypass_audit_source",
     "livelog",
     "load_causal_lm_safe",
     "load_partial_records",

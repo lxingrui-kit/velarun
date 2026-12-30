@@ -1329,6 +1329,20 @@ def preflight_check_imports(
     if missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {missing}")
     _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
+    try:
+        from velarun.lint import format_bypass_audit_lines, scan_bypass_audit
+
+        _audit_entries = scan_bypass_audit([proj_root])
+        for _aline in format_bypass_audit_lines(
+            _audit_entries,
+            root=proj_root,
+            max_items=20,
+            prefix="[BypassAudit]",
+            project_name=proj_root.name,
+        ):
+            _cprint(_aline)
+    except Exception:
+        pass
     return req_sorted
 
 
