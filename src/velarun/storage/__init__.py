@@ -1,15 +1,10 @@
 """Storage abstractions: readiness registry, dual-track sync, async uploader & ckpt pusher."""
 
 from velarun.storage.ckpt_push import CkptPusher, enabled as ckpt_push_enabled, push as push_ckpt
+from velarun.storage.dir_store import DirStoreClient, plan_purge
+from velarun.storage.git_sync import GitSyncHelper
 from velarun.storage.ready import ArtifactSpec, ReadyRegistry
-from velarun.storage.sync import (
-    DirStoreClient,
-    DualTrackSync,
-    ReadOnlyB2Client,
-    SyncConfig,
-    TieredStoreClient,
-    plan_purge,
-)
+from velarun.storage.sync import DualTrackSync, SyncConfig
 from velarun.storage.uploader import BackgroundUploader, enqueue, is_active, pending, publish_file
 
 __all__ = [
@@ -18,8 +13,7 @@ __all__ = [
     "SyncConfig",
     "DualTrackSync",
     "DirStoreClient",
-    "ReadOnlyB2Client",
-    "TieredStoreClient",
+    "GitSyncHelper",
     "plan_purge",
     "BackgroundUploader",
     "enqueue",

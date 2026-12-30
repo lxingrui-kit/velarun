@@ -1,6 +1,25 @@
 """Resource-aware multi-GPU DAG scheduler, budget guards, live batch control, and throughput profiling."""
 
-from velarun.scheduler import budget, gpu, hot_ctrl, monitor, perf, planner
+from velarun.scheduler import (
+    admission,
+    batch_control,
+    budget,
+    gpu,
+    hot_ctrl,
+    monitor,
+    perf,
+    planner,
+    process_runner,
+    retry_policy,
+)
+from velarun.scheduler.batch_control import (
+    BatchPolicyState,
+    EvalBatchController,
+    HotEvalState,
+    fit_empirical_vram_slope,
+    manage_dyn_eval_bs,
+    predict_vram_gb,
+)
 from velarun.scheduler.budget import (
     DEADLINE_EXIT_CODE,
     EtaOverrunGuard,
@@ -23,7 +42,6 @@ from velarun.scheduler.engine import (
 from velarun.scheduler.gpu import (
     RAM_PRESSURE_RECYCLE_EXIT_CODE,
     TAINTED_RECYCLE_EXIT_CODE,
-    EvalBatchController,
     cpu_quota,
     dynamic_ram_reserve_gb,
     dynamic_vram_reserve_gb,
@@ -36,7 +54,6 @@ from velarun.scheduler.gpu import (
     smi_apps,
     task_env,
 )
-from velarun.scheduler.hot_ctrl import HotEvalState, manage_dyn_eval_bs
 from velarun.scheduler.manifest import Job, Manifest, ManifestError, ShapeKey, Variant
 from velarun.scheduler.planner import (
     build_edges,
@@ -55,12 +72,12 @@ from velarun.scheduler.plugin import (
     FlexBatchPlugin,
     TaskPlugin,
     eval_rung_eff,
-    fit_empirical_vram_slope,
     load_plugin,
 )
 
 __all__ = [
     "AdaptiveTaskPlugin",
+    "BatchPolicyState",
     "DEADLINE_EXIT_CODE",
     "DefaultTaskPlugin",
     "EtaOverrunGuard",
@@ -81,6 +98,8 @@ __all__ = [
     "TAINTED_RECYCLE_EXIT_CODE",
     "TaskPlugin",
     "Variant",
+    "admission",
+    "batch_control",
     "budget",
     "build_edges",
     "cpu_quota",
@@ -107,9 +126,12 @@ __all__ = [
     "pid_rss_gb",
     "plan_admit",
     "planner",
+    "predict_vram_gb",
+    "process_runner",
     "ranks_s",
     "raw_remaining_session_s",
     "remaining_session_s",
+    "retry_policy",
     "rollout_makespan",
     "run_batch",
     "session_deadline_ts",

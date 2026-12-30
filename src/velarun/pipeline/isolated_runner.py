@@ -45,28 +45,18 @@ import threading
 import time
 from typing import Any, Callable, Literal, Sequence
 
+from velarun._primitives import atomic_write_json
 from velarun.logging import runlog as _rl
 from velarun.pipeline.isolation import TAINTED_RECYCLE_EXIT_CODE, TaintedWorkerExit
 from velarun.pipeline.prefetch import AssetSpec, AsyncAssetPool
 from velarun.pipeline.resident import estimate_model_size_gb
-from velarun.worker.io import atomic_write_json
-
-RAM_PRESSURE_RECYCLE_EXIT_CODE = 89
-
-
-def _host_avail_ram_gb() -> float | None:
-    try:
-        from velarun.scheduler.gpu import host_avail_ram_gb
-
-        return host_avail_ram_gb()
-    except Exception:
-        return None
-
-
-def _kill_proc_tree(proc: subprocess.Popen[Any]) -> None:
-    from velarun.scheduler.gpu import _kill_proc_tree as _sched_kill_proc_tree
-
-    _sched_kill_proc_tree(proc)
+from velarun.sys.guards import (
+    RAM_PRESSURE_RECYCLE_EXIT_CODE,
+    ResourceWatchdog,
+    WorkerRamSample,
+)
+from velarun.sys.hw import host_avail_ram_gb as _host_avail_ram_gb, proc_tree_rss_gb as _proc_tree_rss_gb
+from velarun.sys.proc import build_worker_env, kill_proc_tree as _kill_proc_tree
 
 
 def _atomic_print(msg: str) -> None:
@@ -302,51 +292,21 @@ class IsolatedModelGroupRunner:
         task_offset: int = 0,
         task_total: int = 0,
     ) -> dict[str, str]:
-        env = dict(os.environ if self.base_env is None else self.base_env)
-        env.setdefault("OMP_NUM_THREADS", "1")
-        env.setdefault("MKL_NUM_THREADS", "1")
-        env.setdefault("TOKENIZERS_PARALLELISM", "false")
-        env.setdefault("PYTHONUNBUFFERED", "1")
-        env.setdefault("HF_HUB_DISABLE_PROGRESS_BARS", "1")
-        env.setdefault("VR_DOWNLOAD_PROGRESS", "0")
-        env.setdefault("SAFETENSORS_FAST_GPU", "1")
-        env.setdefault("USE_HUB_KERNELS", "0")
-        if os.name == "posix" and env.get("VR_DISABLE_MALLOC_HYGIENE", "0").strip() != "1":
-            env.setdefault("MALLOC_ARENA_MAX", "2")
-            env.setdefault("MALLOC_MMAP_THRESHOLD_", "524288")
-        # Tell ResidentChainRunner inside the child to exit cleanly with rc=88 on taint!
-        env["VR_ZERO_TRUST_TAINT_EXIT"] = "1"
-        env["VR_ISOLATED_MODEL_GROUP"] = str(model_id)
-        if task_total > 0:
-            env["VR_CHAIN_TASK_OFFSET"] = str(max(0, int(task_offset)))
-            env["VR_CHAIN_TASK_TOTAL"] = str(int(task_total))
-        else:
-            env.pop("VR_CHAIN_TASK_OFFSET", None)
-            env.pop("VR_CHAIN_TASK_TOTAL", None)
-        if local_model_path:
-            env["VR_LOCAL_MODEL_PATH"] = str(local_model_path)
-        else:
-            env.pop("VR_LOCAL_MODEL_PATH", None)
-        if worker_tmpdir:
-            td = os.path.abspath(worker_tmpdir)
-            os.makedirs(td, exist_ok=True)
-            env["TMPDIR"] = td
-            env["TEMP"] = td
-            env["TMP"] = td
-            env["VR_WORKER_TMPDIR"] = td
-        # Give each child its own AutoProf output path if parent inherited VR_AUTOPROF=1
-        # so children never race on the parent's .prof.json!
-        if env.get("VR_AUTOPROF", "0") == "1" and env.get("VR_AUTOPROF_OUT"):
-            base_out = Path(env["VR_AUTOPROF_OUT"])
-            stem = base_out.name
-            if stem.endswith(".prof.json"):
-                stem = stem[: -len(".prof.json")]
-            else:
-                stem = base_out.stem
-            child_prof = base_out.parent / f"{stem}_g{group_idx}_{_safe_slug(model_id, max_len=24)}_a{attempt}.prof.json"
-            env["VR_AUTOPROF_OUT"] = str(child_prof)
-            env.pop("VR_AUTOPROF_OWNER_PID", None)
-        return env
+        extra_env: dict[str, str | None] = {
+            "SAFETENSORS_FAST_GPU": "1",
+            "VR_ZERO_TRUST_TAINT_EXIT": "1",
+            "VR_ISOLATED_MODEL_GROUP": str(model_id),
+            "VR_LOCAL_MODEL_PATH": str(local_model_path) if local_model_path else None,
+            "VR_CHAIN_TASK_OFFSET": str(max(0, int(task_offset))) if task_total > 0 else None,
+            "VR_CHAIN_TASK_TOTAL": str(int(task_total)) if task_total > 0 else None,
+        }
+        return build_worker_env(
+            base=self.base_env,
+            preserve_cuda_visible_devices=True,
+            worker_tmpdir=worker_tmpdir,
+            autoprof_child_suffix=f"g{group_idx}_{_safe_slug(model_id, max_len=24)}_a{attempt}",
+            extra_env=extra_env,
+        )
 
     def _spawn_and_wait_child(
         self,
@@ -378,8 +338,14 @@ class IsolatedModelGroupRunner:
         child_pid = int(proc.pid or 0)
         active_fired = threading.Event()
         ram_recycled = False
-        low_ram_streak = 0
-        warned_ram = False
+        watchdog = ResourceWatchdog(
+            ram_warn_gb=self.ram_warn_gb,
+            ram_recycle_gb=self.ram_recycle_gb,
+            ram_growth_alert_gb=0.0,
+            ram_streak_needed=2,
+            ram_min_interval_s=0.0,
+            label=self.label,
+        )
         t0 = time.monotonic()
 
         def _fire_active() -> None:
@@ -434,43 +400,19 @@ class IsolatedModelGroupRunner:
                 next_ram_poll = now_m + self.ram_poll_interval_s
                 avail = self._ram_probe()
                 if avail is not None:
-                    if avail < self.ram_warn_gb and not warned_ram:
-                        warned_ram = True
-                        ch_rss_s = ""
-                        try:
-                            from velarun.scheduler.gpu import proc_tree_rss_gb as _pt_rss
-
-                            _cr = _pt_rss(child_pid) if (os.name == "posix" and child_pid > 0) else 0.0
-                            if _cr > 0.0:
-                                ch_rss_s = f" child_rss={_cr:.2f}G"
-                        except Exception:
-                            pass
-                        _atomic_print(
-                            f"[ALERT][HOST_RAM_LOW] {self.label}: avail_ram={avail:.2f}G "
-                            f"< warn={self.ram_warn_gb:.1f}G while child pid={child_pid} active{ch_rss_s}"
-                        )
-                    if avail < self.ram_recycle_gb:
-                        low_ram_streak += 1
-                        if low_ram_streak >= 2:
-                            ram_recycled = True
-                            ch_rss_s = ""
-                            try:
-                                from velarun.scheduler.gpu import proc_tree_rss_gb as _pt_rss
-
-                                _cr = _pt_rss(child_pid) if (os.name == "posix" and child_pid > 0) else 0.0
-                                if _cr > 0.0:
-                                    ch_rss_s = f" (child_rss={_cr:.2f}G)"
-                            except Exception:
-                                pass
-                            _atomic_print(
-                                f"[ALERT][HOST_RAM_RECYCLE] {self.label}: avail_ram={avail:.2f}G "
-                                f"< recycle={self.ram_recycle_gb:.1f}G (2 checks){ch_rss_s}; recycling child pid={child_pid} "
-                                f"cleanly before OOM-kill (rc={RAM_PRESSURE_RECYCLE_EXIT_CODE})"
-                            )
-                            _kill_proc_tree(proc)
-                            break
-                    else:
-                        low_ram_streak = 0
+                    ch_rss = _proc_tree_rss_gb(child_pid) if (os.name == "posix" and child_pid > 0) else 0.0
+                    r_res = watchdog.check_ram(
+                        avail,
+                        workers=[WorkerRamSample(name=f"pid={child_pid}", rss_gb=ch_rss, eligible_for_recycle=True)],
+                        now=now_m,
+                    )
+                    for _wname, msg in r_res.warn_alerts:
+                        _atomic_print(msg)
+                    if r_res.recycle_victim is not None:
+                        ram_recycled = True
+                        _atomic_print(r_res.recycle_alert)
+                        _kill_proc_tree(proc)
+                        break
 
             wait_step = min(0.25, self.ram_poll_interval_s)
             try:

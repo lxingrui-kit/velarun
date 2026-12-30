@@ -17,6 +17,7 @@ import re
 from typing import Protocol, runtime_checkable
 
 from velarun.host import gpu_profile
+from velarun.scheduler.batch_control import fit_empirical_vram_slope, predict_vram_gb
 from velarun.scheduler.manifest import Job, ShapeKey, Variant
 
 
@@ -117,37 +118,6 @@ def eval_rung_eff(bs: int, *, knee: float = 64.0) -> float:
     b = max(1.0, float(bs))
     k = max(1.0, float(knee))
     return round((b / (1.0 + b / k)) / (1.0 / (1.0 + 1.0 / k)), 4)
-
-
-def fit_empirical_vram_slope(
-    samples: list[tuple[int, float]],
-    *,
-    min_slope: float = 0.02,
-) -> tuple[float, float] | None:
-    """Fit ordinary least-squares `vram_gb = intercept + slope * bs` from >=2 distinct batch points.
-
-    Returns `(intercept_gb, slope_gb_per_bs)` or None if insufficient distinct batch points.
-    """
-    pts: dict[int, float] = {}
-    for bs, gb in samples:
-        b = int(bs)
-        g = float(gb)
-        if b > 0 and g > 0:
-            pts[b] = max(pts.get(b, 0.0), g)
-    if len(pts) < 2:
-        return None
-    xs = [float(b) for b in sorted(pts)]
-    ys = [pts[int(b)] for b in sorted(pts)]
-    n = float(len(xs))
-    mx = sum(xs) / n
-    my = sum(ys) / n
-    var_x = sum((x - mx) ** 2 for x in xs)
-    if var_x <= 1e-9:
-        return None
-    cov_xy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
-    slope = max(float(min_slope), cov_xy / var_x)
-    intercept = max(0.5, my - slope * mx)
-    return round(intercept, 3), round(slope, 4)
 
 
 @runtime_checkable
@@ -583,13 +553,19 @@ class EvalBatchPlugin(DefaultTaskPlugin):
         empirical_samples: list[tuple[int, float]] | None = None,
         min_gb: float = 2.0,
     ) -> float:
-        """Predict VRAM for `target_bs` using OLS slope if >=2 empirical points exist, else static+linear."""
+        """Predict VRAM for `target_bs` via the shared empirical slope predictor (`batch_control.predict_vram_gb`)."""
         if empirical_samples:
             fit = fit_empirical_vram_slope(empirical_samples)
             if fit is not None:
-                intercept, slope = fit
-                margin = 1.08 if int(target_bs) > max(b for b, _ in empirical_samples) else 1.0
-                return round(max(min_gb, intercept + slope * margin * float(target_bs)), 2)
+                return predict_vram_gb(
+                    int(target_bs),
+                    cur_bs=max(1, int(anchor_bs)),
+                    cur_used_gb=float(anchor_gb),
+                    samples=empirical_samples,
+                    min_gb=float(min_gb),
+                    slope_margin=1.08,
+                    extrapolation_only_margin=True,
+                )
         return self.estimate_rung_vram(
             int(target_bs),
             anchor_m=max(1, int(anchor_bs)),

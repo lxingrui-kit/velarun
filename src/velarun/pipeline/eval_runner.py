@@ -32,7 +32,8 @@ from velarun.pipeline.checkpoint import (
     load_partial_records,
     partial_path_for,
 )
-from velarun.worker.io import atomic_write_json
+from velarun._primitives import atomic_write_json
+from velarun.worker.batch_client import register_progress_sink, unregister_progress_sink
 
 
 _LAST_RESUMABLE_HB_TS: float = 0.0
@@ -447,32 +448,6 @@ def _load_completed_json_state(
     return recovered, compact_complete
 
 
-def _load_completed_json_records(
-    target_json_path: str | os.PathLike[str],
-    *,
-    config_sig: str,
-    id_field: str = "id",
-    valid_keys: set[str] | None = None,
-    extra_dirs: Sequence[str | os.PathLike[str]] = (),
-    results_root: str | os.PathLike[str] | None = None,
-    partial_root: str | os.PathLike[str] | None = None,
-    sub_name: str = "",
-) -> dict[str, dict[str, Any]]:
-    """Backwards-compatible wrapper returning recovered `"records"` from completed `<target>.json`."""
-    recs, _ = _load_completed_json_state(
-        target_json_path,
-        config_sig=config_sig,
-        n_expected=len(valid_keys) if valid_keys is not None else 0,
-        id_field=id_field,
-        valid_keys=valid_keys,
-        extra_dirs=extra_dirs,
-        results_root=results_root,
-        partial_root=partial_root,
-        sub_name=sub_name,
-    )
-    return recs
-
-
 def run_resumable_eval(
     items: Sequence[Any],
     target_json_path: str | os.PathLike[str],
@@ -802,10 +777,12 @@ def run_resumable_eval(
     with _RESUMABLE_STATE_LOCK:
         _ACTIVE_RESUMABLE_DEPTH += 1
         _ACTIVE_RESUMABLE_STACK.append(_resumable_ctx)
+    _sink_entry = register_progress_sink(update_resumable_sub_progress, maybe_emit_resumable_keepalive)
     try:
         if pending_items:
             run_fn(pending_items, _emit_record)
     finally:
+        unregister_progress_sink(_sink_entry)
         with _RESUMABLE_STATE_LOCK:
             _ACTIVE_RESUMABLE_DEPTH = max(0, _ACTIVE_RESUMABLE_DEPTH - 1)
             if _resumable_ctx in _ACTIVE_RESUMABLE_STACK:

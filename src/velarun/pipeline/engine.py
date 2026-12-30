@@ -121,11 +121,9 @@ class Pipeline:
             return {}
 
     def _save_stamps(self, stamps: dict[str, dict]) -> None:
-        os.makedirs(os.path.dirname(self.stamps_file) or ".", exist_ok=True)
-        tmp = f"{self.stamps_file}.tmp{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(stamps, f, ensure_ascii=False, indent=2, sort_keys=True)
-        os.replace(tmp, self.stamps_file)
+        from velarun._primitives import atomic_write_json
+
+        atomic_write_json(self.stamps_file, stamps, indent=2, sort_keys=True)
 
     def _select_stages(
         self,

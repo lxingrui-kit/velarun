@@ -389,17 +389,13 @@ def render_md(profile: dict) -> str:
 
 
 def save(profile: dict, path: str = DEFAULT_PATH, md: bool = True) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    tmp = path + f".tmp{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(profile, f, ensure_ascii=False, indent=1, sort_keys=True)
-        f.write("\n")
-    os.replace(tmp, path)
+    from velarun._primitives import atomic_write_json, atomic_write_text
+
+    atomic_write_json(path, profile, indent=1, sort_keys=True)
     if md and path.endswith(".json"):
         md_path = path[:-5] + ".md"
         try:
-            with open(md_path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(render_md(profile) + "\n")
+            atomic_write_text(md_path, render_md(profile) + "\n")
         except OSError:
             pass
 

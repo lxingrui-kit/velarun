@@ -21,20 +21,10 @@ import sys
 import time
 from typing import Any, Callable, Sequence
 
-from velarun.worker.torch_guard import process_rss_gb, reset_sdpa_guard_state, trim_host_heap
-
-TAINTED_RECYCLE_EXIT_CODE = 88
-
-
-def _host_avail_ram_gb() -> float | None:
-    try:
-        from velarun.scheduler.gpu import host_avail_ram_gb
-
-        return host_avail_ram_gb()
-    except Exception:
-        return None
-
-_MISSING = object()
+from velarun.sys.guards import TAINTED_RECYCLE_EXIT_CODE
+from velarun.sys.hw import host_avail_ram_gb as _host_avail_ram_gb, process_rss_gb
+from velarun.worker.sandbox import _MISSING
+from velarun.worker.torch_guard import reset_sdpa_guard_state, trim_host_heap
 
 _HOOK_DICT_ATTRS: tuple[str, ...] = (
     "_forward_hooks",

@@ -243,11 +243,9 @@ class Manifest:
         return "\n".join(j.to_tsv_line() for j in self.jobs) + ("\n" if self.jobs else "")
 
     def write(self, path: str) -> str:
-        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-        tmp = f"{path}.tmp{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(self.to_tsv())
-        os.replace(tmp, path)
+        from velarun._primitives import atomic_write_text
+
+        atomic_write_text(path, self.to_tsv())
         return path
 
     @classmethod

@@ -37,17 +37,14 @@ from velarun.pipeline.isolation import (
     _cuda_allocated_gb,
 )
 from velarun.pipeline.prefetch import AsyncStagePrefetcher, StagePrefetchSpec
-from velarun.worker.torch_guard import clear_cuda, process_rss_gb, reset_sdpa_guard_state, trim_host_heap
+from velarun.sys.hw import process_rss_gb
+from velarun.worker.torch_guard import clear_cuda, reset_sdpa_guard_state, trim_host_heap
 
 
 def _atomic_print(msg: str) -> None:
     """Thread-safe single-write line print preventing mid-line interleaving with `[prefetch]` threads."""
     _rl.atomic_print(msg)
 
-
-def notify_resident_compute_active() -> None:
-    """No-op hook retained for optional engine warmup signaling (L1 isolation uses OS Page Cache prewarm)."""
-    return None
 
 _MOE_PARAMS_RE = re.compile(r"(?<![a-zA-Z0-9])(\d+)\s*[xX]\s*(\d+(?:\.\d+)?)\s*[bB](?![a-zA-Z0-9])")
 _PARAM_TAG_RE = re.compile(r"(?<![a-zA-Z0-9])(\d+(?:\.\d+)?)\s*([bBmM])(?![a-zA-Z0-9])")
@@ -257,7 +254,7 @@ class ResidentModelContext:
         cleaned up deterministically by `ResidentChainRunner` across hot-switches and unloads.
       - `eos_ids` / `shared_cache` / `datasets`: typed fields replacing fragile raw `preloaded[...]` dicts.
       - `task_scratch`: per-task ephemeral dict wiped unconditionally after every task exits.
-      - `extras`: optional extension dict (kept synced with `engine` via `"celeris_engine"`).
+      - `extras`: optional extension dict (`ctx.engine` is the sole managed engine slot).
     """
 
     model_id: str
@@ -276,14 +273,8 @@ class ResidentModelContext:
 
     def get_or_create_engine(self, factory: Callable[[], Any]) -> Any:
         """Return the managed resident engine (creating it once via `factory` if absent)."""
-        if self.engine is None and isinstance(self.extras, dict):
-            legacy = self.extras.get("celeris_engine")
-            if legacy is not None:
-                self.engine = legacy
         if self.engine is None:
             self.engine = factory()
-            if isinstance(self.extras, dict):
-                self.extras["celeris_engine"] = self.engine
         return self.engine
 
     def set_engine(self, engine: Any) -> Any:
@@ -291,21 +282,12 @@ class ResidentModelContext:
         if self.engine is not None and self.engine is not engine:
             self.close_engine()
         self.engine = engine
-        if isinstance(self.extras, dict):
-            if engine is None:
-                self.extras.pop("celeris_engine", None)
-            else:
-                self.extras["celeris_engine"] = engine
         return engine
 
     def close_engine(self) -> None:
-        """Deterministically close the managed engine (and clear legacy `"celeris_engine"` alias)."""
+        """Deterministically close the managed engine."""
         eng = self.engine
         self.engine = None
-        if isinstance(self.extras, dict):
-            legacy = self.extras.pop("celeris_engine", None)
-            if eng is None:
-                eng = legacy
         if eng is not None:
             close_fn = getattr(eng, "close", None)
             if callable(close_fn):
@@ -746,15 +728,7 @@ class ResidentChainRunner:
                             "(falling back to direct load)"
                         )
 
-                    if cur_ctx is None or cur_ctx.model_id != task.model_id:
-                        if cur_ctx is not None:
-                            old_ctx = cur_ctx
-                            cur_ctx = None
-                            steady_vram_gb = None
-                            steady_rss_gb = None
-                            self._unload_context(old_ctx)
-                            del old_ctx
-
+                    if cur_ctx is None:
                         t_ld0 = time.perf_counter()
                         local_path = (
                             pf_res.model_path if (pf_res is not None and pf_res.model_path) else None
@@ -787,9 +761,6 @@ class ResidentChainRunner:
 
                     cur_ctx.current_assets = dict(pf_res.assets) if (pf_res is not None and pf_res.assets) else {}
                     cur_ctx.task_scratch.clear()
-                    # Sync legacy `extras["celeris_engine"]` into managed `ctx.engine` before snapshot
-                    if cur_ctx.engine is None and isinstance(cur_ctx.extras, dict) and cur_ctx.extras.get("celeris_engine") is not None:
-                        cur_ctx.engine = cur_ctx.extras["celeris_engine"]
                     if self.isolation_policy.enabled:
                         sb_snap = sandbox.snapshot(cur_ctx.model, had_engine=(cur_ctx.engine is not None))
                     if self.record_autoprof:
@@ -847,8 +818,6 @@ class ResidentChainRunner:
                     if cur_ctx is not None:
                         cur_ctx.current_assets.clear()
                         cur_ctx.task_scratch.clear()
-                        if cur_ctx.engine is None and isinstance(cur_ctx.extras, dict) and cur_ctx.extras.get("celeris_engine") is not None:
-                            cur_ctx.engine = cur_ctx.extras["celeris_engine"]
                     if pf_res is not None:
                         pf_res.release()
                         pf_res = None

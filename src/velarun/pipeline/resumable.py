@@ -5,6 +5,7 @@ import json
 import os
 from typing import Any, Iterable
 
+from velarun._primitives import atomic_write_json
 from velarun.pipeline.checkpoint import PartialAppendSession
 
 
@@ -190,13 +191,9 @@ class ResumableLog:
         if not self.summary_path:
             raise ValueError("summary_path was not set on ResumableLog")
         self.close()
-        os.makedirs(os.path.dirname(self.summary_path) or ".", exist_ok=True)
         payload = dict(summary)
         payload.setdefault("sig", self.signature)
         if include_records and "records" not in payload:
             payload["records"] = list(self.load_done().values())
-        tmp = f"{self.summary_path}.tmp{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, self.summary_path)
+        atomic_write_json(self.summary_path, payload, indent=2)
         return self.summary_path

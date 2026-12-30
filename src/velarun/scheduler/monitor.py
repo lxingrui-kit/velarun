@@ -8,6 +8,7 @@ import threading
 import time
 from typing import Any, Callable
 
+from velarun._primitives import atomic_write_json
 from velarun.logging import runlog
 from velarun.scheduler import gpu as gpu_mod
 
@@ -204,13 +205,8 @@ def write_job_telemetry_summary(log_dir: str, job_name: str, summary: dict[str, 
     if not log_dir or not job_name or not summary:
         return None
     try:
-        os.makedirs(log_dir, exist_ok=True)
         out_path = os.path.join(log_dir, f"{job_name}_gpu_telemetry_summary.json")
-        tmp = f"{out_path}.tmp.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
-            json.dump(summary, fh, ensure_ascii=False, indent=2)
-            fh.write("\n")
-        os.replace(tmp, out_path)
+        atomic_write_json(out_path, summary, indent=2)
         return out_path
     except OSError:
         return None
@@ -499,13 +495,7 @@ class Monitor:
             **body,
         }
         try:
-            d = os.path.dirname(os.path.abspath(self.active_snapshot_path))
-            if d:
-                os.makedirs(d, exist_ok=True)
-            tmp = f"{self.active_snapshot_path}.tmp.{os.getpid()}"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(payload, fh, ensure_ascii=False, indent=1)
-            os.replace(tmp, self.active_snapshot_path)
+            atomic_write_json(self.active_snapshot_path, payload, indent=1)
             self._last_snap_sig = sig
             self._last_snap_write_mono = now_m
         except OSError:

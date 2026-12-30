@@ -28,21 +28,9 @@ import time
 from typing import Any, Callable, Generic, Iterator, Literal, Sequence, TypeVar
 import weakref
 
+from velarun.sys.hw import disk_avail_gb as _free_disk_gb, host_avail_ram_gb as _probe_avail_ram_gb
+
 T = TypeVar("T")
-
-
-def _free_disk_gb(path: str | None = None) -> float:
-    probe = path or os.getcwd()
-    try:
-        while probe and not os.path.exists(probe):
-            parent = os.path.dirname(probe)
-            if parent == probe:
-                break
-            probe = parent
-        usage = shutil.disk_usage(probe or ".")
-        return float(usage.free) / (1024.0 ** 3)
-    except OSError:
-        return 999.0
 
 
 def _try_cuda_empty_cache() -> None:
@@ -82,16 +70,8 @@ def prewarm_safetensors_pagecache(
         return 0
     limit = int(max_bytes) if (max_bytes is not None and int(max_bytes) > 0) else None
 
-    def _probe_avail() -> float | None:
-        try:
-            from velarun.scheduler.gpu import host_avail_ram_gb
-
-            return host_avail_ram_gb()
-        except Exception:
-            return None
-
     if limit is None:
-        avail_gb = _probe_avail()
+        avail_gb = _probe_avail_ram_gb()
         if avail_gb is not None:
             if avail_gb < 4.0:
                 return 0
@@ -131,7 +111,7 @@ def prewarm_safetensors_pagecache(
 
     def _read_one(item: tuple[Path, int]) -> int:
         fp_i, cap_i = item
-        av = _probe_avail()
+        av = _probe_avail_ram_gb()
         if av is not None and av < 5.0:
             return 0
         buf = bytearray(step)

@@ -75,73 +75,7 @@ def trim_host_heap() -> bool:
         return False
 
 
-def process_rss_gb(pid: int | None = None) -> float:
-    """Return current (or `pid`) process resident Host RAM (RSS) in GiB with zero external deps."""
-    target_pid = os.getpid() if pid is None else int(pid)
-    if target_pid <= 0:
-        return 0.0
-    if sys.platform.startswith("linux"):
-        status_p = "/proc/self/status" if pid is None else f"/proc/{target_pid}/status"
-        try:
-            with open(status_p, encoding="utf-8", errors="ignore") as fh:
-                for ln in fh:
-                    if ln.startswith("VmRSS:"):
-                        return round(int(ln.split()[1]) / (1024.0 * 1024.0), 4)
-        except (OSError, ValueError, IndexError):
-            pass
-    if os.name == "nt":
-        try:
-            from ctypes import wintypes
-
-            class _PMC_EX(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                    ("PrivateUsage", ctypes.c_size_t),
-                ]
-
-            k32 = ctypes.windll.kernel32
-            k32.GetCurrentProcess.restype = wintypes.HANDLE
-            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            k32.OpenProcess.restype = wintypes.HANDLE
-            k32.CloseHandle.argtypes = [wintypes.HANDLE]
-            k32.CloseHandle.restype = wintypes.BOOL
-            k32.K32GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
-            k32.K32GetProcessMemoryInfo.restype = wintypes.BOOL
-
-            close_needed = False
-            if pid is None or target_pid == os.getpid():
-                handle = k32.GetCurrentProcess()
-            else:
-                handle = k32.OpenProcess(0x1000 | 0x0010, False, target_pid)
-                if not handle:
-                    handle = k32.OpenProcess(0x1000, False, target_pid)
-                close_needed = bool(handle)
-            if handle:
-                try:
-                    pmc = _PMC_EX()
-                    pmc.cb = ctypes.sizeof(pmc)
-                    if k32.K32GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
-                        return round(float(pmc.WorkingSetSize) / float(1024 ** 3), 4)
-                finally:
-                    if close_needed:
-                        k32.CloseHandle(handle)
-        except Exception:
-            pass
-    try:
-        import psutil  # type: ignore[import-not-found]
-
-        return round(float(psutil.Process(target_pid).memory_info().rss) / float(1024 ** 3), 4)
-    except Exception:
-        return 0.0
+from velarun.sys.hw import process_rss_gb
 
 
 def enforce_wddm_vram_guard(

@@ -1,43 +1,38 @@
 #!/usr/bin/env python3
 """Dual-track artifact sync:
-  - Small files (metrics JSON, logs, reports, perf profiles) -> Git repository
-  - Large files (weights, checkpoints, > threshold) -> Local/Drive store (`VR_STORE_DIR`) or S3/B2
+  - Small files (metrics JSON, logs, reports, perf profiles) -> Git repository (`velarun.storage.git_sync`)
+  - Large files (weights, checkpoints, > threshold) -> Local/Drive directory store (`velarun.storage.dir_store`)
 
 Supports two-phase `restore` (metadata <= `--max-size-kb` first, payload in background),
-`TieredStoreClient` (Drive primary write + read-only S3/B2 fallback with auto-hydration),
 multi-pod concurrent git push rebase/reset retry, and `vr-sync` CLI.
 """
 from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import fnmatch
 import glob
 import hashlib
-import io
 import json
 import os
-import posixpath
-import re
 import shutil
-import subprocess
 import sys
 import tarfile
 import tempfile
 import threading
-import time
 from typing import Callable
 
-try:
-    import fcntl as _fcntl
-except ImportError:
-    _fcntl = None  # type: ignore[assignment]
+from velarun._primitives import atomic_write_json
+from velarun.storage.dir_store import (
+    DEFAULT_LARGE_EXTS,
+    DirStoreClient,
+    _manifest_lock,
+    plan_purge,
+)
+from velarun.storage.git_sync import GitSyncHelper
 
-
-DEFAULT_LARGE_EXTS: tuple[str, ...] = (".safetensors", ".pt", ".bin", ".pth", ".ckpt")
 DEFAULT_WHITELIST_DIRS: tuple[str, ...] = ("results", "adapters", "artifacts", "logs/runner")
 
 
@@ -76,22 +71,18 @@ class SyncConfig:
 
     def __post_init__(self) -> None:
         if not self.workdir:
-            self.workdir = os.path.abspath(
-                os.environ.get("VR_WORKDIR_REPO") or os.getcwd()
-            )
+            self.workdir = os.path.abspath(os.environ.get("VR_WORKDIR_REPO") or os.getcwd())
         else:
             self.workdir = os.path.abspath(self.workdir)
         if not self.state_dir:
             self.state_dir = os.path.abspath(
-                os.environ.get("VR_STATE_DIR")
-                or os.path.join(self.workdir, "logs", "runner")
+                os.environ.get("VR_STATE_DIR") or os.path.join(self.workdir, "logs", "runner")
             )
         if not self.namespace:
             self.namespace = (os.environ.get("VR_NAMESPACE") or "default").strip().strip("/")
         if not self.shared_prefix:
             self.shared_prefix = (
-                os.environ.get("VR_SHARED_PREFIX")
-                or f"{self.namespace.split('/')[0]}/shared"
+                os.environ.get("VR_SHARED_PREFIX") or f"{self.namespace.split('/')[0]}/shared"
             ).strip("/")
         if not self.git_repo:
             self.git_repo = (os.environ.get("VR_GIT_REPO") or "").strip()
@@ -116,569 +107,28 @@ class SyncConfig:
             self.git_branch = (os.environ.get("VR_GIT_BRANCH") or "").strip()
 
     @property
-    def b2_prefix(self) -> str:
+    def store_prefix(self) -> str:
         return self.namespace.strip("/")
+
+    @property
+    def b2_prefix(self) -> str:
+        return self.store_prefix
 
     def set_namespace(self, ns: str | None) -> str:
         clean = (ns or "").strip().strip("/")
         if clean:
             self.namespace = clean
-        return self.b2_prefix
-
-
-# ------------------------------------------------------------------ Storage Clients
-def _clean_endpoint(endpoint: str) -> str:
-    ep = endpoint.strip()
-    if not ep:
-        return ep
-    if "://" not in ep:
-        ep = "https://" + ep
-    from urllib.parse import urlsplit, urlunsplit
-
-    sp = urlsplit(ep)
-    if sp.path.strip("/") or sp.query or sp.fragment:
-        print(
-            f"[store] [warn] AWS_ENDPOINT_URL 不该带路径/查询串：{endpoint!r} → "
-            f"只用 {sp.scheme}://{sp.netloc}",
-            file=sys.stderr,
-            flush=True,
-        )
-    return urlunsplit((sp.scheme, sp.netloc, "", "", ""))
-
-
-class _BodyStream:
-    """Minimal readable stream matching boto3 StreamingBody."""
-
-    def __init__(self, data: bytes) -> None:
-        self._buf = io.BytesIO(data)
-
-    def read(self, amt: int | None = None) -> bytes:
-        return self._buf.read() if amt is None else self._buf.read(amt)
-
-    def close(self) -> None:
-        self._buf.close()
-
-    def __enter__(self) -> "_BodyStream":
-        return self
-
-    def __exit__(self, *_: object) -> None:
-        self.close()
-
-
-class _DirPaginator:
-    """Boto3-compatible `list_objects_v2` paginator."""
-
-    def __init__(self, client) -> None:
-        self._client = client
-
-    def paginate(self, **kw):
-        tok = kw.pop("ContinuationToken", None)
-        while True:
-            page = self._client.list_objects_v2(ContinuationToken=tok, **kw)
-            yield page
-            if not page.get("IsTruncated"):
-                return
-            tok = page.get("NextContinuationToken")
-
-
-class DirStoreClient:
-    """S3-compatible object store backed by a mounted directory (e.g. Google Drive)."""
-
-    def __init__(self, root_dir: str) -> None:
-        self.root = os.path.abspath(root_dir)
-        self.write_target = self
-
-    def _path(self, key: str) -> str:
-        clean = posixpath.normpath(str(key).lstrip("/"))
-        if clean.startswith("..") or os.path.isabs(clean):
-            raise ValueError(f"非法对象键: {key!r}")
-        parts = [p for p in clean.split("/") if p and p != "."]
-        return os.path.join(self.root, *parts) if parts else self.root
-
-    @staticmethod
-    def _atomic_write_bytes(dst: str, data: bytes) -> None:
-        parent = os.path.dirname(dst)
-        os.makedirs(parent, exist_ok=True)
-        tmp = os.path.join(
-            parent, f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}"
-        )
-        try:
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, dst)
-        except Exception:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-
-    @staticmethod
-    def _atomic_copy_file(src: str, dst: str, *, compute_sha256: bool = False) -> str:
-        parent = os.path.dirname(os.path.abspath(dst))
-        os.makedirs(parent, exist_ok=True)
-        tmp = os.path.join(
-            parent, f".{os.path.basename(dst)}.tmp.{os.getpid()}.{threading.get_ident()}"
-        )
-        h = hashlib.sha256() if compute_sha256 else None
-        try:
-            st_src = os.stat(src)
-            if h is not None:
-                with open(src, "rb") as rfh, open(tmp, "wb") as wfh:
-                    while True:
-                        chunk = rfh.read(1 << 20)
-                        if not chunk:
-                            break
-                        h.update(chunk)
-                        wfh.write(chunk)
-            else:
-                shutil.copyfile(src, tmp)
-            try:
-                os.utime(tmp, ns=(st_src.st_atime_ns, st_src.st_mtime_ns))
-            except OSError:
-                pass
-            os.replace(tmp, dst)
-            return h.hexdigest() if h is not None else ""
-        except Exception:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
-            raise
-
-    @staticmethod
-    def _sha256(path: str) -> str:
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest()
-
-    def upload_file(self, Filename: str, Bucket: str, Key: str) -> None:
-        dst = self._path(Key)
-        try:
-            if os.path.isfile(dst):
-                st_src = os.stat(Filename)
-                st_dst = os.stat(dst)
-                if st_dst.st_size == st_src.st_size:
-                    if st_dst.st_mtime_ns == st_src.st_mtime_ns:
-                        return
-                    # Avoid reading multi-GB files back over FUSE when only mtime differs
-                    if st_src.st_size <= (64 * 1024 * 1024) and self._sha256(dst) == self._sha256(Filename):
-                        return
-        except OSError:
-            pass
-        self._atomic_copy_file(Filename, dst)
-
-    def upload_file_and_sha256(self, Filename: str, Bucket: str, Key: str) -> str:
-        """Upload `Filename` to `Key` and return its SHA-256 without reading multi-GB files twice."""
-        dst = self._path(Key)
-        try:
-            if os.path.isfile(dst):
-                st_src = os.stat(Filename)
-                st_dst = os.stat(dst)
-                if st_dst.st_size == st_src.st_size:
-                    if st_dst.st_mtime_ns == st_src.st_mtime_ns:
-                        return self._sha256(Filename) if st_src.st_size <= (64 * 1024 * 1024) else ""
-                    if st_src.st_size <= (64 * 1024 * 1024):
-                        src_sha = self._sha256(Filename)
-                        if self._sha256(dst) == src_sha:
-                            return src_sha
-        except OSError:
-            pass
-        return self._atomic_copy_file(Filename, dst, compute_sha256=True)
-
-    def download_file(self, Bucket: str, Key: str, Filename: str) -> None:
-        src = self._path(Key)
-        if not os.path.isfile(src):
-            raise FileNotFoundError(f"存储缺少对象: {Key}")
-        self._atomic_copy_file(src, Filename)
-
-    def put_object(self, Bucket: str, Key: str, Body, ContentType: str | None = None) -> None:
-        raw = Body.encode("utf-8") if isinstance(Body, str) else bytes(Body)
-        self._atomic_write_bytes(self._path(Key), raw)
-
-    def get_object(self, Bucket: str, Key: str) -> dict:
-        src = self._path(Key)
-        if not os.path.isfile(src):
-            raise FileNotFoundError(f"存储缺少对象: {Key}")
-        with open(src, "rb") as f:
-            data = f.read()
-        return {"Body": _BodyStream(data), "ContentLength": len(data)}
-
-    def head_object(self, Bucket: str, Key: str) -> dict:
-        src = self._path(Key)
-        if not os.path.isfile(src):
-            raise FileNotFoundError(f"存储缺少对象: {Key}")
-        return {"ContentLength": os.path.getsize(src)}
-
-    def list_objects_v2(
-        self, Bucket: str, Prefix: str = "", ContinuationToken=None, MaxKeys: int = 1000
-    ) -> dict:
-        pref = str(Prefix or "").lstrip("/")
-        if not pref:
-            start_dir = self.root
-        elif pref.endswith("/"):
-            start_dir = self._path(pref.rstrip("/"))
-        else:
-            parent = posixpath.dirname(pref)
-            start_dir = self._path(parent) if parent else self.root
-        items = []
-        if os.path.isdir(start_dir):
-            for dirpath, _dirnames, filenames in os.walk(start_dir):
-                for fn in filenames:
-                    if ".tmp." in fn:
-                        continue
-                    full = os.path.join(dirpath, fn)
-                    rel_key = os.path.relpath(full, self.root).replace("\\", "/")
-                    if not pref or rel_key.startswith(pref):
-                        try:
-                            items.append({"Key": rel_key, "Size": os.path.getsize(full)})
-                        except OSError:
-                            continue
-        items.sort(key=lambda o: o["Key"])
-        start = int(ContinuationToken or 0)
-        end = start + int(MaxKeys or 1000)
-        out: dict = {"Contents": items[start:end], "IsTruncated": end < len(items)}
-        if end < len(items):
-            out["NextContinuationToken"] = str(end)
-        return out
-
-    def get_paginator(self, op: str):
-        if op != "list_objects_v2":
-            raise ValueError(f"不支持的分页器: {op}")
-        return _DirPaginator(self)
-
-    def list_object_versions(self, Bucket: str, Prefix: str = "") -> dict:
-        objs = []
-        for page in self.get_paginator("list_objects_v2").paginate(Bucket=Bucket, Prefix=Prefix):
-            objs.extend(page.get("Contents", []))
-        return {
-            "Versions": [
-                {"Key": o["Key"], "VersionId": "local", "Size": o["Size"]} for o in objs
-            ],
-            "DeleteMarkers": [],
-            "IsTruncated": False,
-        }
-
-    def delete_objects(self, Bucket: str, Delete: dict) -> dict:
-        errs = []
-        for obj in (Delete or {}).get("Objects", []):
-            key = obj.get("Key", "")
-            p = self._path(key)
-            try:
-                if os.path.exists(p):
-                    os.remove(p)
-                    cur = os.path.dirname(p)
-                    while cur and os.path.abspath(cur) != self.root:
-                        try:
-                            os.rmdir(cur)
-                        except OSError:
-                            break
-                        cur = os.path.dirname(cur)
-            except OSError as exc:
-                errs.append({"Key": key, "Message": str(exc)})
-        return {"Errors": errs}
-
-
-class ReadOnlyB2Client:
-    """Wrap an S3 client blocking all writes/deletes so historical B2 acts as read-only fallback."""
-
-    def __init__(self, s3_client) -> None:
-        self._s3 = s3_client
-        self.write_target = self
-
-    def download_file(self, Bucket: str, Key: str, Filename: str):
-        return self._s3.download_file(Bucket, Key, Filename)
-
-    def get_object(self, **kw):
-        return self._s3.get_object(**kw)
-
-    def head_object(self, **kw):
-        return self._s3.head_object(**kw)
-
-    def list_objects_v2(self, **kw):
-        return self._s3.list_objects_v2(**kw)
-
-    def get_paginator(self, op: str):
-        return self._s3.get_paginator(op)
-
-    def list_object_versions(self, **kw):
-        return self._s3.list_object_versions(**kw)
-
-    def upload_file(self, *a, **kw):
-        raise PermissionError("B2 已冻结为只读回源：新数据须写入持久化目录存储")
-
-    def put_object(self, *a, **kw):
-        raise PermissionError("B2 已冻结为只读回源：新数据须写入持久化目录存储")
-
-    def delete_objects(self, *a, **kw):
-        raise PermissionError("B2 已冻结为只读回源：拒绝删除历史桶对象")
-
-
-class TieredStoreClient:
-    """Primary directory store (writes) + read-only S3/B2 fallback (auto-hydrating on read)."""
-
-    def __init__(self, primary: DirStoreClient, fallback=None, *, prefix: str = "default") -> None:
-        self.primary = primary
-        self.fallback = fallback
-        self.write_target = primary
-        self.prefix = prefix.strip("/")
-        self._lock = threading.Lock()
-        self.hydrated_keys: set[str] = set()
-
-    @staticmethod
-    def _hydrate_on() -> bool:
-        return (os.environ.get("VR_HYDRATE_DRIVE") or "1") != "0"
-
-    def _key(self, rel: str, rid: str | None) -> str:
-        return f"{self.prefix}/runs/{rid}/{rel}" if rid else f"{self.prefix}/latest/{rel}"
-
-    def upload_file(self, Filename: str, Bucket: str, Key: str):
-        return self.primary.upload_file(Filename, Bucket, Key)
-
-    def put_object(self, **kw):
-        return self.primary.put_object(**kw)
-
-    def delete_objects(self, **kw):
-        return self.primary.delete_objects(**kw)
-
-    def head_object(self, Bucket: str, Key: str):
-        try:
-            return self.primary.head_object(Bucket=Bucket, Key=Key)
-        except Exception:
-            if not self.fallback:
-                raise
-            return self.fallback.head_object(Bucket=Bucket, Key=Key)
-
-    def get_object(self, Bucket: str, Key: str):
-        try:
-            return self.primary.get_object(Bucket=Bucket, Key=Key)
-        except Exception:
-            if not self.fallback:
-                raise
-            resp = self.fallback.get_object(Bucket=Bucket, Key=Key)
-            data = resp["Body"].read()
-            if self._hydrate_on() and not Key.endswith("/latest.json"):
-                try:
-                    self.primary.put_object(Bucket=Bucket, Key=Key, Body=data)
-                    with self._lock:
-                        self.hydrated_keys.add(Key)
-                except Exception as exc:
-                    print(f"[drive] 回填缓存失败 {Key}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            return {"Body": _BodyStream(data), "ContentLength": len(data)}
-
-    def download_file(self, Bucket: str, Key: str, Filename: str):
-        try:
-            return self.primary.download_file(Bucket, Key, Filename)
-        except Exception:
-            if not self.fallback:
-                raise
-            self.fallback.download_file(Bucket, Key, Filename)
-            if self._hydrate_on():
-                try:
-                    self.primary.upload_file(Filename, Bucket, Key)
-                    with self._lock:
-                        self.hydrated_keys.add(Key)
-                except Exception as exc:
-                    print(f"[drive] 回填失败 {Key}: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-
-    def list_objects_v2(self, Bucket: str, Prefix: str = "", ContinuationToken=None, MaxKeys: int = 1000):
-        merged = {}
-        if self.fallback:
-            try:
-                for page in self.fallback.get_paginator("list_objects_v2").paginate(Bucket=Bucket, Prefix=Prefix):
-                    for o in page.get("Contents", []):
-                        merged[o["Key"]] = o["Size"]
-            except Exception as exc:
-                print(f"[drive] 回源列举跳过（仅看主存储）: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-        for page in self.primary.get_paginator("list_objects_v2").paginate(Bucket=Bucket, Prefix=Prefix):
-            for o in page.get("Contents", []):
-                merged[o["Key"]] = o["Size"]
-        items = [{"Key": k, "Size": merged[k]} for k in sorted(merged)]
-        start = int(ContinuationToken or 0)
-        end = start + int(MaxKeys or 1000)
-        out: dict = {"Contents": items[start:end], "IsTruncated": end < len(items)}
-        if end < len(items):
-            out["NextContinuationToken"] = str(end)
-        return out
-
-    def get_paginator(self, op: str):
-        if op != "list_objects_v2":
-            raise ValueError(f"不支持的分页器: {op}")
-        return _DirPaginator(self)
-
-    def list_object_versions(self, **kw):
-        return self.primary.list_object_versions(**kw)
-
-    def read_merged_manifest(self, bucket: str, manifest_key: str) -> dict | None:
-        def _read_raw(cli):
-            try:
-                body = cli.get_object(Bucket=bucket, Key=manifest_key)["Body"].read()
-                files = json.loads(body).get("files") or {}
-                return {k: v for k, v in files.items() if isinstance(v, dict)}
-            except Exception:
-                return None
-
-        fb_m = _read_raw(self.fallback) if self.fallback else None
-        pri_m = _read_raw(self.primary)
-        if fb_m is None and pri_m is None:
-            return None
-        fb_dict = fb_m or {}
-        pri_dict = dict(pri_m or {})
-
-        def _tag_of(rel: str) -> str | None:
-            if not rel.startswith("adapters/"):
-                return None
-            parts = rel.split("/")
-            return parts[1] if len(parts) >= 3 and parts[1] else None
-
-        fb_by_tag: dict[str, set[str]] = {}
-        pri_by_tag: dict[str, set[str]] = {}
-        for rel in fb_dict:
-            t = _tag_of(rel)
-            if t:
-                fb_by_tag.setdefault(t, set()).add(rel)
-        for rel in pri_dict:
-            t = _tag_of(rel)
-            if t:
-                pri_by_tag.setdefault(t, set()).add(rel)
-
-        def _max_run(m: dict, rels: set[str]) -> str:
-            return max((str((m.get(r) or {}).get("run") or "") for r in rels), default="")
-
-        def _meta_size(m: dict, tag: str) -> int:
-            return sum(
-                int((m.get(mr) or {}).get("size") or 0)
-                for mr in (f"adapters/{tag}/ckpt_meta.json", f"adapters/{tag}/best/ckpt_meta.json")
-                if isinstance(m.get(mr), dict)
-            )
-
-        newer_fb_rels: set[str] = set()
-        pri_dirty = False
-        for tag, fb_rels in fb_by_tag.items():
-            pri_rels = pri_by_tag.get(tag, set())
-            fb_max_run = _max_run(fb_dict, fb_rels)
-            pri_max_run = _max_run(pri_dict, pri_rels)
-            is_newer = fb_max_run > pri_max_run or (
-                fb_max_run == pri_max_run
-                and (bool(fb_rels - pri_rels) or _meta_size(fb_dict, tag) > _meta_size(pri_dict, tag))
-            )
-            if not is_newer:
-                continue
-            newer_fb_rels.update(fb_rels)
-            meta_rels = (f"adapters/{tag}/ckpt_meta.json", f"adapters/{tag}/best/ckpt_meta.json")
-            if pri_rels and any(pri_dict.get(mr) != fb_dict.get(mr) for mr in meta_rels if mr in fb_dict):
-                stale_rels = [r for r in pri_rels if "/epochs/" not in r]
-                if stale_rels:
-                    del_objs = [
-                        {"Key": self._key(r, (pri_dict.get(r) or {}).get("run"))}
-                        for r in stale_rels
-                    ]
-                    self.primary.delete_objects(
-                        Bucket=bucket, Delete={"Objects": del_objs, "Quiet": True}
-                    )
-                    for r in stale_rels:
-                        pri_dict.pop(r, None)
-                    pri_dirty = True
-
-        if pri_dirty:
-            payload = json.dumps(
-                {"updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "files": pri_dict},
-                ensure_ascii=False,
-                sort_keys=True,
-            ).encode()
-            self.primary.put_object(Bucket=bucket, Key=manifest_key, Body=payload, ContentType="application/json")
-
-        merged = dict(fb_dict)
-        merged.update(pri_dict)
-        for rel in newer_fb_rels:
-            merged[rel] = fb_dict[rel]
-        return merged
-
-
-# ------------------------------------------------------------------ Locking
-_MANIFEST_GUARD = threading.Lock()
-_MANIFEST_RLOCKS: dict[str, threading.RLock] = {}
-_MANIFEST_DEPTHS: dict[str, int] = {}
-_MANIFEST_FDS: dict[str, object] = {}
-
-
-@contextlib.contextmanager
-def _manifest_lock(client):
-    wclient = getattr(client, "write_target", client)
-    root = getattr(wclient, "root", None)
-    key = os.path.abspath(root) if root else "__remote__"
-    with _MANIFEST_GUARD:
-        rlock = _MANIFEST_RLOCKS.setdefault(key, threading.RLock())
-    rlock.acquire()
-    fd = None
-    try:
-        depth = _MANIFEST_DEPTHS.get(key, 0)
-        _MANIFEST_DEPTHS[key] = depth + 1
-        if depth == 0 and root and _fcntl is not None:
-            try:
-                lock_path = os.path.join(
-                    tempfile.gettempdir(),
-                    f"vr_manifest_{hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]}.lock",
-                )
-                fd = open(lock_path, "a+")
-                _fcntl.flock(fd.fileno(), _fcntl.LOCK_EX)
-                _MANIFEST_FDS[key] = fd
-            except OSError:
-                if fd is not None:
-                    try:
-                        fd.close()
-                    except OSError:
-                        pass
-                    fd = None
-        yield
-    finally:
-        new_depth = _MANIFEST_DEPTHS.get(key, 1) - 1
-        if new_depth <= 0:
-            _MANIFEST_DEPTHS.pop(key, None)
-            held = _MANIFEST_FDS.pop(key, None)
-            if held is not None:
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(held.fileno(), _fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    held.close()
-                except OSError:
-                    pass
-        else:
-            _MANIFEST_DEPTHS[key] = new_depth
-        rlock.release()
-
-
-def plan_purge(items, runs, weights_only: bool = True, weight_exts: tuple[str, ...] = DEFAULT_LARGE_EXTS):
-    """Pure function planning object deletions: returns (targets, total_bytes, kept_count)."""
-    targets, nbytes, kept = [], 0, 0
-    for rid, rel, vid, size, marker in items:
-        hit = rid in runs and (
-            not weights_only or marker or rel.lower().endswith(weight_exts)
-        )
-        if not hit:
-            kept += 1
-            continue
-        targets.append((rid, rel, vid))
-        nbytes += size
-    return targets, nbytes, kept
-
-
-_PUSH_DENY_BASENAMES = frozenset({".notify_env", ".colab_env", ".vr_colab_env", ".restore.pid"})
-_GIT_LOCK_PAT = ("index.lock", "cannot lock ref", "Unable to create")
+        return self.store_prefix
 
 
 class DualTrackSync:
-    """Parameterized dual-track sync (Git for small files, Store/S3 for large files)."""
+    """Parameterized dual-track sync (Git for small files, `DirStoreClient` for large files)."""
 
     def __init__(self, config: SyncConfig | None = None, *, client=None) -> None:
         self.cfg = config or SyncConfig()
         self._injected_client = client
         self._local_env_cache: dict[str, str] | None = None
+        self._git_helper = GitSyncHelper(self)
 
     @property
     def root(self) -> str:
@@ -714,28 +164,12 @@ class DualTrackSync:
     def store_dir(self) -> str:
         return (self.cfg.store_dir or self.env("VR_STORE_DIR", "") or "").strip()
 
-    def b2_read_configured(self) -> bool:
-        return bool(
-            self.env("B2_BUCKET", "")
-            and self.env("AWS_ACCESS_KEY_ID", "")
-            and self.env("AWS_SECRET_ACCESS_KEY", "")
-        )
-
-    def b2_write_allowed(self) -> bool:
-        flag = self.env("VR_ALLOW_B2_WRITE", "") or ""
-        return not self.store_dir() and flag == "1" and self.b2_read_configured()
-
     def store_configured(self, write: bool = False) -> bool:
-        if self._injected_client is not None:
-            return True
-        if self.store_dir():
-            return True
-        return self.b2_write_allowed() if write else self.b2_read_configured()
+        _ = write
+        return self._injected_client is not None or bool(self.store_dir())
 
     def store_bucket(self) -> str:
-        if self.store_dir() or self._injected_client is not None:
-            return self.env("B2_BUCKET", "") or self.cfg.default_bucket
-        return self.env("B2_BUCKET", required=True) or self.cfg.default_bucket
+        return self.cfg.default_bucket
 
     def run_id(self) -> str:
         return (
@@ -743,57 +177,28 @@ class DualTrackSync:
             or "run-" + datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         )
 
-    def b2_key(self, rel: str, rid: str | None) -> str:
+    def store_key(self, rel: str, rid: str | None) -> str:
         if rid == "shared":
             return f"{self.cfg.shared_prefix}/{rel}"
         return (
-            f"{self.cfg.b2_prefix}/runs/{rid}/{rel}"
+            f"{self.cfg.store_prefix}/runs/{rid}/{rel}"
             if rid
-            else f"{self.cfg.b2_prefix}/latest/{rel}"
+            else f"{self.cfg.store_prefix}/latest/{rel}"
         )
 
+    def b2_key(self, rel: str, rid: str | None) -> str:
+        return self.store_key(rel, rid)
+
     def manifest_key(self) -> str:
-        return f"{self.cfg.b2_prefix}/latest.json"
-
-    def _raw_b2_client(self):
-        os.environ.setdefault("AWS_REQUEST_CHECKSUM_CALCULATION", "when_required")
-        os.environ.setdefault("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
-        import boto3  # type: ignore[import-not-found]
-        from botocore.config import Config  # type: ignore[import-not-found]
-
-        region = self.env("AWS_DEFAULT_REGION", "auto")
-        endpoint = _clean_endpoint(os.environ.get("AWS_ENDPOINT_URL", ""))
-        cfg_kwargs = {"retries": {"max_attempts": 5, "mode": "standard"}}
-        try:
-            cfg = Config(
-                **cfg_kwargs,
-                request_checksum_calculation="when_required",
-                response_checksum_validation="when_required",
-            )
-        except TypeError:
-            cfg = Config(**cfg_kwargs)
-        kwargs: dict = {"region_name": region, "config": cfg}
-        if endpoint:
-            kwargs["endpoint_url"] = endpoint
-        if os.environ.get("AWS_ACCESS_KEY_ID"):
-            kwargs["aws_access_key_id"] = os.environ["AWS_ACCESS_KEY_ID"]
-            kwargs["aws_secret_access_key"] = os.environ.get("AWS_SECRET_ACCESS_KEY", "")
-        return boto3.client("s3", **kwargs)
+        return f"{self.cfg.store_prefix}/latest.json"
 
     def client(self):
         if self._injected_client is not None:
             return self._injected_client
         sdir = self.store_dir()
-        if sdir:
-            pri = DirStoreClient(sdir)
-            fb_flag = self.env("VR_B2_FALLBACK", "1")
-            use_fb = self.b2_read_configured() and fb_flag != "0"
-            if use_fb:
-                fb = ReadOnlyB2Client(self._raw_b2_client())
-                return TieredStoreClient(pri, fb, prefix=self.cfg.b2_prefix)
-            return pri
-        raw = self._raw_b2_client()
-        return raw if self.b2_write_allowed() else ReadOnlyB2Client(raw)
+        if not sdir:
+            raise RuntimeError("VR_STORE_DIR is not configured and no store client was injected.")
+        return DirStoreClient(sdir)
 
     def sync_jobs(self, default: int = 8) -> int:
         raw = os.environ.get("VR_SYNC_JOBS")
@@ -813,16 +218,42 @@ class DualTrackSync:
         except Exception:
             return False
 
+    # --- Delegated Git operations ---
+    def clear_stale_git_locks(self, *, max_age_s: float = 60.0, extra_stderr: str = "") -> list[str]:
+        return self._git_helper.clear_stale_git_locks(max_age_s=max_age_s, extra_stderr=extra_stderr)
+
+    def _clean_orphan_index_lock(self, max_age_s: float = 60.0) -> bool:
+        return bool(self.clear_stale_git_locks(max_age_s=max_age_s))
+
+    def git(self, *args: str, check: bool = True, timeout: int = 300):
+        return self._git_helper.git(*args, check=check, timeout=timeout)
+
+    def ensure_git_identity(self) -> None:
+        self._git_helper.ensure_git_identity()
+
+    def ensure_git_remote(self) -> None:
+        self._git_helper.ensure_git_remote()
+
+    def git_fallback(self, files: list[str], rid: str) -> str:
+        return self._git_helper.git_fallback(files, rid)
+
+    def git_preflight(self) -> int:
+        return self._git_helper.git_preflight()
+
+    def git_push(self, files: list[str], rid: str, stage: str | None = None, tag: str = "") -> bool:
+        return self._git_helper.git_push(files, rid, stage=stage, tag=tag)
+
+    # --- Artifact discovery & classification ---
     def walk_artifacts(self, *, only_run_id: str | None = None) -> list[str]:
         out: list[str] = []
         rid_filter = str(only_run_id or "").strip()
         if rid_filter:
-            log_rel = os.path.relpath(self.cfg.state_dir, self.root).replace("\\", "/") if os.path.isabs(self.cfg.state_dir) else self.cfg.state_dir
-            scoped_dirs = [
-                f"results/{rid_filter}",
-                f"{log_rel}/{rid_filter}",
-            ]
-            for d in scoped_dirs:
+            log_rel = (
+                os.path.relpath(self.cfg.state_dir, self.root).replace("\\", "/")
+                if os.path.isabs(self.cfg.state_dir)
+                else self.cfg.state_dir
+            )
+            for d in (f"results/{rid_filter}", f"{log_rel}/{rid_filter}"):
                 base = os.path.join(self.root, d)
                 if not os.path.isdir(base):
                     continue
@@ -832,7 +263,6 @@ class DualTrackSync:
                         rel = os.path.relpath(os.path.join(dirpath, fn), self.root).replace("\\", "/")
                         if not self._is_excluded(rel):
                             out.append(rel)
-            # Include top-level registries / run summaries in results/
             res_root = os.path.join(self.root, "results")
             if os.path.isdir(res_root):
                 for fn in sorted(os.listdir(res_root)):
@@ -875,447 +305,7 @@ class DualTrackSync:
             return "b2", f"{size / 1e6:.1f}MB > {max_mb}MB"
         return "git", f"{size / 1e3:.0f}KB"
 
-    # -------------------------------------------------------------- Git helpers
-    @staticmethod
-    def _scrub(text: str) -> str:
-        token = os.environ.get("GITHUB_TOKEN", "")
-        return text.replace(token, "***") if token else text
-
-    def _repo_git_processes_alive(self) -> bool | None:
-        """Return True if a live `git` process in `/proc` operates on `self.root`, False if verified none, None if unknown."""
-        if not os.path.isdir("/proc"):
-            return None
-        repo_real = os.path.realpath(self.root)
-        me = os.getpid()
-        try:
-            for ent in os.listdir("/proc"):
-                if not ent.isdigit():
-                    continue
-                pid = int(ent)
-                if pid == me:
-                    continue
-                try:
-                    with open(f"/proc/{pid}/comm", encoding="utf-8", errors="ignore") as f:
-                        comm = f.read().strip()
-                    if comm != "git":
-                        continue
-                    cwd_p = os.path.realpath(f"/proc/{pid}/cwd")
-                    if cwd_p == repo_real or cwd_p.startswith(repo_real + os.sep):
-                        return True
-                    with open(f"/proc/{pid}/cmdline", "rb") as f:
-                        cmd = f.read().decode("utf-8", errors="ignore")
-                    if repo_real in cmd:
-                        return True
-                except OSError:
-                    continue
-        except OSError:
-            return None
-        return False
-
-    def clear_stale_git_locks(self, *, max_age_s: float = 60.0, extra_stderr: str = "") -> list[str]:
-        """Remove orphan `.git/*.lock` files verified dead via `/proc` (or aged past `max_age_s`)."""
-        git_dir = os.path.join(self.root, ".git")
-        if not os.path.isdir(git_dir):
-            return []
-        cands: set[str] = {os.path.join(git_dir, "index.lock")}
-        for m in re.finditer(r"['\"]?([^\s'\":]+\.lock)['\"]?", extra_stderr or ""):
-            p = m.group(1)
-            full = p if os.path.isabs(p) else os.path.join(self.root, p)
-            if os.path.realpath(full).startswith(os.path.realpath(git_dir)):
-                cands.add(full)
-        existing_locks = [p for p in sorted(cands) if os.path.isfile(p)]
-        if not existing_locks:
-            return []
-        no_live_git = self._repo_git_processes_alive() is False
-        removed: list[str] = []
-        now = time.time()
-        for lock_file in existing_locks:
-            try:
-                if not os.path.isfile(lock_file):
-                    continue
-                age = now - os.path.getmtime(lock_file)
-                if not no_live_git and age < float(max_age_s):
-                    continue
-                os.remove(lock_file)
-                removed.append(lock_file)
-                print(
-                    f"[git] removed stale lock {os.path.relpath(lock_file, self.root)} "
-                    f"(age={age:.0f}s, proc_verified={no_live_git})",
-                    flush=True,
-                )
-            except OSError:
-                continue
-        return removed
-
-    def _clean_orphan_index_lock(self, max_age_s: float = 60.0) -> bool:
-        return bool(self.clear_stale_git_locks(max_age_s=max_age_s))
-
-    @contextlib.contextmanager
-    def _git_push_lock(self):
-        lock_path = os.path.join(
-            tempfile.gettempdir(),
-            f"vr_git_push_{hashlib.sha1(os.path.abspath(self.root).encode('utf-8')).hexdigest()[:16]}.lock",
-        )
-        fd = None
-        try:
-            fd = open(lock_path, "a+", encoding="utf-8")
-            if _fcntl is not None:
-                _fcntl.flock(fd.fileno(), _fcntl.LOCK_EX)
-            yield
-        finally:
-            if fd is not None:
-                try:
-                    if _fcntl is not None:
-                        _fcntl.flock(fd.fileno(), _fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                try:
-                    fd.close()
-                except OSError:
-                    pass
-
-    def git(self, *args: str, check: bool = True, timeout: int = 300):
-        self._clean_orphan_index_lock()
-        r = None
-        for attempt in range(4):
-            r = subprocess.run(
-                ["git", *args],
-                cwd=self.root,
-                text=True,
-                capture_output=True,
-                timeout=timeout,
-            )
-            if r.returncode == 0:
-                break
-            if attempt < 3 and any(p in (r.stderr or "") for p in _GIT_LOCK_PAT):
-                self.clear_stale_git_locks(max_age_s=10.0, extra_stderr=r.stderr or "")
-                time.sleep(0.7 * (attempt + 1))
-                continue
-            break
-        assert r is not None
-        if check and r.returncode != 0:
-            summary = (
-                " ".join(args[:4]) + f" ... [{len(args) - 6} omitted] " + " ".join(args[-2:])
-                if len(args) > 10
-                else " ".join(args)
-            )
-            raise RuntimeError(f"git {summary} 失败: {self._scrub(r.stderr.strip())}")
-        return r
-
-    def ensure_git_identity(self) -> None:
-        if not self.git("config", "user.email", check=False).stdout.strip():
-            self.git("config", "user.email", self.env("VR_GIT_EMAIL", self.cfg.git_email) or self.cfg.git_email)
-        if not self.git("config", "user.name", check=False).stdout.strip():
-            self.git("config", "user.name", self.env("VR_GIT_USER", self.cfg.git_user) or self.cfg.git_user)
-
-    def ensure_git_remote(self) -> None:
-        r = self.git("remote", "get-url", "origin", check=False)
-        if r.returncode == 0 and r.stdout.strip():
-            return
-        token = self.env("GITHUB_TOKEN", required=True)
-        repo = self.cfg.git_repo or self.env("VR_GIT_REPO", required=True)
-        self.git("remote", "add", "origin", f"https://x-access-token:{token}@github.com/{repo}.git")
-
-    def _pushable(self, files: list[str]) -> list[str]:
-        out: list[str] = []
-        for f in files:
-            f_norm = str(f).replace("\\", "/")
-            if "/.upq/" in f_norm or "/.utq/" in f_norm:
-                continue
-            if self._is_excluded(f_norm):
-                continue
-            base = os.path.basename(f_norm)
-            if base in _PUSH_DENY_BASENAMES or base.startswith(".notify") or base.endswith(".pid"):
-                continue
-            if not os.path.exists(os.path.join(self.root, f)):
-                continue
-            out.append(f)
-        return out
-
-    def _git_branch(self) -> str:
-        env_br = os.environ.get("VR_GIT_BRANCH", "").strip() or self.cfg.git_branch
-        if env_br:
-            return env_br
-        r = self.git("symbolic-ref", "--quiet", "--short", "HEAD", check=False)
-        return (r.stdout or "").strip()
-
-    def _reattach(self, branch: str) -> None:
-        self.git("symbolic-ref", "HEAD", f"refs/heads/{branch}", check=False)
-
-    def _salvage_worktree(self) -> str:
-        """Tar uncommitted files under whitelist dirs before destructive git checkout/reset."""
-        dirty = self.git("status", "--porcelain", "--", *self.cfg.whitelist_dirs, check=False).stdout or ""
-        rels: list[str] = []
-        for ln in dirty.splitlines():
-            if len(ln) < 4:
-                continue
-            rel = ln[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in rel:
-                rel = rel.split(" -> ", 1)[1].strip('"')
-            if os.path.isfile(os.path.join(self.root, rel)):
-                rels.append(rel)
-        if not rels:
-            return ""
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        try:
-            out_dir = self._volume_dir("git-fallback")
-        except OSError:
-            out_dir = os.path.join(tempfile.gettempdir(), "vr-git-fallback")
-            os.makedirs(out_dir, exist_ok=True)
-        tar_p = os.path.join(out_dir, f"boot-{stamp}.tar.gz")
-        try:
-            with tarfile.open(tar_p, "w:gz") as tf:
-                for rel in rels:
-                    tf.add(os.path.join(self.root, rel), arcname=rel)
-            print(f"[git] preflight salvaged {len(rels)} dirty file(s) -> {tar_p}", flush=True)
-            return tar_p
-        except OSError:
-            return ""
-
-    def _resolve_origin_url(self) -> str:
-        r = self.git("remote", "get-url", "origin", check=False)
-        url = (r.stdout or "").strip() if r.returncode == 0 else ""
-        if url:
-            return url
-        token = self.env("GITHUB_TOKEN")
-        repo = self.cfg.git_repo or self.env("VR_GIT_REPO")
-        if repo and token:
-            return f"https://x-access-token:{token}@github.com/{repo}.git"
-        if repo:
-            return f"https://github.com/{repo}.git"
-        return ""
-
-    def _emergency_git_push(self, files: list[str], rid: str, branch: str, msg: str) -> str:
-        """Isolated `/tmp` shallow-clone emergency push when main worktree is wedged; returns pushed ref or ''."""
-        url = self._resolve_origin_url()
-        if not url or not files:
-            return ""
-        scoped = files
-        if len(scoped) > 100 and rid:
-            cur_only = [f for f in scoped if f"/{rid}/" in f"/{f}"]
-            if cur_only:
-                scoped = cur_only
-        td = tempfile.mkdtemp(prefix="vr_emerg_")
-        try:
-            cl = subprocess.run(
-                ["git", "clone", "--depth", "1", "--branch", branch, url, td],
-                text=True,
-                capture_output=True,
-                timeout=300,
-                check=False,
-            )
-            if cl.returncode != 0:
-                cl = subprocess.run(
-                    ["git", "clone", "--depth", "1", url, td],
-                    text=True,
-                    capture_output=True,
-                    timeout=300,
-                    check=False,
-                )
-            if cl.returncode != 0:
-                return ""
-            subprocess.run(["git", "-C", td, "config", "user.email", self.cfg.git_email], check=False)
-            subprocess.run(["git", "-C", td, "config", "user.name", self.cfg.git_user], check=False)
-            copied: list[str] = []
-            for rel in scoped:
-                src = os.path.join(self.root, rel)
-                if not os.path.isfile(src):
-                    continue
-                dst = os.path.join(td, rel)
-                os.makedirs(os.path.dirname(dst), exist_ok=True)
-                shutil.copy2(src, dst)
-                copied.append(rel)
-            if not copied:
-                return ""
-            subprocess.run(["git", "-C", td, "add", "-f", "--", *copied], check=False)
-            if not (subprocess.run(["git", "-C", td, "diff", "--cached", "--name-only"], text=True, capture_output=True, check=False).stdout or "").strip():
-                return branch
-            if subprocess.run(["git", "-C", td, "commit", "-m", msg], check=False).returncode != 0:
-                return ""
-            if subprocess.run(["git", "-C", td, "push", "origin", f"HEAD:refs/heads/{branch}"], timeout=300, check=False).returncode == 0:
-                return branch
-            stamp = datetime.now(timezone.utc).strftime("%H%M%S")
-            safe_rid = re.sub(r"[^A-Za-z0-9._-]+", "-", rid or "run")
-            sref = f"salvage/{safe_rid}-{stamp}"
-            if subprocess.run(["git", "-C", td, "push", "origin", f"HEAD:refs/heads/{sref}"], timeout=300, check=False).returncode == 0:
-                return sref
-            return ""
-        except Exception:
-            return ""
-        finally:
-            shutil.rmtree(td, ignore_errors=True)
-
-    def _volume_dir(self, name: str) -> str:
-        base = (
-            self.store_dir()
-            or os.environ.get("VR_WORKDIR")
-            or os.path.dirname(self.root)
-            or self.root
-        )
-        d = os.path.join(base, name)
-        os.makedirs(d, exist_ok=True)
-        return d
-
-    def git_fallback(self, files: list[str], rid: str) -> str:
-        files = self._pushable(files)
-        if not files:
-            return ""
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
-        try:
-            out_dir = self._volume_dir("git-fallback")
-        except OSError:
-            out_dir = os.path.join(tempfile.gettempdir(), "vr-git-fallback")
-            os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, f"{rid or 'run'}-{stamp}.tar.gz")
-        try:
-            with tarfile.open(path, "w:gz") as tf:
-                for rel in files:
-                    tf.add(os.path.join(self.root, rel), arcname=rel)
-        except OSError:
-            tmp_dir = os.path.join(tempfile.gettempdir(), "vr-git-fallback")
-            os.makedirs(tmp_dir, exist_ok=True)
-            path = os.path.join(tmp_dir, f"{rid or 'run'}-{stamp}.tar.gz")
-            with tarfile.open(path, "w:gz") as tf:
-                for rel in files:
-                    tf.add(os.path.join(self.root, rel), arcname=rel)
-        print(f"[git] 兜底快照 {len(files)} 个文件 → {path}", flush=True)
-        if self.store_configured(write=True):
-            try:
-                cli = self.client()
-                wcli = getattr(cli, "write_target", cli)
-                bucket = self.store_bucket()
-                key = f"{self.cfg.b2_prefix}/git-fallback/{rid or 'run'}/{os.path.basename(path)}"
-                wcli.upload_file(path, bucket, key)
-            except Exception as exc:
-                print(f"[git] 对象存储兜底失败：{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-        rclone_rem = os.environ.get("VR_RCLONE_REMOTE", "").strip()
-        if rclone_rem and shutil.which("rclone"):
-            dest = f"{rclone_rem.rstrip('/')}/git-fallback/{rid or 'run'}/{os.path.basename(path)}"
-            subprocess.run(["rclone", "copyto", path, dest], check=False, timeout=300)
-        return path
-
-    def git_preflight(self) -> int:
-        self.ensure_git_identity()
-        self.ensure_git_remote()
-        branch = self._git_branch() or "main"
-        self.git("rebase", "--abort", check=False)
-        cur_branch = (self.git("symbolic-ref", "--quiet", "--short", "HEAD", check=False).stdout or "").strip()
-        if not cur_branch:
-            self._reattach(branch)
-        r = self.git("fetch", "origin", branch, check=False, timeout=600)
-        if r.returncode != 0:
-            return 1
-        if cur_branch and cur_branch != branch:
-            self._salvage_worktree()
-            self.git("checkout", "-B", branch, f"origin/{branch}", check=False)
-            print(f"[git] preflight switched to origin/{branch}", flush=True)
-            return 0
-        ahead = int((self.git("rev-list", "--count", f"origin/{branch}..HEAD", check=False).stdout or "0").strip() or 0)
-        behind = int((self.git("rev-list", "--count", f"HEAD..origin/{branch}", check=False).stdout or "0").strip() or 0)
-        if not (ahead or behind):
-            return 0
-        if ahead:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-            ref = f"salvage/{stamp}"
-            self.git("branch", "-f", ref, "HEAD", check=False)
-            safe_br = branch.replace("/", "_")
-            bundle = os.path.join(self._volume_dir("git-salvage"), f"{stamp}-{safe_br}.bundle")
-            self.git("bundle", "create", bundle, "--all", check=False, timeout=600)
-            rb = self.git("rebase", f"origin/{branch}", check=False, timeout=600)
-            if rb.returncode == 0:
-                return 0
-            self.git("rebase", "--abort", check=False)
-        self._salvage_worktree()
-        self.git("reset", "--hard", f"origin/{branch}", check=False)
-        return 0
-
-    def _has_staged_or_target_changes(self, files: list[str]) -> bool:
-        if len(files) > 200:
-            return bool((self.git("diff", "--cached", "--name-only", check=False).stdout or "").strip())
-        return bool((self.git("status", "--porcelain", "--", *files, check=False).stdout or "").strip())
-
-    def _write_salvage_stamp(self, ref: str) -> None:
-        stamp_p = os.environ.get("VR_GIT_SALVAGE_STAMP", "").strip()
-        if stamp_p:
-            try:
-                with open(stamp_p, "w", encoding="utf-8") as fh:
-                    fh.write(f"{ref}\n")
-            except OSError:
-                pass
-
-    def git_push(self, files: list[str], rid: str, stage: str | None = None, tag: str = "") -> bool:
-        tag = (tag or "").strip()
-        files = self._pushable(files)
-        if not files:
-            print("[git] 无小文件")
-            return self._push_git_tag(tag, f"runner[{rid}] {stage or 'sync'}") if tag else True
-        msg = f"runner[{rid}] {stage or 'sync'}: small artifacts"
-        branch = self._git_branch() or "main"
-        with self._git_push_lock():
-            try:
-                self.ensure_git_identity()
-                self.ensure_git_remote()
-                self.git("add", "-f", "--", *files)
-                if not self._has_staged_or_target_changes(files):
-                    print("[git] 无变化，跳过提交")
-                    return self._push_git_tag(tag, msg) if tag else True
-                if len(files) > 200:
-                    self.git("commit", "-m", msg)
-                else:
-                    self.git("commit", "-m", msg, "--", *files)
-                for attempt in range(1, 6):
-                    self.git("rebase", "--abort", check=False)
-                    self._reattach(branch)
-                    r = self.git("push", "origin", f"HEAD:refs/heads/{branch}", check=False, timeout=600)
-                    if r.returncode == 0:
-                        print(f"[git] 已推送 {len(files)} 个小文件")
-                        return self._push_git_tag(tag, msg) if tag else True
-                    time.sleep(0.8 * attempt)
-                    if self.git("fetch", "origin", branch, check=False, timeout=600).returncode != 0:
-                        continue
-                    self.git("reset", "-q", f"origin/{branch}", check=False)
-                    self.git("add", "-f", "--", *files, check=False)
-                    if len(files) > 200:
-                        self.git("commit", "-m", msg, check=False)
-                    else:
-                        self.git("commit", "-m", msg, "--", *files, check=False)
-                # Last-resort salvage branch push from main worktree
-                salvage_ref = f"refs/heads/salvage/{re.sub(r'[^A-Za-z0-9._-]+', '-', rid or 'run')}"
-                sr = self.git("push", "origin", f"HEAD:{salvage_ref}", check=False, timeout=300)
-                if sr.returncode == 0:
-                    self._write_salvage_stamp(salvage_ref)
-                    print(f"[git] {branch} 推送失败，已抢救推送至 {salvage_ref}", flush=True)
-                    return False
-            except Exception as exc:
-                print(f"[git] 主仓库推送异常: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
-            emerg_ref = self._emergency_git_push(files, rid, branch, msg)
-            if emerg_ref:
-                print(f"[git] /tmp 隔离紧急推送成功 -> {emerg_ref}", flush=True)
-                if emerg_ref == branch:
-                    return True
-                self._write_salvage_stamp(emerg_ref)
-                return False
-            self.git_fallback(files, rid)
-            return False
-
-    def _push_git_tag(self, tag: str, msg: str) -> bool:
-        tag = (tag or "").strip()
-        if not tag:
-            return True
-        head = self.git("rev-parse", "HEAD", check=False).stdout.strip()
-        actual = tag
-        lsr = self.git("ls-remote", "--tags", "origin", f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}", check=False, timeout=120)
-        if lsr.returncode == 0 and lsr.stdout.strip():
-            shas = {ln.split()[0] for ln in lsr.stdout.splitlines() if ln.strip()}
-            if head and head in shas:
-                return True
-            actual = f"{tag}-{self.run_id()}"
-        if self.git("rev-parse", "-q", "--verify", f"refs/tags/{actual}", check=False).returncode != 0:
-            if self.git("tag", "-a", actual, "-m", msg, check=False).returncode != 0:
-                return False
-        return self.git("push", "origin", f"refs/tags/{actual}", check=False, timeout=180).returncode == 0
-
-    # -------------------------------------------------------------- Manifest & Upload
+    # --- Manifest & Upload ---
     def _read_manifest_raw(self, client, bucket: str) -> dict | None:
         try:
             body = client.get_object(Bucket=bucket, Key=self.manifest_key())["Body"].read()
@@ -1325,8 +315,6 @@ class DualTrackSync:
             return None
 
     def read_manifest(self, client, bucket: str) -> dict | None:
-        if hasattr(client, "read_merged_manifest"):
-            return client.read_merged_manifest(bucket, self.manifest_key())
         return self._read_manifest_raw(client, bucket)
 
     def _write_manifest(self, client, bucket: str, files: dict) -> None:
@@ -1372,7 +360,6 @@ class DualTrackSync:
         sha256: str,
         prev_entry: dict | None,
     ) -> dict | None:
-        """If `prev_entry` from a prior run matches both size and sha256 (and exists on remote), reuse it."""
         if not self.cfg.cross_run_dedup or not isinstance(prev_entry, dict):
             return None
         if prev_entry.get("size") != size or not prev_entry.get("run"):
@@ -1380,7 +367,7 @@ class DualTrackSync:
         prev_sha = prev_entry.get("sha256")
         if prev_sha and prev_sha != sha256:
             return None
-        prev_key = self.b2_key(rel, prev_entry.get("run"))
+        prev_key = self.store_key(rel, prev_entry.get("run"))
         if prev_sha == sha256:
             try:
                 head = wclient.head_object(Bucket=bucket, Key=prev_key)
@@ -1388,7 +375,6 @@ class DualTrackSync:
                     return dict(prev_entry)
             except Exception:
                 return None
-        # Local DirStoreClient can hash directly when older manifest entry lacked sha256
         if hasattr(wclient, "_path"):
             try:
                 rp = wclient._path(prev_key)
@@ -1425,7 +411,7 @@ class DualTrackSync:
     ) -> int:
         wclient = getattr(client, "write_target", client)
         jobs = jobs or self.sync_jobs()
-        run_base = f"{self.cfg.b2_prefix}/runs/{rid}/"
+        run_base = f"{self.cfg.store_prefix}/runs/{rid}/"
         manifest = self._read_manifest_raw(wclient, bucket) if latest else None
         remote = None
         if not force:
@@ -1447,7 +433,6 @@ class DualTrackSync:
                 size = os.path.getsize(path)
                 sha = ""
                 prev_entry = manifest.get(rel) if manifest is not None else None
-                # Skip expensive full-file SHA-256 on force=True or when prev_entry size mismatches!
                 if (
                     not force
                     and self.cfg.cross_run_dedup
@@ -1503,16 +488,10 @@ class DualTrackSync:
             self._merge_manifest(wclient, bucket, dict(entries))
         return stat["fail"]
 
-    # -------------------------------------------------------------- Commands
+    # --- Commands ---
     @staticmethod
     def _write_marker(path: str, payload: dict) -> None:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        tmp = path + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, path)
+        atomic_write_json(path, payload)
 
     def _clean_parts(self, base: str | None = None) -> int:
         n = 0
@@ -1532,24 +511,6 @@ class DualTrackSync:
                         pass
         return n
 
-    def _git_tracked_set(self, prefix: str = "results") -> set[str]:
-        if not os.path.isdir(os.path.join(self.root, ".git")):
-            return set()
-        r = self.git("ls-files", "--", prefix, check=False)
-        if r.returncode != 0:
-            return set()
-        return {ln.strip().replace("\\", "/") for ln in (r.stdout or "").splitlines() if ln.strip()}
-
-    def _git_tracked_result_dirs(self) -> set[str]:
-        """Return set of `results/<run_id>` directories that already have git-tracked files."""
-        tracked = self._git_tracked_set("results")
-        dirs: set[str] = set()
-        for rel in tracked:
-            parts = rel.split("/")
-            if len(parts) >= 3 and parts[0] == "results":
-                dirs.add(f"results/{parts[1]}")
-        return dirs
-
     def _backfill_drive_results(
         self,
         client,
@@ -1557,15 +518,14 @@ class DualTrackSync:
         *,
         current_run_id: str | None = None,
     ) -> int:
-        pri = getattr(client, "primary", client)
-        root = getattr(pri, "root", None)
+        root = getattr(client, "root", None)
         if not root:
             return 0
-        runs_dir = os.path.join(root, *self.cfg.b2_prefix.split("/"), "runs")
+        runs_dir = os.path.join(root, *self.cfg.store_prefix.split("/"), "runs")
         if not os.path.isdir(runs_dir):
             return 0
-        tracked = self._git_tracked_set("results")
-        tracked_dirs = self._git_tracked_result_dirs() if self.cfg.anti_resurrection else set()
+        tracked = self._git_helper.git_tracked_set("results")
+        tracked_dirs = self._git_helper.git_tracked_result_dirs() if self.cfg.anti_resurrection else set()
         cur_rid = str(current_run_id).strip() if current_run_id is not None else self.run_id()
         found: dict[str, tuple[str, int]] = {}
         try:
@@ -1674,18 +634,18 @@ class DualTrackSync:
         rid = self.run_id()
         sdir = self.store_dir()
         dest_desc = (
-            f"Drive:{sdir}/{self.cfg.b2_prefix}/runs/{rid}/"
+            f"Drive:{sdir}/{self.cfg.store_prefix}/runs/{rid}/"
             if sdir
             else "(no store configured)"
         )
         print(f"run_id = {rid}   store = {dest_desc}")
-        n_git = n_b2 = 0
+        n_git = n_store = 0
         for rel in self.walk_artifacts():
             dest, why = self.classify(rel)
             n_git += dest == "git"
-            n_b2 += dest == "b2"
+            n_store += dest != "git"
             print(f"  [{dest:>3}] {rel}  ({why})")
-        print(f"共 {n_git + n_b2} 个文件: git {n_git} / store {n_b2}")
+        print(f"共 {n_git + n_store} 个文件: git {n_git} / store {n_store}")
         return 0
 
     def cmd_push(
@@ -1695,6 +655,7 @@ class DualTrackSync:
         stage: str | None = None,
         tag: str | None = None,
         git_only: bool = False,
+        store_only: bool = False,
         b2_only: bool = False,
         force: bool = False,
         jobs: int | None = None,
@@ -1702,10 +663,11 @@ class DualTrackSync:
         include_partial: bool = False,
         partial_run_prefix: str | None = None,
     ) -> int:
+        skip_git = bool(store_only or b2_only)
         rid = run_id or self.run_id()
         arts = self.walk_artifacts(only_run_id=only_run_id)
         small = [p for p in arts if self.classify(p)[0] == "git"]
-        big = [p for p in arts if self.classify(p)[0] == "b2"]
+        big = [p for p in arts if self.classify(p)[0] != "git"]
         if include_partial:
             for pf in self.collect_handoff_partials(partial_run_prefix=partial_run_prefix):
                 if pf not in small:
@@ -1719,7 +681,7 @@ class DualTrackSync:
                     self.client(), self.store_bucket(), big, rid, force=force, jobs=jobs
                 )
                 ok = ok and failed == 0
-        if not b2_only:
+        if not skip_git:
             t = (tag or os.environ.get("VR_PATCH_TAG") or "").strip()
             ok = self.git_push(small, rid, stage, tag=t) and ok
         return 0 if ok else 1
@@ -1760,7 +722,7 @@ class DualTrackSync:
         failed = 0
         for rel in targets:
             path = os.path.join(self.root, rel)
-            key = self.b2_key(rel, "shared")
+            key = self.store_key(rel, "shared")
             sz = os.path.getsize(path)
             try:
                 if not force:
@@ -1900,14 +862,14 @@ class DualTrackSync:
         if manifest:
             entries = {rel: (e.get("run"), e.get("size")) for rel, e in manifest.items()}
         else:
-            base = f"{self.cfg.b2_prefix}/latest/"
+            base = f"{self.cfg.store_prefix}/latest/"
             entries = {rel: (None, size) for rel, size in self._list_sizes(cli, bucket, base).items()}
         self._backfill_drive_results(cli, entries)
         for rel in self.cfg.whitelist_files:
             if rel in entries or not rel:
                 continue
             try:
-                head = cli.head_object(Bucket=bucket, Key=self.b2_key(rel, "shared"))
+                head = cli.head_object(Bucket=bucket, Key=self.store_key(rel, "shared"))
                 entries[rel] = ("shared", int(head.get("ContentLength") or 0))
             except Exception:
                 continue
@@ -1917,7 +879,7 @@ class DualTrackSync:
             env_p = os.environ.get("VR_RESTORE_PREFIXES", "").strip()
             if env_p:
                 raw_prefs = [x.strip() for x in env_p.split(",") if x.strip()]
-        tracked_dirs = self._git_tracked_result_dirs() if (self.cfg.anti_resurrection and not force) else set()
+        tracked_dirs = self._git_helper.git_tracked_result_dirs() if (self.cfg.anti_resurrection and not force) else set()
         cur_rid = self.run_id()
         max_bytes = None if not max_size_kb else max_size_kb * 1024
         work: list[tuple[str, str, str, int]] = []
@@ -1955,10 +917,10 @@ class DualTrackSync:
                 if not force and twin != target and os.path.exists(twin) and (size is None or os.path.getsize(twin) == size):
                     n_skip += 1
                     continue
-            work.append((rel, self.b2_key(rel, rid), target, size or 0))
+            work.append((rel, self.store_key(rel, rid), target, size or 0))
 
         if max_bytes is None:
-            steps_prefix = f"{self.cfg.b2_prefix}/steps/"
+            steps_prefix = f"{self.cfg.store_prefix}/steps/"
             try:
                 for page in cli.get_paginator("list_objects_v2").paginate(Bucket=bucket, Prefix=steps_prefix):
                     for obj in page.get("Contents", []):
@@ -2019,21 +981,6 @@ class DualTrackSync:
             with ThreadPoolExecutor(max_workers=min(2, len(retry))) as pool:
                 list(pool.map(one, retry))
 
-        hydrated_keys = getattr(cli, "hydrated_keys", None)
-        if hydrated_keys and hasattr(cli, "primary"):
-            hydrated_entries = {}
-            for rel, (rid, size) in entries.items():
-                if rid == "shared":
-                    continue
-                if self.b2_key(rel, rid) in hydrated_keys:
-                    sz = size
-                    p = os.path.join(self.root, rel)
-                    if sz is None and os.path.exists(p):
-                        sz = os.path.getsize(p)
-                    hydrated_entries[rel] = {"run": rid or "", "size": sz}
-            if hydrated_entries:
-                self._merge_manifest(cli.primary, bucket, hydrated_entries)
-
         print(
             f"[restore] dl={n_ok} skip={n_skip}"
             f"{f' fail={len(failed)}' if failed else ''}",
@@ -2085,7 +1032,7 @@ class DualTrackSync:
         if not dirs:
             return 0
         t = tag or os.path.basename(ckpt_dir.rstrip("/\\"))
-        key = f"{self.cfg.b2_prefix}/runs/{rid}/ckpts/{t}_ckpts.tar.gz"
+        key = f"{self.cfg.store_prefix}/runs/{rid}/ckpts/{t}_ckpts.tar.gz"
         if if_missing:
             try:
                 wcli.head_object(Bucket=bucket, Key=key)
@@ -2123,7 +1070,7 @@ class DualTrackSync:
         if not dry:
             bucket = bucket or self.store_bucket()
             rid = rid or self.run_id()
-            key = f"{self.cfg.b2_prefix}/runs/{rid}/ckpts/{tag}_ckpts.tar.gz"
+            key = f"{self.cfg.store_prefix}/runs/{rid}/ckpts/{tag}_ckpts.tar.gz"
             cli = self.client()
             wcli = getattr(cli, "write_target", cli)
             try:
@@ -2158,7 +1105,7 @@ class DualTrackSync:
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Dual-track Git + Persistent Store Sync")
+    ap = argparse.ArgumentParser(description="Dual-track Git + Persistent Directory Store Sync")
     ap.add_argument("--workdir", default=os.environ.get("VR_WORKDIR_REPO") or os.getcwd())
     ap.add_argument("--namespace", default=None, help="Object store namespace (e.g. project/v1)")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -2170,7 +1117,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--stage", default=None)
     p.add_argument("--tag", default=None)
     p.add_argument("--git-only", action="store_true")
-    p.add_argument("--b2-only", action="store_true")
+    p.add_argument("--store-only", action="store_true")
     p.add_argument("--force", action="store_true")
     p.add_argument("--jobs", type=int, default=None)
     p.add_argument("--only-run", dest="only_run", default=None)
@@ -2244,7 +1191,7 @@ def main(argv: list[str] | None = None) -> int:
             stage=args.stage,
             tag=args.tag,
             git_only=args.git_only,
-            b2_only=args.b2_only,
+            store_only=args.store_only,
             force=args.force,
             jobs=args.jobs,
             only_run_id=args.only_run,
@@ -2303,6 +1250,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "git-preflight":
         return sync.git_preflight()
     return 2
+
+
+__all__ = [
+    "DEFAULT_LARGE_EXTS",
+    "DEFAULT_WHITELIST_DIRS",
+    "DirStoreClient",
+    "DualTrackSync",
+    "GitSyncHelper",
+    "SyncConfig",
+    "main",
+    "plan_purge",
+]
 
 
 if __name__ == "__main__":

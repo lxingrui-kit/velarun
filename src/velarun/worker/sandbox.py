@@ -29,6 +29,7 @@ from typing import Any, Callable, Generic, Iterator, Literal, Sequence, TypeVar
 import warnings
 import weakref
 
+from velarun.sys.hw import host_avail_ram_gb as _hw_avail_ram_gb, process_rss_bytes_fast as _process_rss_bytes_fast
 from velarun.worker.torch_guard import trim_host_heap
 
 K = TypeVar("K")
@@ -355,9 +356,7 @@ class ProcessMemoryGC:
             avail_gb = self._avail_probe()
         else:
             try:
-                from velarun.scheduler.gpu import host_avail_ram_gb
-
-                avail_gb = host_avail_ram_gb()
+                avail_gb = _hw_avail_ram_gb()
             except Exception:
                 avail_gb = None
 
@@ -366,7 +365,7 @@ class ProcessMemoryGC:
             total_gb = float(self._total_probe() or 0.0)
         else:
             try:
-                from velarun.host.detect import ram_gb
+                from velarun.host.detector import ram_gb
 
                 total_gb = float(ram_gb() or 0.0)
             except Exception:
@@ -689,44 +688,6 @@ class ByteBudgetCache(Generic[K, V]):
 
     def __exit__(self, *_exc: Any) -> None:
         self.clear()
-
-
-def _process_rss_bytes_fast() -> int:
-    """Best-effort fast (<0.05 ms) current process RSS in bytes (0 if unavailable)."""
-    if os.name == "posix":
-        try:
-            with open("/proc/self/statm", encoding="ascii") as fh:
-                parts = fh.read().split()
-            if len(parts) >= 2:
-                return int(parts[1]) * int(os.sysconf("SC_PAGE_SIZE"))
-        except Exception:
-            return 0
-    if os.name == "nt":
-        try:
-            import ctypes
-
-            class _PMC(ctypes.Structure):
-                _fields_ = [
-                    ("cb", ctypes.c_ulong),
-                    ("PageFaultCount", ctypes.c_ulong),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            pmc = _PMC()
-            pmc.cb = ctypes.sizeof(pmc)
-            hproc = ctypes.windll.kernel32.GetCurrentProcess()
-            if ctypes.windll.psapi.GetProcessMemoryInfo(hproc, ctypes.byref(pmc), pmc.cb):
-                return int(pmc.WorkingSetSize)
-        except Exception:
-            return 0
-    return 0
 
 
 _LAST_SCOPE_GC_TS: float = 0.0
