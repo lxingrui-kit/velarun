@@ -138,6 +138,8 @@ class SchedOptions:
     write_failed_json: bool = True
     exclusive_gpu_lock: bool | None = None
     gpu_lock_timeout_s: float | None = None
+    preempt_gpu_lock: bool | None = None
+    allow_preempt_gpu_lock: bool | None = None
     offline_if_cached: bool = False
     auto_evict_hf_models: str = "auto"  # "auto" (cloud-only RAII) | "always" | "off"
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
@@ -365,6 +367,8 @@ def run_batch(
     write_failed_json: bool = True,
     exclusive_gpu_lock: bool | None = None,
     gpu_lock_timeout_s: float | None = None,
+    preempt_gpu_lock: bool | None = None,
+    allow_preempt_gpu_lock: bool | None = None,
     offline_if_cached: bool = False,
     auto_evict_hf_models: str = "auto",
     task_offset: int = 0,
@@ -389,6 +393,7 @@ def run_batch(
     st.setdefault("hot_upshifts", 0)
     st.setdefault("taint_recycles", 0)
     st.setdefault("ram_recycles", 0)
+    st.setdefault("gpu_preempts", 0)
     st.setdefault("evicted_hf_models", [])
 
     nogo_signal_path = os.path.join(log_dir, ".vr_nogo.json")
@@ -646,7 +651,12 @@ def run_batch(
         else (runner is None)
     ) and (not gpu_lock_mod.gpu_lock_disabled())
     eff_lock_timeout_s = gpu_lock_mod.default_gpu_lock_wait_sec(gpu_lock_timeout_s)
+    eff_preempt_lock = gpu_lock_mod.default_gpu_lock_preempt(preempt_gpu_lock)
+    eff_allow_preempt_lock = gpu_lock_mod.default_gpu_lock_allow_preempt(allow_preempt_gpu_lock)
     held_gpu_locks: dict[int, str] = {}
+    preempting_cards: set[int] = set()
+    preempt_sent_for_card: dict[int, int] = {}
+    protected_logged_card: dict[int, int] = {}
     ext_lock_wait_since: float | None = None
     ext_lock_last_log: float = -1e9
 
@@ -1096,6 +1106,7 @@ def run_batch(
             "ram_recycle_event": ram_recycle_ev,
             "ram_recycle_requested": False,
             "nogo_cancelled": False,
+            "gpu_preempted": False,
         }
         inflight[fut] = meta
         monitor.register_job(
@@ -1196,6 +1207,16 @@ def run_batch(
                     )
                     if tel_summary is not None:
                         write_job_telemetry_summary(log_dir, job.name, tel_summary)
+
+                # Check cooperative GPU preemption (yielded GPU to a higher-priority preempting task -> auto-resume!)
+                if meta.get("gpu_preempted"):
+                    st["gpu_preempts"] = int(st.get("gpu_preempts", 0)) + 1
+                    if running_cnt.get(dev, 0) == 0:
+                        preempting_cards.discard(dev)
+                    ready_after_ts[job.name] = time.monotonic() + 2.0
+                    if job.name not in pending:
+                        pending.insert(0, job.name)
+                    continue
 
                 # Check NO-GO preemption (sibling cancelled after another arm triggered NO-GO)
                 if meta.get("nogo_cancelled"):
@@ -1492,6 +1513,38 @@ def run_batch(
             _reap_exhausted_models()
 
             # 3. Check session deadline before admitting new work
+            # 3b. Cooperative GPU lock preemption check: if another process requested preemption
+            # and `allow_preempt_gpu_lock=True` (default), cleanly pause active workers on that card,
+            # release the OS lock, and automatically re-queue them to resume once the requester finishes!
+            if eff_exclusive_lock and eff_allow_preempt_lock and held_gpu_locks:
+                for dev_h, lk_key_h in list(held_gpu_locks.items()):
+                    if dev_h in preempting_cards:
+                        continue
+                    req_h = gpu_lock_mod.check_gpu_preempt_request(lk_key_h)
+                    if req_h is None:
+                        continue
+                    card_metas = [m for m in inflight.values() if int(m.get("gpu", -1)) == dev_h]
+                    req_desc = gpu_lock_mod.format_owner_summary(req_h)
+                    if card_metas:
+                        jnames = [str(m["name"]) for m in card_metas]
+                        print(
+                            runlog.paint(
+                                f"[GPU-LOCK][PREEMPTED] Yielding {lk_key_h} to requester ({req_desc}); "
+                                f"cleanly pausing {len(card_metas)} job(s) {jnames} to auto-resume after requester finishes!",
+                                "yellow",
+                            ),
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                        preempting_cards.add(dev_h)
+                        for m_p in card_metas:
+                            m_p["gpu_preempted"] = True
+                            ev_c = m_p.get("cancel_event")
+                            if ev_c is not None:
+                                ev_c.set()
+                    else:
+                        gpu_lock_mod.release_gpu_lock(held_gpu_locks.pop(dev_h))
+
             if pending and should_stop_for_deadline():
                 st["deadline_stopped"] = True
                 for nm in list(pending):
@@ -1853,62 +1906,81 @@ def run_batch(
                     if eff_exclusive_lock:
                         lead_lbl = gpu_ready[0]
                         for g in card_ids:
+                            if g in preempting_cards:
+                                ext_blocked[g] = ("preempting", None)
+                                continue
                             if running_cnt.get(g, 0) > 0:
                                 continue
                             if g not in held_gpu_locks:
                                 ok_lk, lk_key, owner_inf = gpu_lock_mod.try_acquire_gpu_lock(
-                                    g, owner="velarun", label=lead_lbl
+                                    g,
+                                    owner="velarun",
+                                    label=lead_lbl,
+                                    allow_preempt=eff_allow_preempt_lock,
                                 )
                                 if not ok_lk:
                                     ext_blocked[g] = ("lock", owner_inf)
+                                    if eff_preempt_lock and isinstance(owner_inf, dict) and owner_inf:
+                                        tpid_p = int(owner_inf.get("pid") or 0)
+                                        if owner_inf.get("allow_preempt", True) is False:
+                                            if protected_logged_card.get(g) != tpid_p:
+                                                protected_logged_card[g] = tpid_p
+                                                print(
+                                                    runlog.paint(
+                                                        f"[GPU-LOCK] Preemption requested for {lk_key}, but current holder "
+                                                        f"({gpu_lock_mod.format_owner_summary(owner_inf)}) set allow_preempt=False. "
+                                                        "Waiting politely in queue...",
+                                                        "yellow",
+                                                    ),
+                                                    file=sys.stderr,
+                                                    flush=True,
+                                                )
+                                                ext_lock_last_log = time.monotonic()
+                                        elif tpid_p > 0 and preempt_sent_for_card.get(g) != tpid_p:
+                                            sent_p, _ = gpu_lock_mod.request_gpu_preempt(
+                                                lk_key,
+                                                requester_owner="velarun",
+                                                requester_label=lead_lbl,
+                                                owner_info=owner_inf,
+                                            )
+                                            if sent_p:
+                                                preempt_sent_for_card[g] = tpid_p
+                                                print(
+                                                    runlog.paint(
+                                                        f"[GPU-LOCK][PREEMPT] Requesting cooperative yield of {lk_key} from "
+                                                        f"({gpu_lock_mod.format_owner_summary(owner_inf)})...",
+                                                        "cyan",
+                                                    ),
+                                                    file=sys.stderr,
+                                                    flush=True,
+                                                )
+                                                ext_lock_last_log = time.monotonic()
                                     continue
                                 foreign_hit = _detect_foreign_cuda_proc(g)
                                 if foreign_hit is not None:
                                     gpu_lock_mod.release_gpu_lock(lk_key)
                                     ext_blocked[g] = ("nvml", foreign_hit)
                                     continue
+                                preempt_sent_for_card.pop(g, None)
+                                protected_logged_card.pop(g, None)
                                 held_gpu_locks[g] = lk_key
                                 probed_locks.append(g)
                     avail_cards = [g for g in card_ids if g not in ext_blocked]
 
                     if not avail_cards:
                         now_lk = time.monotonic()
-                        if ext_lock_wait_since is None:
-                            ext_lock_wait_since = now_lk
-                        waited_lk = now_lk - ext_lock_wait_since
                         g0_b = card_ids[0]
                         b_kind, b_info = ext_blocked[g0_b]
-                        g0_key = gpu_lock_mod.gpu_lock_key(g0_b)
-                        if eff_lock_timeout_s <= 0.0 or waited_lk >= eff_lock_timeout_s:
-                            if b_kind == "nvml":
-                                t_msg = gpu_lock_mod.format_timeout_message(
-                                    g0_key,
-                                    waited_s=waited_lk,
-                                    timeout_s=eff_lock_timeout_s,
-                                    foreign_pid=b_info[0],
-                                    foreign_vram_gb=b_info[1],
-                                )
-                            else:
-                                t_msg = gpu_lock_mod.format_timeout_message(
-                                    g0_key,
-                                    waited_s=waited_lk,
-                                    timeout_s=eff_lock_timeout_s,
-                                    owner_info=b_info,
-                                )
-                            print(runlog.paint(t_msg, "orange_red"), file=sys.stderr, flush=True)
-                            for nm_b in list(gpu_ready):
-                                if nm_b in pending:
-                                    pending.remove(nm_b)
-                                    fail_list.append((nm_b, t_msg))
-                                    fail_set.add(nm_b)
-                                    if on_job_done:
-                                        on_job_done(nm_b, False, waited_lk, 1)
-                            ext_lock_wait_since = None
+                        if b_kind == "preempting":
                             admit_plan = []
                         else:
-                            if (now_lk - ext_lock_last_log) >= 15.0:
+                            if ext_lock_wait_since is None:
+                                ext_lock_wait_since = now_lk
+                            waited_lk = now_lk - ext_lock_wait_since
+                            g0_key = gpu_lock_mod.gpu_lock_key(g0_b)
+                            if eff_lock_timeout_s <= 0.0 or waited_lk >= eff_lock_timeout_s:
                                 if b_kind == "nvml":
-                                    w_msg = gpu_lock_mod.format_wait_message(
+                                    t_msg = gpu_lock_mod.format_timeout_message(
                                         g0_key,
                                         waited_s=waited_lk,
                                         timeout_s=eff_lock_timeout_s,
@@ -1916,15 +1988,42 @@ def run_batch(
                                         foreign_vram_gb=b_info[1],
                                     )
                                 else:
-                                    w_msg = gpu_lock_mod.format_wait_message(
+                                    t_msg = gpu_lock_mod.format_timeout_message(
                                         g0_key,
-                                        owner_info=b_info,
                                         waited_s=waited_lk,
                                         timeout_s=eff_lock_timeout_s,
+                                        owner_info=b_info,
                                     )
-                                print(runlog.paint(w_msg, "yellow"), file=sys.stderr, flush=True)
-                                ext_lock_last_log = now_lk
-                            admit_plan = []
+                                print(runlog.paint(t_msg, "orange_red"), file=sys.stderr, flush=True)
+                                for nm_b in list(gpu_ready):
+                                    if nm_b in pending:
+                                        pending.remove(nm_b)
+                                        fail_list.append((nm_b, t_msg))
+                                        fail_set.add(nm_b)
+                                        if on_job_done:
+                                            on_job_done(nm_b, False, waited_lk, 1)
+                                ext_lock_wait_since = None
+                                admit_plan = []
+                            else:
+                                if (now_lk - ext_lock_last_log) >= 15.0:
+                                    if b_kind == "nvml":
+                                        w_msg = gpu_lock_mod.format_wait_message(
+                                            g0_key,
+                                            waited_s=waited_lk,
+                                            timeout_s=eff_lock_timeout_s,
+                                            foreign_pid=b_info[0],
+                                            foreign_vram_gb=b_info[1],
+                                        )
+                                    else:
+                                        w_msg = gpu_lock_mod.format_wait_message(
+                                            g0_key,
+                                            owner_info=b_info,
+                                            waited_s=waited_lk,
+                                            timeout_s=eff_lock_timeout_s,
+                                        )
+                                    print(runlog.paint(w_msg, "yellow"), file=sys.stderr, flush=True)
+                                    ext_lock_last_log = now_lk
+                                admit_plan = []
                     else:
                         ext_lock_wait_since = None
                         admit_plan = plan_admit(
@@ -2018,6 +2117,9 @@ def run_batch(
         for _g_rem, _lk_rem in list(held_gpu_locks.items()):
             gpu_lock_mod.release_gpu_lock(_lk_rem)
         held_gpu_locks.clear()
+        for _g_pr in list(preempt_sent_for_card):
+            gpu_lock_mod.clear_gpu_preempt_request(_g_pr, requester_pid=os.getpid())
+        preempt_sent_for_card.clear()
 
     wall_s = round(time.monotonic() - t_batch0, 2)
     st["wall_s"] = wall_s
@@ -2202,6 +2304,8 @@ class Scheduler:
             write_failed_json=opts.write_failed_json,
             exclusive_gpu_lock=opts.exclusive_gpu_lock,
             gpu_lock_timeout_s=opts.gpu_lock_timeout_s,
+            preempt_gpu_lock=opts.preempt_gpu_lock,
+            allow_preempt_gpu_lock=opts.allow_preempt_gpu_lock,
             offline_if_cached=opts.offline_if_cached,
             auto_evict_hf_models=opts.auto_evict_hf_models,
             nogo_check=opts.nogo_check,
@@ -2282,6 +2386,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--warm-state", action="store_true", help="Opt-in container warm-state carry-over (default: off)")
     ap.add_argument("--no-warm-state", action="store_true", help=argparse.SUPPRESS)
     ap.add_argument("--autoprof", action="store_true", help="Attach zero-touch statistical profiler to child jobs")
+    ap.add_argument("--preempt", action="store_true", help="Request cooperative GPU preemption of any preemptible holder instead of waiting in queue (default: queue politely)")
+    ap.add_argument("--no-allow-preempt", action="store_true", help="Prevent other tasks from preempting this run's GPU lock (default: allow cooperative preemption)")
     ap.add_argument("--dry-run", action="store_true", help="Print DAG makespan estimate without running jobs")
     return ap
 
@@ -2324,6 +2430,8 @@ def main(argv: list[str] | None = None) -> int:
         persist_vram_profile=bool(args.persist_vram_profile),
         persist_perf_profile=bool(args.persist_perf_profile),
         run_id=args.run_id,
+        preempt_gpu_lock=(True if args.preempt else None),
+        allow_preempt_gpu_lock=(False if args.no_allow_preempt else None),
         dry_run=args.dry_run,
     )
     res = sched.run(args.manifest, opts)

@@ -1,19 +1,22 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.13.0"
+__version__ = "0.13.1"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
     DEFAULT_SCALE_VRAM,
     GPUExclusiveLock,
     GPUExclusiveLockTimeoutError,
+    GPUPreemptedError,
     IS_COLAB,
     IS_LOCAL,
     IS_VAST,
     LiveStatusRenderer,
     acquire_gpu_lock,
     call_colab_runtime_unassign,
+    check_gpu_preempt_request,
+    clear_gpu_preempt_request,
     clear_warm_state,
     cpu_count,
     cpu_single_core_bench,
@@ -37,6 +40,7 @@ from velarun.host import (
     reap,
     refuse_local,
     release_gpu_lock,
+    request_gpu_preempt,
     scan,
     stop_cmds,
     try_acquire_gpu_lock,
@@ -363,6 +367,10 @@ __all__ = [
     "Versus",
     "acquire_gpu_lock",
     "append_partial_records",
+    "check_gpu_preempt_request",
+    "clear_gpu_preempt_request",
+    "GPUPreemptedError",
+    "request_gpu_preempt",
     "batched_gram_svdvals",
     "batched_top_r_left_singular",
     "begin_segment",
