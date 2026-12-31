@@ -264,7 +264,13 @@ def run_one(
                                     except Exception:
                                         pass
                                 dedup_k = f"gm:{gm}:{plain[:80]}"
-                                if dedup_k not in seen_alerts:
+                                # Strict Dark Cockpit: healthy `graph=full` is already reflected in `[vr-par] ... [FULL]`;
+                                # only surface degraded plans (`piecewise`/`eager`) or when VR_VERBOSE_STARTUP=1.
+                                show_plan = (
+                                    gm != "full"
+                                    or os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+                                )
+                                if show_plan and dedup_k not in seen_alerts:
                                     seen_alerts.add(dedup_k)
                                     _print_painted(f"[vr-par] {name}: {plain}", graph_mode=gm)
                             elif any(tag in plain for tag in ("[BYPASS]", "[INTERVENTION]", "[AUDIT]")):

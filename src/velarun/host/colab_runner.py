@@ -8,6 +8,7 @@ Slim orchestrator delegating:
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import importlib
@@ -15,6 +16,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -47,6 +49,97 @@ from velarun.host.colab_env import (
     wrap_console_line,
 )
 from velarun.host.drive_v3 import DriveSyncThread, PureDriveV3, resume_from_drive
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_EXC_LINE_RE = re.compile(r"^\s*[A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Interrupt):\s")
+_SURFACE_PREFIXES: tuple[str, ...] = ("[vr-par]", "[vr]", "[Boot]", "[Colab]")
+_SURFACE_MARKERS: tuple[str, ...] = (
+    "[ALERT]",
+    "[WARN]",
+    "[FAIL]",
+    "[ERROR]",
+    "[fail]",
+    "[BYPASS]",
+    "[AUDIT]",
+    "[FidelityAudit]",
+    "[OOM]",
+    "CUDA out of memory",
+    "Triton Error",
+    "isolated wave failure",
+    "FAILED WORKER LOG TAIL",
+)
+
+
+class _DriverConsoleFilter:
+    """Dark Cockpit gate for the top-level driver process (`run_*.py`).
+
+    All lines are still written verbatim to `run.log`; Colab stdout receives ONLY VelaRun
+    heartbeats (`[vr-par]`), warnings/alerts/bypasses, and full failure tracebacks/tails.
+    """
+
+    def __init__(self, *, verbose: bool = False, tail_cap: int = 30) -> None:
+        self.verbose = bool(verbose)
+        self.recent_hidden: deque[str] = deque(maxlen=max(5, int(tail_cap)))
+        self.in_traceback = False
+        self.in_fail_tail = False
+        self.surfaced_error = False
+
+    def should_emit(self, raw_line: str) -> bool:
+        if self.verbose:
+            return True
+        plain = _ANSI_RE.sub("", raw_line).rstrip("\r\n")
+        stripped = plain.lstrip()
+        if not stripped:
+            if self.in_fail_tail:
+                return True
+            if self.in_traceback:
+                self.in_traceback = False
+            return False
+
+        # Multi-line `===== FAILED WORKER LOG TAIL: ... =====` block from velarun.Scheduler
+        if "===== FAILED WORKER LOG TAIL:" in plain:
+            self.in_fail_tail = True
+            self.surfaced_error = True
+            return True
+        if self.in_fail_tail:
+            if stripped.startswith("[vr-par]") or stripped.startswith("====="):
+                self.in_fail_tail = False
+            else:
+                return True
+
+        # Multi-line Python Traceback block
+        if stripped.startswith("Traceback (most recent call last):"):
+            self.in_traceback = True
+            self.surfaced_error = True
+            return True
+        if self.in_traceback:
+            if plain.startswith((" ", "\t")):
+                return True
+            # Final exception line of the traceback (non-indented)
+            self.in_traceback = False
+            self.surfaced_error = True
+            return True
+
+        # Always pass VelaRun heartbeats & control prefixes
+        if stripped.startswith(_SURFACE_PREFIXES):
+            if any(m in plain for m in ("fail=", "[ALERT]", "[FAIL]", "[ERROR]", "[fail]")):
+                self.surfaced_error = True
+            return True
+
+        # Always pass explicit alerts, warnings, errors, bypasses, and OOMs
+        if any(m in plain for m in _SURFACE_MARKERS):
+            if any(m in plain for m in ("[FAIL]", "[ERROR]", "[fail]", "isolated wave failure", "CUDA out of memory", "Triton Error")):
+                self.surfaced_error = True
+            return True
+
+        # Standalone exception lines (never SyntaxWarning/FutureWarning/DeprecationWarning)
+        if _EXC_LINE_RE.match(plain):
+            self.surfaced_error = True
+            return True
+
+        self.recent_hidden.append(raw_line)
+        return False
 
 
 def _unassign_colab_runtime(reason: str) -> None:
@@ -440,11 +533,13 @@ def run_colab_launcher(
                 start_new_session=True,
             )
             assert proc.stdout is not None
+            drv_filter = _DriverConsoleFilter(verbose=verbose_st)
             for line in proc.stdout:
-                sys.stdout.write(wrap_console_line(line))
-                sys.stdout.flush()
                 logf.write(line)
                 logf.flush()
+                if drv_filter.should_emit(line):
+                    sys.stdout.write(wrap_console_line(line))
+                    sys.stdout.flush()
                 if not first_active_logged and (
                     "[celeris] plan(" in line
                     or "[StartupProfile] job=" in line
@@ -461,6 +556,11 @@ def run_colab_launcher(
                     logf.write(act_msg + "\n")
                     logf.flush()
             rc = proc.wait()
+            if rc != 0 and (not verbose_st) and (not drv_filter.surfaced_error) and drv_filter.recent_hidden:
+                sys.stdout.write(f"\n===== FAILED DRIVER LOG TAIL (rc={rc}) =====\n")
+                for h_ln in list(drv_filter.recent_hidden)[-25:]:
+                    sys.stdout.write(wrap_console_line(h_ln))
+                sys.stdout.flush()
             logf.write(f"===== RUN {run_id} END rc={rc} {datetime.now(timezone.utc).isoformat()} =====\n")
             logf.flush()
         if rc != 0:
