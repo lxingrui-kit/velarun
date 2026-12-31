@@ -483,6 +483,32 @@ def check_hygiene_node(
         cname = _call_name(node)
         eff_kws = _iter_effective_keywords(node, env)
 
+        # UNCHECKED_CHAT_TEMPLATE_THINKING_KWARG (P1)
+        if (
+            not is_internal
+            and not is_test
+            and cname == "apply_chat_template"
+            and isinstance(node.func, ast.Attribute)
+        ):
+            kw_names_ct = {k for k, *_ in eff_kws}
+            bad_think = sorted(kw_names_ct & {"enable_thinking", "thinking", "thinking_enabled"})
+            if bad_think and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P1",
+                        code="UNCHECKED_CHAT_TEMPLATE_THINKING_KWARG",
+                        message=(
+                            f"Direct `apply_chat_template(..., {bad_think[0]}=...)` silently fails across model "
+                            "families (Qwen3.5 uses `enable_thinking`, RWKV7 uses `thinking`, Nemotron uses "
+                            "`/no_think` system prompt — Jinja2 drops unknown kwargs without error)! "
+                            "Use `celeris.render_chat(tok, messages, thinking=False)` for cross-family verified control "
+                            "(or annotate `# celeris-allow: <reason>`)."
+                        ),
+                    )
+                )
+
         # MANUAL_BS_CONTROL_BOILERPLATE (P1)
         if (
             cname == "EvalBatchClient"
@@ -590,6 +616,28 @@ def check_hygiene_node(
                                 f"Direct `{model_call_label}(...)` forward call without `logits_to_keep=1` materializes "
                                 "full [B, L, V] logits (multi-GiB OOM risk on L4); pass `logits_to_keep=1` or "
                                 "annotate `# celeris-allow: <reason>`."
+                            ),
+                        )
+                    )
+                # RAW_MODEL_CACHE_KWARG (P1): hardcoded `cache=` / `past_key_values=` / `cache_params=` on raw model()
+                # breaks silently across transformers v5 (`cache=`) vs FLA/RWKV7 (`past_key_values=`) via `**kwargs`!
+                raw_cache_kws = sorted(kw_names & {"cache", "past_key_values", "cache_params"})
+                if (
+                    raw_cache_kws
+                    and ctx.imports_celeris
+                    and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                ):
+                    findings.append(
+                        LintFinding(
+                            path=path,
+                            lineno=ln,
+                            priority="P1",
+                            code="RAW_MODEL_CACHE_KWARG",
+                            message=(
+                                f"Direct `{model_call_label}(..., {raw_cache_kws[0]}=...)` risks silent `**kwargs` "
+                                "cache dropping across transformers v5 (`cache=`) vs FLA/RWKV7 (`past_key_values=`)! "
+                                "Use `adapter.forward_prefill(...)` or `**adapter.cache_kwargs(cache)` "
+                                "(or annotate `# celeris-allow: <reason>`)."
                             ),
                         )
                     )
