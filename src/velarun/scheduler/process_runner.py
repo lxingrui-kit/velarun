@@ -23,7 +23,9 @@ from velarun.worker.nogo import NOGO_EXIT_CODE
 FLASH_EVICT_EXIT_CODE = 86
 
 OOM_PAT = re.compile(
-    r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDA error: out of memory",
+    r"CUDA out of memory|OutOfMemoryError|CUBLAS_STATUS_ALLOC_FAILED|CUDNN_STATUS_ALLOC_FAILED|"
+    r"CUDA error: out of memory|CUDA_ERROR_OUT_OF_MEMORY|cudaErrorMemoryAllocation|"
+    r"Triton Error \[(?:CUDA|HIP)\]: out of memory",
     re.IGNORECASE,
 )
 _MODEL_LOAD_OOM_PAT = re.compile(

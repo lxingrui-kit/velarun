@@ -75,7 +75,8 @@ _REF_FALLBACK_RE = re.compile(
     re.IGNORECASE,
 )
 _LOG_OOM_ROLLBACK_RE = re.compile(
-    r"CUDA OOM\s*->\s*rollback|B\d+\s*(?:→|->)\s*B\d+\s+OOM|torch\.OutOfMemoryError|CUDA out of memory",
+    r"CUDA OOM\s*->\s*rollback|B\d+\s*(?:→|->)\s*B\d+\s+OOM|torch\.OutOfMemoryError|"
+    r"CUDA out of memory|CUDA_ERROR_OUT_OF_MEMORY|Triton Error \[(?:CUDA|HIP)\]: out of memory",
     re.IGNORECASE,
 )
 
