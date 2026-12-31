@@ -83,61 +83,77 @@ class _DriverConsoleFilter:
         self.recent_hidden: deque[str] = deque(maxlen=max(5, int(tail_cap)))
         self.in_traceback = False
         self.in_fail_tail = False
+        self.last_emitted = False
         self.surfaced_error = False
 
     def should_emit(self, raw_line: str) -> bool:
         if self.verbose:
+            self.last_emitted = True
             return True
         plain = _ANSI_RE.sub("", raw_line).rstrip("\r\n")
         stripped = plain.lstrip()
         if not stripped:
+            self.last_emitted = False
             if self.in_fail_tail:
                 return True
             if self.in_traceback:
                 self.in_traceback = False
             return False
 
+        # Preserve `wrap_console_line` 2-space indented continuation lines of an already-emitted line!
+        if self.last_emitted and plain.startswith("  ") and (not self.in_traceback) and (not self.in_fail_tail):
+            return True
+
         # Multi-line `===== FAILED WORKER LOG TAIL: ... =====` block from velarun.Scheduler
         if "===== FAILED WORKER LOG TAIL:" in plain:
             self.in_fail_tail = True
             self.surfaced_error = True
+            self.last_emitted = True
             return True
         if self.in_fail_tail:
             if stripped.startswith("[vr-par]") or stripped.startswith("====="):
                 self.in_fail_tail = False
             else:
+                self.last_emitted = True
                 return True
 
         # Multi-line Python Traceback block
         if stripped.startswith("Traceback (most recent call last):"):
             self.in_traceback = True
             self.surfaced_error = True
+            self.last_emitted = True
             return True
         if self.in_traceback:
             if plain.startswith((" ", "\t")):
+                self.last_emitted = True
                 return True
             # Final exception line of the traceback (non-indented)
             self.in_traceback = False
             self.surfaced_error = True
+            self.last_emitted = True
             return True
 
         # Always pass VelaRun heartbeats & control prefixes
         if stripped.startswith(_SURFACE_PREFIXES):
             if any(m in plain for m in ("fail=", "[ALERT]", "[FAIL]", "[ERROR]", "[fail]")):
                 self.surfaced_error = True
+            self.last_emitted = True
             return True
 
         # Always pass explicit alerts, warnings, errors, bypasses, and OOMs
         if any(m in plain for m in _SURFACE_MARKERS):
             if any(m in plain for m in ("[FAIL]", "[ERROR]", "[fail]", "isolated wave failure", "CUDA out of memory", "Triton Error")):
                 self.surfaced_error = True
+            self.last_emitted = True
             return True
 
         # Standalone exception lines (never SyntaxWarning/FutureWarning/DeprecationWarning)
         if _EXC_LINE_RE.match(plain):
             self.surfaced_error = True
+            self.last_emitted = True
             return True
 
+        self.last_emitted = False
         self.recent_hidden.append(raw_line)
         return False
 
