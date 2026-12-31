@@ -510,7 +510,7 @@ FORCE_NEW_RUN = {bool(force_new_run)!r}
 HEARTBEAT_UPLOAD_SEC = {int(heartbeat_sec)}
 # ============================================================
 
-import importlib, inspect, os, random, subprocess, sys, tarfile, time
+import importlib, inspect, os, random, shutil, subprocess, sys, tarfile, time
 from pathlib import Path
 import requests
 
@@ -565,6 +565,9 @@ def _fetch_bundle(proj: str, bname: str, dst: Path) -> None:
             for chunk in r.iter_content(1 << 20):
                 if chunk: f.write(chunk)
     os.replace(tmp, dst)
+    for _stale in (WORK_ROOT / proj, WORK_ROOT / "velarun", WORK_ROOT / "celeris"):
+        if _stale.is_dir():
+            shutil.rmtree(_stale, ignore_errors=True)
     with tarfile.open(dst, "r:gz") as tf:
         _safe_extract(tf, WORK_ROOT)
     print(f"[Drive] Downloaded & extracted {{bname}} ({{dst.stat().st_size/1024:.1f}} KiB)", flush=True)
