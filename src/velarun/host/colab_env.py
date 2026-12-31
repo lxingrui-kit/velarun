@@ -830,6 +830,7 @@ def install_runtime_deps(
     drive: PureDriveV3,
     project: str,
     pip_pkgs: Sequence[str],
+    entry_relpath: str | Path | None = None,
     extra_setup_py: str = "",
     timer: _StartupTimer | None = None,
     discovered_imports: Sequence[str] | None = None,
@@ -865,7 +866,7 @@ def install_runtime_deps(
             )
 
             if not cached_imports:
-                cached_imports = discover_required_imports(proj_dir)
+                cached_imports = discover_required_imports(proj_dir, entry_relpath=entry_relpath)
             for mod in cached_imports:
                 if mod in _BUILTIN_OR_PREINSTALLED:
                     continue
@@ -999,10 +1000,11 @@ def install_runtime_deps(
 def preflight_check_imports(
     proj_root: Path,
     *,
+    entry_relpath: str | Path | None = None,
     cached_imports: Sequence[str] | None = None,
     verbose: bool | None = None,
 ) -> list[str]:
-    """Fail-fast AST import verification across all project `.py` files (zero-fork in-process find_spec).
+    """Fail-fast AST import verification across reachable project `.py` files (zero-fork in-process find_spec).
 
     Follows the Dark Cockpit Principle: silent on healthy package lists (1-line summary), loud on
     missing packages or high-risk GPU/engine bypass overrides. Set `VR_VERBOSE_STARTUP=1` for full
@@ -1014,7 +1016,7 @@ def preflight_check_imports(
     else:
         from velarun.host.colab_cell import discover_required_imports
 
-        req_sorted = discover_required_imports(proj_root)
+        req_sorted = discover_required_imports(proj_root, entry_relpath=entry_relpath)
     missing = sorted(m for m in req_sorted if importlib.util.find_spec(m) is None)
     if missing:
         raise ModuleNotFoundError(f"[Preflight FAIL-FAST] Missing required packages before model load: {missing}")

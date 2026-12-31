@@ -253,6 +253,7 @@ def run_colab_launcher(
                     drive=drive,
                     project=proj,
                     pip_pkgs=pip_pkgs,
+                    entry_relpath=entry_relpath,
                     extra_setup_py=extra_setup_py,
                     timer=st_timer,
                     quiet=quiet_boot,
@@ -307,6 +308,7 @@ def run_colab_launcher(
         t_p = time.perf_counter()
         preflight_check_imports(
             wroot / proj,
+            entry_relpath=entry_relpath,
             cached_imports=discovered_imports or None,
             verbose=verbose_st,
         )

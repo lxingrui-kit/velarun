@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections import deque
 import configparser
 import json
 from pathlib import Path
+import re
 import sys
 from typing import Sequence
 
@@ -81,29 +83,95 @@ _BUILTIN_OR_PREINSTALLED = {
 }
 
 
-def discover_required_imports(project_dir: str | Path) -> list[str]:
-    """AST-scan all `.py` files under `project_dir` for unconditional third-party top-level imports.
+_SKIP_SCAN_DIRS = frozenset({
+    "__pycache__",
+    ".git",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    "build",
+    "dist",
+    "tests",
+    "runs",
+    "results",
+    "paper",
+    "reporting",
+    "docs",
+})
 
-    Includes lazy imports inside functions/classes so hidden dependencies (like `colorama` inside a
-    grader) are caught BEFORE launching a GPU job, while skipping imports guarded by `try/except`.
-    """
-    root = Path(project_dir)
-    if not root.is_dir():
-        return []
-    stdlib = set(getattr(sys, "stdlib_module_names", ()))
-    skip_dirs = {"__pycache__", ".git", ".pytest_cache", "build", "dist", "tests", "runs", "results"}
+_PY_SCRIPT_REF_RE = re.compile(r"(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_.-]+\.py\b")
+
+
+def _should_skip_scan_rel(rel_parts: tuple[str, ...]) -> bool:
+    return any(
+        p in _SKIP_SCAN_DIRS
+        or p.startswith("_local_micro_check")
+        or p.startswith("_live_inspect")
+        or p.startswith("_colab")
+        for p in rel_parts
+    )
+
+
+def _resolve_entry_file(root: Path, entry_relpath: str | Path | None) -> Path | None:
+    if not entry_relpath:
+        return None
+    raw = Path(str(entry_relpath))
+    cands: list[Path] = []
+    if raw.is_absolute():
+        cands.append(raw)
+    else:
+        cands.append(root / raw)
+        cands.append(root.parent / raw)
+        if len(raw.parts) >= 2 and raw.parts[0] == root.name:
+            cands.append(root.joinpath(*raw.parts[1:]))
+    root_res = root.resolve()
+    for c in cands:
+        try:
+            cr = c.resolve()
+            if cr.is_file() and (cr == root_res or root_res in cr.parents):
+                return cr
+        except OSError:
+            continue
+    return None
+
+
+def _index_project_py_files(root: Path) -> tuple[list[Path], dict[str, Path], dict[str, list[Path]], dict[str, list[Path]], set[str]]:
+    """Index project `.py` files for fast AST reachability & local-module resolution."""
+    root_res = root.resolve()
     py_files: list[Path] = []
+    by_rel: dict[str, Path] = {}
+    by_name: dict[str, list[Path]] = {}
+    by_mod: dict[str, list[Path]] = {}
     local_mods: set[str] = set()
-    for fp in sorted(root.rglob("*.py")):
-        rel_parts = fp.relative_to(root).parts
-        if any(p in skip_dirs or p.startswith("_local_micro_check") or p.startswith("_colab") for p in rel_parts):
+
+    for fp in sorted(root_res.rglob("*.py")):
+        rel_parts = fp.relative_to(root_res).parts
+        if _should_skip_scan_rel(rel_parts):
             continue
         py_files.append(fp)
+        rel_posix = "/".join(rel_parts)
+        by_rel[rel_posix] = fp
+        by_name.setdefault(fp.name, []).append(fp)
+
+        # Register dotted module keys relative to `root` (and `src/` or sub-project roots)
+        mod_parts = list(rel_parts[:-1])
+        if fp.stem != "__init__":
+            mod_parts.append(fp.stem)
+        if mod_parts:
+            full_mod = ".".join(mod_parts)
+            by_mod.setdefault(full_mod, []).append(fp)
+            by_mod.setdefault(mod_parts[-1], []).append(fp)
+            if mod_parts[0] == "src" and len(mod_parts) >= 2:
+                by_mod.setdefault(".".join(mod_parts[1:]), []).append(fp)
+            elif len(mod_parts) >= 2:
+                # Multi-track bundle layout (e.g. HybridDevAB/DeepGDNBypass/eval_metrics.py)
+                by_mod.setdefault(".".join(mod_parts[1:]), []).append(fp)
+
         if len(rel_parts) == 1:
             local_mods.add(fp.stem)
         else:
             top_dir = rel_parts[0]
-            if (root / top_dir / "__init__.py").is_file() or top_dir in ("src",):
+            if (root_res / top_dir / "__init__.py").is_file() or top_dir == "src":
                 local_mods.add(top_dir)
                 if top_dir == "src" and len(rel_parts) >= 2:
                     local_mods.add(Path(rel_parts[1]).stem)
@@ -113,12 +181,177 @@ def discover_required_imports(project_dir: str | Path) -> list[str]:
                 local_mods.add(fp.parent.name)
                 if fp.stem != "__init__":
                     local_mods.add(fp.stem)
-            if fp.stem != "__init__" and fp.parent == root:
+            elif fp.stem != "__init__":
                 local_mods.add(fp.stem)
+
+    return py_files, by_rel, by_name, by_mod, local_mods
+
+
+def _resolve_local_import_targets(
+    cur_file: Path,
+    *,
+    root_res: Path,
+    mod_name: str,
+    level: int,
+    by_mod: dict[str, list[Path]],
+) -> list[Path]:
+    """Resolve an `import` / `from ... import` target to local `.py` file(s) under `root_res`."""
+    hits: list[Path] = []
+    if level > 0:
+        base = cur_file.parent
+        for _ in range(level - 1):
+            if base == root_res or root_res not in base.parents:
+                break
+            base = base.parent
+        sub = base.joinpath(*mod_name.split(".")) if mod_name else base
+        for cand in (sub.with_suffix(".py"), sub / "__init__.py"):
+            if cand.is_file():
+                hits.append(cand.resolve())
+        return hits
+
+    if not mod_name:
+        return hits
+    # 1. Exact dotted match, then prefix matches (e.g. `pkg.sub.func` -> `pkg.sub` -> `pkg`)
+    parts = mod_name.split(".")
+    for k in range(len(parts), 0, -1):
+        prefix = ".".join(parts[:k])
+        matched = by_mod.get(prefix)
+        if matched:
+            hits.extend(matched)
+            break
+    # 2. Sibling file / package inside `cur_file.parent` (handles `sys.path`-sibling multi-track scripts)
+    sib_sub = cur_file.parent.joinpath(*parts)
+    for cand in (sib_sub.with_suffix(".py"), sib_sub / "__init__.py"):
+        if cand.is_file():
+            cr = cand.resolve()
+            if cr not in hits:
+                hits.append(cr)
+    return hits
+
+
+def discover_reachable_project_files(
+    project_dir: str | Path,
+    *,
+    entry_relpath: str | Path | None = None,
+) -> list[Path]:
+    """Return `.py` files under `project_dir` reachable from `entry_relpath` via AST imports + `.py` script refs.
+
+    Traces:
+      - `import` / `from ... import` (absolute & relative, including lazy imports inside functions)
+      - `importlib.import_module("...")` / `__import__("...")` string literal targets
+      - Subprocess / scheduler `.py` script string references (e.g. `"probe_gate3_eval.py"`,
+        `"DeepGDNBypass/run_full_vlm_baselines.py"`, or f-string segments ending in `.py`)
+
+    Falls back to all non-excluded runtime `.py` files if `entry_relpath` is omitted or not found.
+    """
+    root = Path(project_dir)
+    if not root.is_dir():
+        return []
+    root_res = root.resolve()
+    py_files, by_rel, by_name, by_mod, _ = _index_project_py_files(root_res)
+    entry_file = _resolve_entry_file(root_res, entry_relpath)
+    if entry_file is None:
+        return py_files
+
+    visited: set[Path] = {entry_file}
+    worklist: deque[Path] = deque([entry_file])
+
+    def _enqueue(p: Path) -> None:
+        if p not in visited and p.is_file():
+            visited.add(p)
+            worklist.append(p)
+
+    while worklist:
+        cur = worklist.popleft()
+        try:
+            tree = ast.parse(cur.read_text(encoding="utf-8", errors="ignore"))
+        except (OSError, SyntaxError):
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    for tgt in _resolve_local_import_targets(
+                        cur, root_res=root_res, mod_name=alias.name, level=0, by_mod=by_mod
+                    ):
+                        _enqueue(tgt)
+            elif isinstance(node, ast.ImportFrom):
+                base_mod = node.module or ""
+                for tgt in _resolve_local_import_targets(
+                    cur, root_res=root_res, mod_name=base_mod, level=int(node.level or 0), by_mod=by_mod
+                ):
+                    _enqueue(tgt)
+                for alias in node.names:
+                    if alias.name == "*":
+                        continue
+                    sub_mod = f"{base_mod}.{alias.name}" if base_mod else alias.name
+                    for tgt in _resolve_local_import_targets(
+                        cur, root_res=root_res, mod_name=sub_mod, level=int(node.level or 0), by_mod=by_mod
+                    ):
+                        _enqueue(tgt)
+            elif isinstance(node, ast.Call) and node.args:
+                fn_name = ""
+                if isinstance(node.func, ast.Name):
+                    fn_name = node.func.id
+                elif isinstance(node.func, ast.Attribute):
+                    fn_name = node.func.attr
+                if fn_name in ("import_module", "__import__"):
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
+                        for tgt in _resolve_local_import_targets(
+                            cur, root_res=root_res, mod_name=arg0.value.strip(), level=0, by_mod=by_mod
+                        ):
+                            _enqueue(tgt)
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and ".py" in node.value:
+                for ref in _PY_SCRIPT_REF_RE.findall(node.value.replace("\\", "/")):
+                    ref_clean = ref.lstrip("./")
+                    if ref_clean in by_rel:
+                        _enqueue(by_rel[ref_clean])
+                        continue
+                    if ref_clean.startswith(f"{root_res.name}/"):
+                        stripped = ref_clean[len(root_res.name) + 1 :]
+                        if stripped in by_rel:
+                            _enqueue(by_rel[stripped])
+                            continue
+                    sib = (cur.parent / ref_clean).resolve()
+                    if sib.is_file() and (sib == root_res or root_res in sib.parents):
+                        _enqueue(sib)
+                        continue
+                    bn = Path(ref_clean).name
+                    for cand in by_name.get(bn, ()):
+                        _enqueue(cand)
+
+    return sorted(visited)
+
+
+def discover_required_imports(
+    project_dir: str | Path,
+    *,
+    entry_relpath: str | Path | None = None,
+) -> list[str]:
+    """AST-scan `.py` files under `project_dir` for unconditional third-party top-level imports.
+
+    When `entry_relpath` is supplied (default in `colab_runner` & `render_colab_cell`), traces ONLY
+    the AST-reachable import & `.py` subprocess graph starting from `entry_relpath` so unreachable
+    local-only scripts (e.g. `reporting/`, `paper/`, local analysis helpers) never pollute Colab
+    `pip install` or preflight checks. Includes lazy imports inside functions/classes while skipping
+    imports guarded by `try/except`.
+    """
+    root = Path(project_dir)
+    if not root.is_dir():
+        return []
+    root_res = root.resolve()
+    stdlib = set(getattr(sys, "stdlib_module_names", ()))
+    all_py_files, _, _, _, local_mods = _index_project_py_files(root_res)
+    py_files = (
+        discover_reachable_project_files(root_res, entry_relpath=entry_relpath)
+        if entry_relpath
+        else all_py_files
+    )
 
     found: set[str] = set()
 
-    def _walk(node: ast.AST, in_try_import: bool) -> None:
+    def _walk(node: ast.AST, in_try_import: bool, file_local_mods: set[str]) -> None:
         if isinstance(node, ast.Try):
             catches_import = False
             for h in node.handlers:
@@ -131,39 +364,44 @@ def discover_required_imports(project_dir: str | Path) -> list[str]:
                         if isinstance(elt, ast.Name) and elt.id in ("ImportError", "ModuleNotFoundError", "Exception", "BaseException"):
                             catches_import = True
             for stmt in node.body:
-                _walk(stmt, in_try_import or catches_import)
+                _walk(stmt, in_try_import or catches_import, file_local_mods)
             for h in node.handlers:
                 for stmt in h.body:
-                    _walk(stmt, in_try_import)
+                    _walk(stmt, in_try_import, file_local_mods)
             for stmt in node.orelse + node.finalbody:
-                _walk(stmt, in_try_import)
+                _walk(stmt, in_try_import, file_local_mods)
             return
         if not in_try_import:
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top = alias.name.split(".")[0]
-                    if top and top not in stdlib and top not in local_mods:
+                    if top and top not in stdlib and top not in local_mods and top not in file_local_mods:
                         found.add(top)
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 top = node.module.split(".")[0]
-                if top and top not in stdlib and top not in local_mods:
+                if top and top not in stdlib and top not in local_mods and top not in file_local_mods:
                     found.add(top)
         for child in ast.iter_child_nodes(node):
-            _walk(child, in_try_import)
+            _walk(child, in_try_import, file_local_mods)
 
     for fp in py_files:
         try:
             tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
-        except SyntaxError:
+        except (OSError, SyntaxError):
             continue
-        _walk(tree, False)
+        sib_mods = {p.stem for p in fp.parent.glob("*.py") if p.stem != "__init__"}
+        _walk(tree, False, sib_mods)
     return sorted(found)
 
 
-def discover_required_pip_packages(project_dir: str | Path) -> list[str]:
+def discover_required_pip_packages(
+    project_dir: str | Path,
+    *,
+    entry_relpath: str | Path | None = None,
+) -> list[str]:
     """Map discovered unconditional third-party imports under `project_dir` to PyPI package names."""
     pkgs: list[str] = []
-    for mod in discover_required_imports(project_dir):
+    for mod in discover_required_imports(project_dir, entry_relpath=entry_relpath):
         if mod in _BUILTIN_OR_PREINSTALLED:
             continue
         pkgs.append(_IMPORT_TO_PIP.get(mod, mod))
@@ -217,7 +455,11 @@ def render_colab_cell(
         prefix += "-"
     entry_stem = Path(entry_relpath).stem
     reap_pat = reap_pattern.strip() or f"probe_.*\\.py|{entry_stem}|vr-par"
-    scanned_pip = discover_required_pip_packages(scan_dir) if scan_dir else []
+    scanned_pip = (
+        discover_required_pip_packages(scan_dir, entry_relpath=entry_relpath)
+        if scan_dir
+        else []
+    )
     pip_pkgs = [
         "flash-linear-attention",
         "liger-kernel",
