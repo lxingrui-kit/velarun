@@ -234,6 +234,8 @@ class DefaultTaskPlugin:
         return False
 
     def is_hot_eval_bs(self, cmd: str, job_attrs: dict[str, str] | None = None) -> bool:
+        if job_attrs and str(job_attrs.get("resident_bridge", "")) == "1":
+            return str(job_attrs.get("fixed_batch", "")).lower() not in ("1", "true", "yes")
         return False
 
     def is_long_ctx(self, cmd: str, family: str = "") -> bool:
@@ -531,6 +533,8 @@ class EvalBatchPlugin(DefaultTaskPlugin):
             return False
         if job_attrs and str(job_attrs.get("fixed_batch", "")).lower() in ("1", "true", "yes"):
             return False
+        if job_attrs and str(job_attrs.get("resident_bridge", "")) == "1":
+            return True
         if self.is_eval_flex(cmd):
             return True
         if self.require_batch_flag:

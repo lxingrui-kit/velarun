@@ -190,6 +190,8 @@ def _solve_card_pack(
     group_rem: dict[str, int] | None = None,
     running_on_card: int = 0,
     running_models: set[str] | None = None,
+    running_model_counts: dict[str, int] | None = None,
+    max_same_model_per_card: int = 0,
     card_total_gb: float = 0.0,
     perf_profile: dict | None = None,
     gpu_name: str = "",
@@ -202,7 +204,7 @@ def _solve_card_pack(
       - VRAM accounting (`acct_rem`) and live free VRAM (`free_rem`)
       - Host RAM (`ram_rem`, optional)
       - CPU cores (`cpu_rem`, optional)
-      - Per-card concurrency (`slot_cap`), per-job `card_cap` (`mpc`), and `exclusive` GPU lock
+      - Per-card concurrency (`slot_cap`), per-job `card_cap` (`mpc`), `max_same_model_per_card`, and `exclusive` GPU lock
       - Per-group caps (`group_rem`, optional)
       - Model affinity bonus & HBM contention-adjusted aggregate throughput
     """
@@ -214,6 +216,10 @@ def _solve_card_pack(
     ram_budget = None if ram_rem is None else max(0.0, float(ram_rem))
     g_caps = dict(group_rem or {})
     base_models = set(running_models or ())
+    base_model_counts: dict[str, int] = {str(k): int(v) for k, v in (running_model_counts or {}).items() if int(v) > 0}
+    for _bm in base_models:
+        base_model_counts.setdefault(_bm, 1)
+    same_model_cap = max(0, int(max_same_model_per_card))
 
     def _eval_score(picked: list[tuple[dict[str, Any], dict[str, Any]]]) -> float:
         if not picked:
@@ -267,6 +273,7 @@ def _solve_card_pack(
         "has_excl": False,
         "min_card_cap": slot_cap,
         "groups": {},
+        "models": {},
     }]
 
     for cand in ordered:
@@ -275,6 +282,7 @@ def _solve_card_pack(
         cores = float(cand.get("cores", 1.0))
         ram_need = float(cand.get("host_ram_gb", 0.0))
         grp = str(cand.get("group") or "")
+        cand_mk = str(cand.get("model_key") or "")
         opts = list(cand.get("opts") or [])
         if not opts:
             continue
@@ -300,6 +308,10 @@ def _solve_card_pack(
                 used_g = int(st["groups"].get(grp, 0))
                 if used_g + 1 > g_caps[grp]:
                     continue
+            if cand_mk and same_model_cap > 0:
+                used_m = int(base_model_counts.get(cand_mk, 0)) + int(st["models"].get(cand_mk, 0))
+                if used_m + 1 > same_model_cap:
+                    continue
 
             for opt in opts:
                 c_acct = float(opt.get("cost", 0.0))
@@ -312,6 +324,9 @@ def _solve_card_pack(
                 new_groups = dict(st["groups"])
                 if grp:
                     new_groups[grp] = new_groups.get(grp, 0) + 1
+                new_models = dict(st["models"])
+                if cand_mk:
+                    new_models[cand_mk] = new_models.get(cand_mk, 0) + 1
                 next_beam.append({
                     "score": _eval_score(new_picked),
                     "acct": st["acct"] + c_acct,
@@ -322,6 +337,7 @@ def _solve_card_pack(
                     "has_excl": st["has_excl"] or is_excl,
                     "min_card_cap": eff_cap,
                     "groups": new_groups,
+                    "models": new_models,
                 })
 
         # Pareto-pruned beam retention: drop strictly dominated states before capping at `beam_width`
@@ -343,6 +359,7 @@ def _solve_card_pack(
                     and (not k["has_excl"] or s["has_excl"])
                     and k["min_card_cap"] >= s["min_card_cap"]
                     and k["groups"] == s["groups"]
+                    and (same_model_cap <= 0 or k["models"] == s["models"])
                 ):
                     dominated = True
                     break
@@ -551,6 +568,8 @@ def plan_admit(
     running_cnt_by_card: dict[int, int],
     running_models_by_card: dict[int, set[str]],
     card_total_gb: dict[int, float],
+    running_model_counts_by_card: dict[int, dict[str, int]] | None = None,
+    max_same_model_per_card: int = 0,
     cpu_rem: float | None = None,
     ram_rem: float | None = None,
     group_rem: dict[str, int] | None = None,
@@ -598,6 +617,8 @@ def plan_admit(
                 group_rem=cur_groups,
                 running_on_card=running_cnt_by_card.get(g, 0),
                 running_models=running_models_by_card.get(g, set()),
+                running_model_counts=(running_model_counts_by_card or {}).get(g),
+                max_same_model_per_card=max_same_model_per_card,
                 card_total_gb=card_total_gb.get(g, 0.0),
                 perf_profile=perf_profile,
                 gpu_name=gpu_name,

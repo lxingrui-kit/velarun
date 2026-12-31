@@ -81,6 +81,11 @@ from velarun.scheduler.process_runner import (
     run_one,
 )
 from velarun.scheduler.retry_policy import JobRetryState, drop_dead_profile as _drop_dead_profile
+from velarun.scheduler.resident_bridge import (
+    CoalesceResult,
+    coalesce_resident_jobs,
+    resolve_job_model_key,
+)
 from velarun.sys.guards import ResourceWatchdog, WorkerRamSample
 from velarun.sys.hw import (
     dynamic_ram_reserve_gb,
@@ -108,6 +113,8 @@ class SchedOptions:
     min_job_gb: float = 1.0
     peak_margin: float = 1.05
     max_per_card: int = 0
+    max_same_model_per_card: int = 2
+    coalesce_resident: bool = True
     oom_retries: int = 2
     retry_backoff_s: float = 2.0
     admit_retry_s: float = 1.0
@@ -321,7 +328,7 @@ def _validate_eval_plugin_strict(
 ) -> None:
     """0.0s pre-launch EvalBatchPlugin handshake validation."""
     for j in job_list:
-        if j.cpu or j.fixed_batch:
+        if j.cpu or j.fixed_batch or str(j.attrs.get("resident_bridge", "")) == "1":
             continue
         has_eval_flag = EvalBatchPlugin.parse_eval_bs(j.cmd) is not None
         matches_eval_sc = bool(hasattr(plug, "matches_eval_script") and plug.matches_eval_script(j.cmd))
@@ -467,6 +474,8 @@ def run_batch(
     min_job_gb: float = 1.0,
     peak_margin: float = 1.05,
     max_per_card: int = 0,
+    max_same_model_per_card: int = 2,
+    coalesce_resident: bool = True,
     oom_retries: int = 2,
     retry_backoff_s: float = 2.0,
     admit_retry_s: float = 1.0,
@@ -528,6 +537,9 @@ def run_batch(
         ("ram_recycles", 0),
         ("gpu_preempts", 0),
         ("evicted_hf_models", []),
+        ("resident_coalesced_waves", 0),
+        ("resident_coalesced_members", 0),
+        ("duplicate_cli_model_groups", {}),
     ):
         st.setdefault(k, default)
 
@@ -540,7 +552,43 @@ def run_batch(
             except OSError:
                 pass
 
-    job_list = _normalize_jobs(jobs, attrs)
+    orig_job_list = _normalize_jobs(jobs, attrs)
+    orig_attrs_map = {j.name: j.to_attr_dict() for j in orig_job_list}
+    orig_edges = build_edges(orig_job_list, orig_attrs_map, plugin=plug)
+
+    if coalesce_resident:
+        coalesce_res = coalesce_resident_jobs(
+            orig_job_list,
+            edges=orig_edges,
+            log_dir=log_dir,
+            root=root,
+            plugin=plug,
+            write_specs=True,
+        )
+    else:
+        coalesce_res = CoalesceResult(
+            jobs=orig_job_list,
+            edges=orig_edges,
+            rank_edges=orig_edges,
+            orig_jobs_by_name={j.name: j for j in orig_job_list},
+        )
+
+    st["resident_coalesced_waves"] = int(coalesce_res.coalesced_wave_count)
+    st["resident_coalesced_members"] = int(coalesce_res.coalesced_member_count)
+    if coalesce_res.duplicate_cli_groups:
+        st["duplicate_cli_model_groups"] = {k: list(v) for k, v in coalesce_res.duplicate_cli_groups.items()}
+        cap_note = f" (capped at {int(max_same_model_per_card)}/card)" if int(max_same_model_per_card) > 0 else ""
+        for _mdl_lbl, _jnames in list(coalesce_res.duplicate_cli_groups.items())[:4]:
+            print(
+                runlog.paint(
+                    f"[vr-par][RESIDENT-HINT] {len(_jnames)} black-box CLI job(s) share model={_mdl_lbl!r}{cap_note} "
+                    "— declare Job(entry='mod:fn', resident_group=...) for 1-process zero-copy weight sharing.",
+                    "yellow",
+                ),
+                flush=True,
+            )
+
+    job_list = coalesce_res.jobs
     for j in job_list:
         for stale_name in (f"{j.name}.log", f"{j.name}.prof.json", f"{j.name}_gpu_telemetry_summary.json"):
             sp = os.path.join(log_dir, stale_name)
@@ -552,7 +600,8 @@ def run_batch(
 
     by_name = {j.name: j for j in job_list}
     attrs_map = {j.name: j.to_attr_dict() for j in job_list}
-    edges = build_edges(job_list, attrs_map, plugin=plug)
+    edges = coalesce_res.edges
+    rank_edges = coalesce_res.rank_edges
 
     scale = plug.profile_namespace()
     prof = profile if profile is not None else _load_vram_profile(profile_path, scale)
@@ -610,12 +659,17 @@ def run_batch(
         base_fam[j.name] = vlist[0].family if vlist else plug.shape_key(j.cmd, scale)
 
     est = estimates_s(job_list, pprof, g_name, base_fam)
-    rk = ranks_s(edges, est)
+    rk = ranks_s(rank_edges, est)
     max_rk = max(rk.values(), default=1.0) or 1.0
 
     _disk_fn = disk_probe if disk_probe is not None else (lambda: gpu_mod.disk_avail_gb(root))
     _ram_fn = ram_probe if ram_probe is not None else (host_avail_ram_gb if os.name == "posix" else (lambda: None))
     _used_fn = free_probe if free_probe is not None else None
+    eff_task_total = (
+        int(task_total)
+        if int(task_total) > 0
+        else (len(orig_job_list) if coalesce_res.coalesced_wave_count > 0 else 0)
+    )
 
     monitor = Monitor(
         sample_s=sample_s,
@@ -627,7 +681,7 @@ def run_batch(
         ram_probe=_ram_fn,
         active_snapshot_path=os.path.join(log_dir, ".active_jobs.json") if sample_s > 0 else None,
         task_offset=int(task_offset),
-        task_total=int(task_total),
+        task_total=eff_task_total,
     )
     monitor.start()
 
@@ -665,12 +719,7 @@ def run_batch(
 
     job_model_keys: dict[str, str] = {}
     for j in job_list:
-        mk_j = plug.model_key(j.cmd) if hasattr(plug, "model_key") else None
-        if not mk_j:
-            raw_m = str(j.attrs.get("model") or j.attrs.get("model_id") or "").strip().rstrip("/\\").replace("\\", "/")
-            if raw_m:
-                parts_m = [p for p in raw_m.split("/") if p]
-                mk_j = "/".join(parts_m[-2:]).lower() if len(parts_m) >= 2 else parts_m[0].lower()
+        mk_j = resolve_job_model_key(j, plug)
         if mk_j:
             job_model_keys[j.name] = mk_j
     launched_models: set[str] = set()
@@ -754,9 +803,7 @@ def run_batch(
             st["nogo_triggered"] = True
             nogo_applied_run = True
             for nm in list(pending):
-                pending.remove(nm)
-                skipped_set.add(nm)
-                st["skipped"].append(nm)
+                _mark_pending_skipped(nm)
             for m_inf in inflight.values():
                 if not m_inf.get("nogo_cancelled"):
                     m_inf["nogo_cancelled"] = True
@@ -767,9 +814,7 @@ def run_batch(
                 st["nogo_groups"].append(grp)
             for nm in list(pending):
                 if by_name[nm].group == grp:
-                    pending.remove(nm)
-                    skipped_set.add(nm)
-                    st["skipped"].append(nm)
+                    _mark_pending_skipped(nm)
             for m_inf in inflight.values():
                 if m_inf["job"].group == grp and not m_inf.get("nogo_cancelled"):
                     m_inf["nogo_cancelled"] = True
@@ -795,6 +840,117 @@ def run_batch(
             if g_nm and g_nm not in nogo_groups_killed:
                 _apply_nogo(sig)
 
+    def _expand_coalesced_outcome(
+        synth_job: Job,
+        *,
+        ok: bool,
+        elapsed_s: float,
+        log_path: str,
+        rc: int,
+        fail_reason: str = "",
+    ) -> None:
+        """Expand a completed or permanently failed resident-bridge wave into member-level outcomes."""
+        grp = coalesce_res.groups_by_synth[synth_job.name]
+        rep: dict[str, Any] | None = None
+        if grp.report_path and os.path.isfile(grp.report_path):
+            try:
+                with open(grp.report_path, encoding="utf-8") as fh:
+                    raw_rep = json.load(fh)
+                if isinstance(raw_rep, dict):
+                    rep = raw_rep
+            except (OSError, ValueError):
+                rep = None
+
+        done_dur: dict[str, float] = {}
+        skip_up: set[str] = set()
+        failed_map: dict[str, str] = {}
+        if rep is not None:
+            for item in rep.get("completed") or ():
+                if isinstance(item, dict) and item.get("name"):
+                    done_dur[str(item["name"])] = round(float(item.get("elapsed_s") or 0.0), 3)
+            for nm_sd in rep.get("skipped_done") or ():
+                done_dur.setdefault(str(nm_sd), 0.0)
+            for nm_su in rep.get("skipped_upstream") or ():
+                skip_up.add(str(nm_su))
+            for k_f, v_f in (rep.get("failed") or {}).items():
+                failed_map[str(k_f)] = str(v_f)
+        elif ok:
+            per_m = round(elapsed_s / max(1, len(grp.member_names)), 3)
+            for m_nm in grp.member_names:
+                done_dur[m_nm] = per_m
+        else:
+            for m_nm in grp.member_names:
+                failed_map[m_nm] = fail_reason or f"rc={rc}"
+
+        any_member_failed = False
+        for m_nm in grp.member_names:
+            orig_j = coalesce_res.orig_jobs_by_name.get(m_nm, synth_job)
+            if m_nm in done_dur:
+                miss_m = _check_done_files(orig_j.done, root) if orig_j.done else []
+                if miss_m:
+                    any_member_failed = True
+                    rsn = f"missing done file(s): {','.join(miss_m)}"
+                    if m_nm not in fail_set:
+                        fail_list.append((m_nm, rsn))
+                        fail_set.add(m_nm)
+                    if on_job_done:
+                        on_job_done(m_nm, False, done_dur[m_nm], 1)
+                else:
+                    if m_nm not in done_set:
+                        done_list.append((m_nm, done_dur[m_nm]))
+                        done_set.add(m_nm)
+                    if on_job_done:
+                        on_job_done(m_nm, True, done_dur[m_nm], 0)
+                    verdict_doc: dict[str, Any] | None = None
+                    if callable(orig_j.nogo_gate):
+                        verdict_doc = _normalize_nogo_verdict(
+                            orig_j.nogo_gate({
+                                "job": m_nm, "group": orig_j.group, "elapsed_s": done_dur[m_nm],
+                                "log_path": log_path, "out": orig_j.out, "done": list(orig_j.done),
+                                "workdir": root, "stats": st,
+                            }),
+                            job=orig_j,
+                        )
+                    if verdict_doc is None and callable(nogo_check):
+                        verdict_doc = _normalize_nogo_verdict(nogo_check(m_nm, True, 0, log_path, st), job=orig_j)
+                    if verdict_doc is not None:
+                        signal_nogo(
+                            verdict_doc["reason"], gate=verdict_doc["gate"], scope=verdict_doc["scope"],
+                            group=verdict_doc["group"], job=verdict_doc["job"], metrics=verdict_doc.get("metrics"),
+                            signal_path=nogo_signal_path, exit_process=False,
+                        )
+                        _apply_nogo(verdict_doc, source_job=m_nm)
+            elif m_nm in skip_up:
+                if m_nm not in skipped_set:
+                    skipped_set.add(m_nm)
+                    st["skipped"].append(m_nm)
+            else:
+                any_member_failed = True
+                rsn = failed_map.get(m_nm) or fail_reason or f"rc={rc}"
+                if m_nm not in fail_set:
+                    fail_list.append((m_nm, rsn))
+                    fail_set.add(m_nm)
+                if on_job_done:
+                    on_job_done(m_nm, False, 0.0, rc or 1)
+
+        if any_member_failed or not ok:
+            fail_set.add(synth_job.name)
+        else:
+            done_set.add(synth_job.name)
+
+    def _mark_pending_skipped(nm: str) -> None:
+        if nm in pending:
+            pending.remove(nm)
+        skipped_set.add(nm)
+        if nm in coalesce_res.groups_by_synth:
+            for m_nm in coalesce_res.groups_by_synth[nm].member_names:
+                skipped_set.add(m_nm)
+                if m_nm not in st["skipped"]:
+                    st["skipped"].append(m_nm)
+        else:
+            if nm not in st["skipped"]:
+                st["skipped"].append(nm)
+
     def _prune_orphans() -> None:
         changed = True
         while changed:
@@ -803,9 +959,7 @@ def run_batch(
                 if edges.get(nm, set()) & (fail_set | skipped_set):
                     j = by_name[nm]
                     if not j.wait or not _wait_ready(j.wait, root):
-                        pending.remove(nm)
-                        skipped_set.add(nm)
-                        st["skipped"].append(nm)
+                        _mark_pending_skipped(nm)
                         changed = True
 
     def _submit_job(job: Job, dev: int, var: Variant, cost_gb: float, *, vram_budget_gb: float | None = None) -> None:
@@ -888,7 +1042,7 @@ def run_batch(
             autoprof_root=root,
             worker_tmpdir=worker_tmpdir,
             offline_if_cached=offline_if_cached,
-            model_hint=plug.model_key(var.cmd) if hasattr(plug, "model_key") else None,
+            model_hint=job_model_keys.get(job.name),
             vram_budget_gb=vram_budget_gb,
         )
         if var.profile_key in warm_max_tokens and warm_max_tokens[var.profile_key] > 0:
@@ -974,7 +1128,7 @@ def run_batch(
             acct_used[dev] = acct_used.get(dev, 0.0) + cost_gb
             running_cnt[dev] = running_cnt.get(dev, 0) + 1
             lanes_now = running_cnt[dev]
-            mk = plug.model_key(var.cmd) if hasattr(plug, "model_key") else None
+            mk = job_model_keys.get(job.name)
             if mk:
                 running_models[dev].add(mk)
         if job.group:
@@ -1111,8 +1265,11 @@ def run_batch(
                     ok, rc = False, 1
 
                 if ok:
-                    done_list.append((job.name, round(elapsed_s, 3)))
-                    done_set.add(job.name)
+                    if job.name in coalesce_res.groups_by_synth:
+                        _expand_coalesced_outcome(job, ok=True, elapsed_s=elapsed_s, log_path=log_path, rc=rc)
+                    else:
+                        done_list.append((job.name, round(elapsed_s, 3)))
+                        done_set.add(job.name)
                     live_peak = float(mon_rec.get("live_peak_gb") or 0.0)
                     siblings = [(v.micro_bs, v.profile_key) for v in variants_by_job.get(job.name, ())]
                     if not job.cpu and live_peak > 0.2:
@@ -1126,23 +1283,24 @@ def run_batch(
                             batch=var.micro_bs or None, peak_gb=live_peak if live_peak > 0 else None,
                             total_gb=card_totals.get(dev), run_id=run_id or None,
                         )
-                    if on_job_done:
-                        on_job_done(job.name, True, elapsed_s, rc)
-                    verdict_doc: dict[str, Any] | None = None
-                    if callable(job.nogo_gate):
-                        verdict_doc = _normalize_nogo_verdict(
-                            job.nogo_gate({"job": job.name, "group": job.group, "elapsed_s": elapsed_s, "log_path": log_path, "out": job.out, "done": list(job.done), "workdir": root, "stats": st}),
-                            job=job,
-                        )
-                    if verdict_doc is None and callable(nogo_check):
-                        verdict_doc = _normalize_nogo_verdict(nogo_check(job.name, True, rc, log_path, st), job=job)
-                    if verdict_doc is not None:
-                        signal_nogo(
-                            verdict_doc["reason"], gate=verdict_doc["gate"], scope=verdict_doc["scope"],
-                            group=verdict_doc["group"], job=verdict_doc["job"], metrics=verdict_doc.get("metrics"),
-                            signal_path=nogo_signal_path, exit_process=False,
-                        )
-                        _apply_nogo(verdict_doc, source_job=job.name)
+                    if job.name not in coalesce_res.groups_by_synth:
+                        if on_job_done:
+                            on_job_done(job.name, True, elapsed_s, rc)
+                        verdict_doc: dict[str, Any] | None = None
+                        if callable(job.nogo_gate):
+                            verdict_doc = _normalize_nogo_verdict(
+                                job.nogo_gate({"job": job.name, "group": job.group, "elapsed_s": elapsed_s, "log_path": log_path, "out": job.out, "done": list(job.done), "workdir": root, "stats": st}),
+                                job=job,
+                            )
+                        if verdict_doc is None and callable(nogo_check):
+                            verdict_doc = _normalize_nogo_verdict(nogo_check(job.name, True, rc, log_path, st), job=job)
+                        if verdict_doc is not None:
+                            signal_nogo(
+                                verdict_doc["reason"], gate=verdict_doc["gate"], scope=verdict_doc["scope"],
+                                group=verdict_doc["group"], job=verdict_doc["job"], metrics=verdict_doc.get("metrics"),
+                                signal_path=nogo_signal_path, exit_process=False,
+                            )
+                            _apply_nogo(verdict_doc, source_job=job.name)
                     continue
 
                 # Delegate failure classification & backoff to pure `JobRetryState`
@@ -1170,21 +1328,29 @@ def run_batch(
                     retry_st.ready_after_ts[job.name] = time.monotonic() + dec.backoff_s
                     pending.insert(0, job.name)
                 elif dec.action == "abort_all":
-                    fail_list.append((job.name, dec.reason))
-                    fail_set.add(job.name)
+                    if job.name in coalesce_res.groups_by_synth:
+                        _expand_coalesced_outcome(
+                            job, ok=False, elapsed_s=elapsed_s, log_path=log_path, rc=rc, fail_reason=dec.reason
+                        )
+                    else:
+                        fail_list.append((job.name, dec.reason))
+                        fail_set.add(job.name)
+                        if on_job_done:
+                            on_job_done(job.name, False, elapsed_s, rc)
                     _emit_failed_worker_log_tail(job.name, log_path, dec.reason, max_lines=failed_log_tail_lines)
                     for rem_nm in list(pending):
-                        pending.remove(rem_nm)
-                        skipped_set.add(rem_nm)
-                        st["skipped"].append(rem_nm)
-                    if on_job_done:
-                        on_job_done(job.name, False, elapsed_s, rc)
+                        _mark_pending_skipped(rem_nm)
                 else:
-                    fail_list.append((job.name, dec.reason))
-                    fail_set.add(job.name)
+                    if job.name in coalesce_res.groups_by_synth:
+                        _expand_coalesced_outcome(
+                            job, ok=False, elapsed_s=elapsed_s, log_path=log_path, rc=rc, fail_reason=dec.reason
+                        )
+                    else:
+                        fail_list.append((job.name, dec.reason))
+                        fail_set.add(job.name)
+                        if on_job_done:
+                            on_job_done(job.name, False, elapsed_s, rc)
                     _emit_failed_worker_log_tail(job.name, log_path, dec.reason, max_lines=failed_log_tail_lines)
-                    if on_job_done:
-                        on_job_done(job.name, False, elapsed_s, rc)
 
             # 1b-2b. NO-GO poll, orphan pruning, zero-wiring model RAII eviction
             _poll_live_nogo()
@@ -1196,9 +1362,7 @@ def run_batch(
             if pending and watchdog.deadline_reached():
                 st["deadline_stopped"] = True
                 for nm in list(pending):
-                    pending.remove(nm)
-                    skipped_set.add(nm)
-                    st["skipped"].append(nm)
+                    _mark_pending_skipped(nm)
 
             if pending:
                 d_res = watchdog.check_disk(float(_disk_fn()))
@@ -1217,9 +1381,7 @@ def run_batch(
                         except Exception:
                             pass
                     for nm in list(pending):
-                        pending.remove(nm)
-                        skipped_set.add(nm)
-                        st["skipped"].append(nm)
+                        _mark_pending_skipped(nm)
 
             # Single-fetch per-iteration telemetry helper
             iter_loaded = False
@@ -1370,11 +1532,22 @@ def run_batch(
                         lock_coord.handle_all_blocked(card_ids, ext_blocked, gpu_ready, pending, fail_list, fail_set, on_job_done)
                         admit_plan = []
                     else:
+                        running_model_counts_by_card: dict[int, dict[str, int]] = {g: {} for g in card_ids}
+                        for _m_inf in inflight.values():
+                            _d_inf = int(_m_inf.get("gpu", -1))
+                            _mk_inf = job_model_keys.get(_m_inf["name"])
+                            if _d_inf >= 0 and _mk_inf:
+                                _mc = running_model_counts_by_card.setdefault(_d_inf, {})
+                                _mc[_mk_inf] = _mc.get(_mk_inf, 0) + 1
+                        running_models_live = {g: set(mc) for g, mc in running_model_counts_by_card.items()}
                         admit_plan = plan_admit(
                             cands, cards=avail_cards, acct_rem_by_card=acct_rem, free_rem_by_card=free_rem,
-                            slot_cap_by_card=slot_cap, running_cnt_by_card=running_cnt, running_models_by_card=running_models,
+                            slot_cap_by_card=slot_cap, running_cnt_by_card=running_cnt,
+                            running_models_by_card=running_models_live,
+                            running_model_counts_by_card=running_model_counts_by_card,
+                            max_same_model_per_card=max_same_model_per_card,
                             card_total_gb=card_totals, cpu_rem=cpu_rem, ram_rem=ram_rem, group_rem=group_rem,
-                            perf_profile=pprof, gpu_name=g_name, enable_rollout=enable_rollout, edges=edges,
+                            perf_profile=pprof, gpu_name=g_name, enable_rollout=enable_rollout, edges=rank_edges,
                         )
                         if not admit_plan and not inflight and cands and avail_cards:
                             top_c = max(cands, key=lambda c: c["prio_w"])
@@ -1410,9 +1583,7 @@ def run_batch(
                     starve_since = time.monotonic()
                 elif starvation_timeout_s > 0 and (time.monotonic() - starve_since) >= float(starvation_timeout_s):
                     for nm in list(pending):
-                        pending.remove(nm)
-                        skipped_set.add(nm)
-                        st["skipped"].append(nm)
+                        _mark_pending_skipped(nm)
                     print(f"[vr-par] starvation/orphan deadlock escape after {starvation_timeout_s:.0f}s; skipped {len(st['skipped'])} blocked job(s)", file=sys.stderr, flush=True)
             else:
                 starve_since = None
@@ -1420,9 +1591,13 @@ def run_batch(
             # 7. Periodic heartbeat log
             if heartbeat_s > 0 and (time.monotonic() - last_hb_log) >= heartbeat_s:
                 hb_tick_n += 1
+                pend_task_n = sum(
+                    len(coalesce_res.groups_by_synth[nm].member_names) if nm in coalesce_res.groups_by_synth else 1
+                    for nm in pending
+                )
                 print(
                     monitor.format_fill_line(
-                        done_n=len(done_list), fail_n=len(fail_list), pending_n=len(pending),
+                        done_n=len(done_list), fail_n=len(fail_list), pending_n=pend_task_n,
                         total_vram_by_card=card_totals, hb_tick=hb_tick_n,
                     ),
                     flush=True,
@@ -1526,13 +1701,29 @@ class Scheduler:
                 check_min_gpu_spec(query_smi=True)
 
         if opts.dry_run:
-            edges = build_edges(m.jobs, attrs, plugin=self.plugin)
-            fams = {j.name: self.plugin.shape_key(j.cmd, self.plugin.profile_namespace()) for j in m.jobs}
+            orig_edges_dr = build_edges(m.jobs, attrs, plugin=self.plugin)
+            c_dr = (
+                coalesce_resident_jobs(m.jobs, edges=orig_edges_dr, log_dir=log_dir, root=self.workdir, plugin=self.plugin, write_specs=False)
+                if opts.coalesce_resident
+                else CoalesceResult(jobs=list(m.jobs), edges=orig_edges_dr, rank_edges=orig_edges_dr)
+            )
+            fams = {j.name: self.plugin.shape_key(j.cmd, self.plugin.profile_namespace()) for j in c_dr.jobs}
             pprof = perf.load(perf_path) if perf_path else perf.new_profile()
-            est = estimates_s(m.jobs, pprof, g_name, fams)
-            costs = {j.name: (0.0 if j.cpu else j.vram_gb) for j in m.jobs}
-            span, place = make_span(m.jobs, edges, est, costs, g_ids, tot_vram, attrs=attrs, max_per_card=opts.max_per_card)
-            return RunResult(done=[], fails=[], skipped=[], wall_s=0.0, rc=0, stats={"dry_run": True, "estimated_makespan_s": span, "placement": place})
+            est = estimates_s(c_dr.jobs, pprof, g_name, fams)
+            costs = {j.name: (0.0 if j.cpu else j.vram_gb) for j in c_dr.jobs}
+            dr_attrs = {j.name: j.to_attr_dict() for j in c_dr.jobs}
+            span, place = make_span(c_dr.jobs, c_dr.rank_edges, est, costs, g_ids, tot_vram, attrs=dr_attrs, max_per_card=opts.max_per_card)
+            return RunResult(
+                done=[], fails=[], skipped=[], wall_s=0.0, rc=0,
+                stats={
+                    "dry_run": True,
+                    "estimated_makespan_s": span,
+                    "placement": place,
+                    "resident_coalesced_waves": c_dr.coalesced_wave_count,
+                    "resident_coalesced_members": c_dr.coalesced_member_count,
+                    "duplicate_cli_model_groups": c_dr.duplicate_cli_groups,
+                },
+            )
 
         st: dict[str, Any] = {}
         done, fails = run_batch(
@@ -1545,7 +1736,8 @@ class Scheduler:
             task_offset=opts.task_offset, task_total=opts.task_total,
             ram_growth_alert_gb=opts.ram_growth_alert_gb, isolate_worker_tmpdir=opts.isolate_worker_tmpdir,
             max_taint_recycles=opts.max_taint_recycles, min_job_gb=opts.min_job_gb, peak_margin=opts.peak_margin,
-            max_per_card=opts.max_per_card, oom_retries=opts.oom_retries, retry_backoff_s=opts.retry_backoff_s,
+            max_per_card=opts.max_per_card, max_same_model_per_card=opts.max_same_model_per_card,
+            coalesce_resident=opts.coalesce_resident, oom_retries=opts.oom_retries, retry_backoff_s=opts.retry_backoff_s,
             admit_retry_s=opts.admit_retry_s, sample_s=opts.sample_s, heartbeat_s=opts.heartbeat_s,
             step_timeout_s=opts.step_timeout_s, eta_overrun_ratio=opts.eta_overrun_ratio,
             profile_path=prof_path, perf_path=perf_path, attrs=attrs, group_caps=opts.group_caps,
@@ -1601,6 +1793,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--reserve-gb", type=float, default=0.0)
     ap.add_argument("--ram-reserve-gb", type=float, default=0.0)
     ap.add_argument("--max-per-card", type=int, default=0)
+    ap.add_argument("--max-same-model-per-card", type=int, default=2, help="Max concurrent same-model black-box processes per card (0=unlimited)")
     ap.add_argument("--cpu-cap", type=int, default=0)
     ap.add_argument("--group-cap", action="append", default=[], help="Group cap 'name=N' (repeatable)")
     ap.add_argument("--oom-retries", type=int, default=2)
@@ -1636,6 +1829,7 @@ def main(argv: list[str] | None = None) -> int:
         log_dir=args.log_dir, timeout_s=args.timeout, step_timeout_s=args.step_timeout,
         eta_overrun_ratio=args.eta_overrun_ratio, budget_ratio=args.budget_ratio,
         reserve_gb=args.reserve_gb, ram_reserve_gb=args.ram_reserve_gb, max_per_card=args.max_per_card,
+        max_same_model_per_card=args.max_same_model_per_card,
         cpu_cap=args.cpu_cap, group_caps=_parse_group_caps(args.group_cap), oom_retries=args.oom_retries,
         disk_warn_gb=args.disk_warn_gb, disk_abort_gb=args.disk_abort_gb, total_vram_gb=args.vram_gb,
         gpu_override=gpu_ov, flash_evict_policy=args.flash_evict_policy, max_eval_bs=args.max_eval_bs,

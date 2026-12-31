@@ -10,6 +10,7 @@ from velarun.scheduler import (
     perf,
     planner,
     process_runner,
+    resident_bridge,
     retry_policy,
 )
 from velarun.scheduler.batch_control import (
@@ -74,10 +75,20 @@ from velarun.scheduler.plugin import (
     eval_rung_eff,
     load_plugin,
 )
+from velarun.scheduler.resident_bridge import (
+    CoalesceResult,
+    CoalescedGroup,
+    coalesce_resident_jobs,
+    default_hf_loader,
+    normalize_model_key,
+    resolve_job_model_key,
+)
 
 __all__ = [
     "AdaptiveTaskPlugin",
     "BatchPolicyState",
+    "CoalesceResult",
+    "CoalescedGroup",
     "DEADLINE_EXIT_CODE",
     "DefaultTaskPlugin",
     "EtaOverrunGuard",
@@ -102,8 +113,10 @@ __all__ = [
     "batch_control",
     "budget",
     "build_edges",
+    "coalesce_resident_jobs",
     "cpu_quota",
     "deadline_reserve_s",
+    "default_hf_loader",
     "dynamic_ram_reserve_gb",
     "dynamic_vram_reserve_gb",
     "effective_job_timeout_s",
@@ -121,6 +134,7 @@ __all__ = [
     "make_span",
     "manage_dyn_eval_bs",
     "monitor",
+    "normalize_model_key",
     "parse_step_hb",
     "perf",
     "pid_rss_gb",
@@ -131,6 +145,8 @@ __all__ = [
     "ranks_s",
     "raw_remaining_session_s",
     "remaining_session_s",
+    "resident_bridge",
+    "resolve_job_model_key",
     "retry_policy",
     "rollout_makespan",
     "run_batch",

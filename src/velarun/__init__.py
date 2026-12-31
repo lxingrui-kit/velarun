@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.14.12"
+__version__ = "0.15.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -168,6 +168,8 @@ from velarun.scheduler import (
     TAINTED_RECYCLE_EXIT_CODE,
     AdaptiveTaskPlugin,
     BatchPolicyState,
+    CoalesceResult,
+    CoalescedGroup,
     DefaultTaskPlugin,
     EtaOverrunGuard,
     EvalBatchController,
@@ -183,6 +185,8 @@ from velarun.scheduler import (
     ShapeKey,
     TaskPlugin,
     Variant,
+    coalesce_resident_jobs,
+    default_hf_loader,
     eval_rung_eff,
     fit_empirical_vram_slope,
     host_avail_ram_gb,
@@ -299,6 +303,8 @@ __all__ = [
     "ByteBudgetCache",
     "CkptPusher",
     "CleanConsoleHandle",
+    "CoalesceResult",
+    "CoalescedGroup",
     "CtrlCommand",
     "DEADLINE_EXIT_CODE",
     "DEFAULT_SCALE_VRAM",
@@ -414,9 +420,11 @@ __all__ = [
     "clause_holds",
     "cleanup_partial",
     "clear_warm_state",
+    "coalesce_resident_jobs",
     "cpu_count",
     "cpu_single_core_bench",
     "cpu_single_core_info",
+    "default_hf_loader",
     "default_vram",
     "detect_missing_fast_kernels",
     "detect_profile_anomalies",

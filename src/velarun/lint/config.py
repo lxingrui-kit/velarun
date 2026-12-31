@@ -186,7 +186,7 @@ _HIGH_RISK_BYPASS_RE = re.compile(
     r"prefill_batch_fn|step_hook|backend|hook|attention|attn|forbid_math_sdpa|"
     r"token_budget|radix|speculative|parity|forward_decode|logits_to_keep|"
     r"apply_chat_template|enable_thinking|past_key_values|cache_params|"
-    r"no_resume|skip_resume|model\s*\("
+    r"resident_group|no_resume|skip_resume|model\s*\("
     r")\b",
     re.IGNORECASE,
 )

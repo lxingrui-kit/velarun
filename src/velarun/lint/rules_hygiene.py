@@ -709,6 +709,49 @@ def check_hygiene_node(
                     )
                 )
 
+        # UNCOALESCED_RESIDENT_GROUP (P1): Job(..., resident_group=...) without `entry='mod:fn'`
+        # cannot be auto-coalesced by `velarun.Scheduler` into 1 process (spawns duplicate model weight processes).
+        if (
+            not is_internal
+            and not is_test
+            and cname == "Job"
+            and (ctx.uses_ecosystem or bool(ctx.imported_names & {"Job", "Manifest", "Scheduler", "velarun"}))
+        ):
+            has_res_grp = False
+            has_entry = False
+            is_cpu_job = False
+            for kw_name, _vnode, ok_c, val, _kln in eff_kws:
+                if kw_name == "resident_group":
+                    if not (ok_c and (val is None or val == "")):
+                        has_res_grp = True
+                elif kw_name == "entry":
+                    if not (ok_c and (val is None or val == "")):
+                        has_entry = True
+                elif kw_name == "cpu":
+                    if ok_c and bool(val):
+                        is_cpu_job = True
+            if (
+                has_res_grp
+                and not has_entry
+                and not is_cpu_job
+                and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE)
+                and not _has_file_pragma(lines, "UNCOALESCED_RESIDENT_GROUP")
+            ):
+                findings.append(
+                    LintFinding(
+                        path=path,
+                        lineno=ln,
+                        priority="P1",
+                        code="UNCOALESCED_RESIDENT_GROUP",
+                        message=(
+                            "`Job(..., resident_group=...)` without `entry='pkg.mod:fn'` cannot be auto-coalesced "
+                            "by `velarun.Scheduler` into a single-process resident worker (spawns duplicate model-weight "
+                            "subprocesses)! Declare `entry='pkg.mod:run_fn', payload={...}` for 1-process zero-copy "
+                            "weight sharing (or annotate `# vr-lint-allow: <reason>`)."
+                        ),
+                    )
+                )
+
         # UNBOUNDED_CPU_TENSOR_CACHE (`HybridPrefixCache(max_cpu_mb=0 or > max_cpu_cache_mb)`)
         if not is_internal and not is_test and cname == "HybridPrefixCache":
             max_mb = int(LINT_CONFIG["max_cpu_cache_mb"])

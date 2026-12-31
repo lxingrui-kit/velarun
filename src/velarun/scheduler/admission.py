@@ -10,6 +10,7 @@ from velarun.host import gpu_lock as gpu_lock_mod
 from velarun.logging import runlog
 from velarun.scheduler import perf
 from velarun.scheduler.manifest import Job, Variant
+from velarun.scheduler.resident_bridge import resolve_job_model_key
 from velarun.sys import hw as hw_mod
 
 
@@ -91,7 +92,7 @@ def build_gpu_candidates(
             "cores": 1.0,
             "host_ram_gb": j.host_ram_gb,
             "group": j.group,
-            "model_key": plugin.model_key(j.cmd) if hasattr(plugin, "model_key") else None,
+            "model_key": resolve_job_model_key(j, plugin),
             "opts": opts,
         })
     return cands

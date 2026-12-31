@@ -15,6 +15,9 @@ Supported 4th-column `;`-separated attributes:
     out=<path>                     Declared output path/dir for automatic DAG edge inference.
     done=<comma-separated paths>   Post-run verification files (must exist & be non-empty).
     group=<name>                   Resource group tag (for per-group caps / reporting / NO-GO scope).
+    resident_group=<model_id>      Model/resident group tag for 1-process zero-copy weight sharing.
+    entry=<pkg.mod:func>           Python task entrypoint for native Scheduler resident coalescing.
+    loader=<pkg.mod:func>          Optional model loader for `entry=` jobs (defaults to HF auto loader).
     mpc=<int>                      Per-card concurrency cap override for this job (0=unlimited).
     nogo_scope=run|group|job       Default scope if this job emits a dynamic NO-GO signal (rc=87).
 """
@@ -38,6 +41,8 @@ _KNOWN_ATTRS = frozenset({
     "done",
     "group",
     "resident_group",
+    "entry",
+    "loader",
     "mpc",
     "nogo_scope",
 })
@@ -107,8 +112,8 @@ class Job:
     """Normalized job entry parsed from a manifest or constructed in Python."""
 
     name: str
-    cmd: str
-    vram_gb: float
+    cmd: str = ""
+    vram_gb: float = 18.0
     wait: list[str] = field(default_factory=list)
     after: list[str] = field(default_factory=list)
     cpu: bool = False
@@ -119,6 +124,9 @@ class Job:
     done: list[str] = field(default_factory=list)
     group: str = ""
     resident_group: str = ""
+    entry: str = ""
+    payload: dict[str, Any] = field(default_factory=dict)
+    loader: str = ""
     mpc: int | None = None
     nogo_scope: str = ""
     nogo_gate: Callable[[dict[str, Any]], Any] | None = field(default=None, repr=False, compare=False)
@@ -149,6 +157,10 @@ class Job:
             d["group"] = self.group
         if self.resident_group and "resident_group" not in d:
             d["resident_group"] = self.resident_group
+        if self.entry and "entry" not in d:
+            d["entry"] = self.entry
+        if self.loader and "loader" not in d:
+            d["loader"] = self.loader
         if self.mpc is not None and "mpc" not in d:
             d["mpc"] = str(self.mpc)
         if self.nogo_scope and "nogo_scope" not in d:
@@ -177,6 +189,10 @@ class Job:
             parts.append("group=" + self.group)
         if self.resident_group:
             parts.append("resident_group=" + self.resident_group)
+        if self.entry:
+            parts.append("entry=" + self.entry)
+        if self.loader:
+            parts.append("loader=" + self.loader)
         if self.mpc is not None:
             parts.append("mpc=" + str(self.mpc))
         if self.nogo_scope:
@@ -185,7 +201,7 @@ class Job:
 
     def to_tsv_line(self) -> str:
         attr_str = self.format_attrs()
-        cols = [self.name, f"{float(self.vram_gb):g}", self.cmd]
+        cols = [self.name, f"{float(self.vram_gb):g}", self.cmd or ("-" if self.entry else "")]
         if attr_str:
             cols.append(attr_str)
         return "\t".join(cols)
@@ -201,8 +217,12 @@ class Manifest:
             self.add(job)
 
     def add(self, job: Job) -> None:
-        if not job.name or not job.cmd:
-            raise ManifestError(f"Job name and command must be non-empty: {job!r}")
+        if not job.name or (not job.cmd and not job.entry):
+            raise ManifestError(f"Job name and either cmd or entry must be non-empty: {job!r}")
+        if job.entry and ":" not in str(job.entry):
+            raise ManifestError(f"Job {job.name!r} entry must be 'module:func', got {job.entry!r}")
+        if job.loader and ":" not in str(job.loader):
+            raise ManifestError(f"Job {job.name!r} loader must be 'module:func', got {job.loader!r}")
         if job.name in self._by_name:
             raise ManifestError(f"Duplicate job name: {job.name!r}")
         if job.vram_gb < 0 or (job.vram_gb <= 0 and not job.cpu):
@@ -272,6 +292,8 @@ class Manifest:
                 out_path = ""
                 group = ""
                 resident_group = ""
+                entry_spec = ""
+                loader_spec = ""
                 mpc: int | None = None
                 nogo_scope = ""
 
@@ -339,6 +361,20 @@ class Manifest:
                         elif k == "resident_group":
                             resident_group = val_str
                             gate[k] = val_str
+                        elif k == "entry":
+                            if ":" not in val_str:
+                                raise ManifestError(
+                                    f"{path}:{ln} entry= must be 'module:func': {v[:40]!r}"
+                                )
+                            entry_spec = val_str
+                            gate[k] = val_str
+                        elif k == "loader":
+                            if ":" not in val_str:
+                                raise ManifestError(
+                                    f"{path}:{ln} loader= must be 'module:func': {v[:40]!r}"
+                                )
+                            loader_spec = val_str
+                            gate[k] = val_str
                         elif k == "nogo_scope":
                             ns = val_str.lower()
                             if ns not in ("run", "group", "job"):
@@ -364,9 +400,11 @@ class Manifest:
                                 f"{path}:{ln} column 2 must be numeric VRAM GiB: {parts[1][:40]!r}"
                             ) from exc
                     cmd = parts[2].strip()
+                    if entry_spec and cmd == "-":
+                        cmd = ""
 
-                if not name or not cmd:
-                    raise ManifestError(f"{path}:{ln} empty job name or command: {line[:80]}")
+                if not name or (not cmd and not entry_spec):
+                    raise ManifestError(f"{path}:{ln} empty job name or command/entry: {line[:80]}")
                 if vram < 0 or (vram <= 0 and not cpu_flag):
                     raise ManifestError(
                         f"{path}:{ln} vram_gb must be > 0 (or set cpu=1): {vram}"
@@ -391,6 +429,8 @@ class Manifest:
                         done=done_list,
                         group=group,
                         resident_group=resident_group,
+                        entry=entry_spec,
+                        loader=loader_spec,
                         mpc=mpc,
                         nogo_scope=nogo_scope,
                         attrs=gate,
