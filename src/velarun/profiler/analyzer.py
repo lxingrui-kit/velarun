@@ -19,6 +19,7 @@ ANOMALY_THRESHOLDS: dict[str, float] = {
     "cuda_host_sync_min_s": 20.0,
     "cuda_sync_healthy_coalesced_gpu_util_pct": 55.0,
     "cuda_sync_healthy_general_gpu_util_pct": 75.0,
+    "python_overhead_healthy_gpu_util_pct": 55.0,
     "python_cpu_pct": 35.0,
     "python_cpu_min_s": 45.0,
     "io_wait_pct": 30.0,
@@ -54,6 +55,9 @@ _STARTUP_LOAD_MARKERS: tuple[str, ...] = (
 _COALESCED_SYNC_MARKERS: tuple[str, ...] = (
     "_flush_step_tokens",
     "_drain_async_token_flush",
+    "_stage_async_token_flush",
+    "stage_async",
+    "async_flush.py",
     "batch_flush",
     "wait_stream",
     "drain_async",
@@ -101,6 +105,15 @@ def _is_healthy_gpu_async_wait(gpu_util_pct: float | None, culprit: str) -> bool
     if _is_coalesced_sync_boundary(culprit):
         return float(gpu_util_pct) >= ANOMALY_THRESHOLDS["cuda_sync_healthy_coalesced_gpu_util_pct"]
     return float(gpu_util_pct) >= ANOMALY_THRESHOLDS["cuda_sync_healthy_general_gpu_util_pct"]
+
+
+def _is_healthy_gpu_for_python_overhead(gpu_util_pct: float | None, culprit: str) -> bool:
+    """Return True when GPU util shows the GPU is actively fed and Python frames are overlapped, not starving it."""
+    if gpu_util_pct is None:
+        return False
+    if _is_coalesced_sync_boundary(culprit):
+        return float(gpu_util_pct) >= ANOMALY_THRESHOLDS["cuda_sync_healthy_coalesced_gpu_util_pct"]
+    return float(gpu_util_pct) >= ANOMALY_THRESHOLDS["python_overhead_healthy_gpu_util_pct"]
 
 
 def detect_gpu_underutilized_anomaly(
@@ -209,9 +222,15 @@ def detect_profile_anomalies(
             self_pct >= ANOMALY_THRESHOLDS["dominant_hotspot_pct"]
             and est_s >= max(ANOMALY_THRESHOLDS["dominant_hotspot_min_s"], min_elapsed_s)
         ):
+            saturated_coalesced = (
+                is_gpu
+                and gpu_util_mean is not None
+                and float(gpu_util_mean) >= ANOMALY_THRESHOLDS["saturated_gpu_util_pct"]
+                and _is_coalesced_sync_boundary(hot_line)
+            )
             anomalies.append({
                 "kind": "DOMINANT_HOTSPOT",
-                "severity": "WARN",
+                "severity": "INFO" if saturated_coalesced else "WARN",
                 "target": hot_line,
                 "pct": round(self_pct, 1),
                 "est_s": round(est_s, 1),
@@ -286,14 +305,30 @@ def detect_profile_anomalies(
             cpu_non_torch >= ANOMALY_THRESHOLDS["python_cpu_pct"]
             and cpu_est_s >= max(ANOMALY_THRESHOLDS["python_cpu_min_s"], min_elapsed_s)
         ):
-            culprit = _short_func_label(top_funcs[0]["hot_line"]) if top_funcs else "unknown"
+            py_cand = next(
+                (f for f in top_funcs if str(f.get("via") or "pure_python") in ("pure_python", "numpy_cpu", "cpu_ser")),
+                top_funcs[0] if top_funcs else None,
+            )
+            culprit = (
+                _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "unknown"))
+                if py_cand
+                else "unknown"
+            )
+            healthy_py_gpu = _is_healthy_gpu_for_python_overhead(gpu_util_mean, culprit)
             anomalies.append({
                 "kind": "PYTHON_CPU_BOTTLENECK",
-                "severity": "WARN",
+                "severity": "INFO" if healthy_py_gpu else "WARN",
                 "target": culprit,
                 "pct": round(cpu_non_torch, 1),
                 "est_s": round(cpu_est_s, 1),
-                "summary": f"GPU job spent {cpu_non_torch:.0f}% in Python/NumPy/serialization (~{cpu_est_s / 60.0:.1f}m, hot: {culprit})",
+                "summary": (
+                    (
+                        f"Overlapped Python/CPU work ({cpu_non_torch:.0f}%, ~{cpu_est_s / 60.0:.1f}m, hot: {culprit}) "
+                        f"while GPU is healthy (gpu_util={gpu_util_mean:.0f}%)"
+                    )
+                    if healthy_py_gpu and gpu_util_mean is not None
+                    else f"GPU job spent {cpu_non_torch:.0f}% in Python/NumPy/serialization (~{cpu_est_s / 60.0:.1f}m, hot: {culprit})"
+                ),
             })
 
         io_pct = float(buckets_pct.get("io_wait", 0.0))

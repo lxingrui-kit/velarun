@@ -56,6 +56,9 @@ class ResourceWatchdog:
         ram_warn_gb: float = 5.0,
         ram_recycle_gb: float = 2.5,
         ram_growth_alert_gb: float = 12.0,
+        ram_growth_streak_needed: int = 3,
+        ram_growth_step_gb: float = 0.5,
+        ram_growth_min_interval_s: float = 10.0,
         ram_streak_needed: int = 2,
         ram_min_interval_s: float = 0.25,
         disk_warn_gb: float = 4.0,
@@ -65,6 +68,9 @@ class ResourceWatchdog:
         self.ram_warn_gb = max(0.0, float(ram_warn_gb))
         self.ram_recycle_gb = max(0.0, float(ram_recycle_gb))
         self.ram_growth_alert_gb = max(0.0, float(ram_growth_alert_gb))
+        self.ram_growth_streak_needed = max(1, int(ram_growth_streak_needed))
+        self.ram_growth_step_gb = max(0.0, float(ram_growth_step_gb))
+        self.ram_growth_min_interval_s = max(0.0, float(ram_growth_min_interval_s))
         self.ram_streak_needed = max(1, int(ram_streak_needed))
         self.ram_min_interval_s = max(0.0, float(ram_min_interval_s))
         self.disk_warn_gb = max(0.0, float(disk_warn_gb))
@@ -73,6 +79,8 @@ class ResourceWatchdog:
 
         self._ram_warned_jobs: set[str] = set()
         self._ram_growth_alerted_jobs: set[str] = set()
+        # Per-worker monotonic growth tracker: name -> (peak_rss_gb, last_step_ts, climb_steps)
+        self._ram_growth_state: dict[str, tuple[float, float, int]] = {}
         self._low_ram_streak: int = 0
         self._last_low_ram_ts: float = 0.0
         self._disk_warned: bool = False
@@ -81,6 +89,7 @@ class ResourceWatchdog:
         """Clear per-worker alert latches when a worker exits."""
         self._ram_warned_jobs.discard(name)
         self._ram_growth_alerted_jobs.discard(name)
+        self._ram_growth_state.pop(name, None)
 
     def reset_ram_streak(self) -> None:
         self._low_ram_streak = 0
@@ -120,19 +129,42 @@ class ResourceWatchdog:
         if not workers:
             return res
 
-        # 1. Per-worker monotonic RSS growth alerts
+        t_now = time.monotonic() if now is None else float(now)
+
+        # 1. Per-worker monotonic RSS growth alerts (filters one-time cold-load / model-swap plateaus)
         if self.ram_growth_alert_gb > 0.0:
+            pressure_floor = max(self.ram_warn_gb * 2.0, self.ram_recycle_gb * 2.0)
+            under_ram_pressure = (
+                avail_ram_gb is not None and pressure_floor > 0.0 and float(avail_ram_gb) < pressure_floor
+            )
             for w in workers:
-                if (
-                    w.baseline_rss_gb is not None
-                    and (float(w.rss_gb) - float(w.baseline_rss_gb)) >= self.ram_growth_alert_gb
-                    and w.name not in self._ram_growth_alerted_jobs
+                if w.baseline_rss_gb is None or w.name in self._ram_growth_alerted_jobs:
+                    continue
+                rss = float(w.rss_gb)
+                base = float(w.baseline_rss_gb)
+                delta = rss - base
+                prev = self._ram_growth_state.get(w.name)
+                if prev is None:
+                    init_steps = 1 if delta >= max(self.ram_growth_step_gb, 0.5) else 0
+                    self._ram_growth_state[w.name] = (max(base, rss), t_now, init_steps)
+                    steps = init_steps
+                else:
+                    peak_rss, last_ts, steps = prev
+                    if rss >= (peak_rss + self.ram_growth_step_gb):
+                        if steps == 0 or (t_now - last_ts) >= self.ram_growth_min_interval_s:
+                            steps += 1
+                            self._ram_growth_state[w.name] = (rss, t_now, steps)
+                        else:
+                            # Same multi-second load burst: raise watermark without inflating step count
+                            self._ram_growth_state[w.name] = (rss, last_ts, steps)
+
+                if delta >= self.ram_growth_alert_gb and (
+                    under_ram_pressure or steps >= self.ram_growth_streak_needed
                 ):
                     self._ram_growth_alerted_jobs.add(w.name)
-                    delta = float(w.rss_gb) - float(w.baseline_rss_gb)
                     msg = (
-                        f"[ALERT][HOST_RAM_GROWTH] job={w.name} rss={w.rss_gb:.2f}GiB "
-                        f"(+{delta:.2f}GiB above baseline {float(w.baseline_rss_gb):.2f}GiB)!"
+                        f"[ALERT][HOST_RAM_GROWTH] job={w.name} rss={rss:.2f}GiB "
+                        f"(+{delta:.2f}GiB above baseline {base:.2f}GiB, monotonic_steps={steps})!"
                     )
                     res.growth_alerts.append((w.name, msg))
 
@@ -155,7 +187,6 @@ class ResourceWatchdog:
 
         # 3. Critical Host-RAM recycle tier (consecutive streak -> pick highest-RSS eligible victim)
         if self.ram_recycle_gb > 0.0 and avail < self.ram_recycle_gb:
-            t_now = time.monotonic() if now is None else float(now)
             if self._low_ram_streak == 0 or (t_now - self._last_low_ram_ts) >= self.ram_min_interval_s:
                 self._low_ram_streak += 1
                 self._last_low_ram_ts = t_now

@@ -22,6 +22,7 @@ from velarun.profiler.analyzer import (
     ANOMALY_THRESHOLDS,
     _is_coalesced_sync_boundary,
     _is_healthy_gpu_async_wait,
+    _is_healthy_gpu_for_python_overhead,
     _looks_startup_load,
     _short_func_label,
     detect_gpu_underutilized_anomaly,

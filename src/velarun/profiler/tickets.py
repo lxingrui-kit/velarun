@@ -14,7 +14,9 @@ from velarun._primitives import (
 )
 from velarun.profiler.analyzer import (
     ANOMALY_THRESHOLDS,
+    _is_coalesced_sync_boundary,
     _is_healthy_gpu_async_wait,
+    _is_healthy_gpu_for_python_overhead,
     _short_func_label,
     detect_gpu_underutilized_anomaly,
     parse_step_hb_phases,
@@ -201,7 +203,17 @@ def build_perf_tickets(
             if sev == "INFO":
                 continue
             kind = str(an.get("kind") or "ANOMALY")
-            if kind == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(gpu_mean_j, str(an.get("target") or "")):
+            an_target = str(an.get("target") or "")
+            if kind == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(gpu_mean_j, an_target):
+                continue
+            if kind == "PYTHON_CPU_BOTTLENECK" and _is_healthy_gpu_for_python_overhead(gpu_mean_j, an_target):
+                continue
+            if (
+                kind == "DOMINANT_HOTSPOT"
+                and gpu_mean_j is not None
+                and gpu_mean_j >= ANOMALY_THRESHOLDS["saturated_gpu_util_pct"]
+                and _is_coalesced_sync_boundary(an_target)
+            ):
                 continue
             if dedup_anomalies and kind in existing_codes:
                 continue
@@ -430,8 +442,16 @@ def summarize_run_profiles(
 
             if gpu_u:
                 for an in anomalies:
-                    if an.get("kind") == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(
-                        gpu_mean, str(an.get("target") or "")
+                    an_kind = an.get("kind")
+                    an_target = str(an.get("target") or "")
+                    if an_kind == "CUDA_HOST_SYNC" and _is_healthy_gpu_async_wait(gpu_mean, an_target):
+                        an["severity"] = "INFO"
+                    elif an_kind == "PYTHON_CPU_BOTTLENECK" and _is_healthy_gpu_for_python_overhead(gpu_mean, an_target):
+                        an["severity"] = "INFO"
+                    elif (
+                        an_kind == "DOMINANT_HOTSPOT"
+                        and gpu_mean >= ANOMALY_THRESHOLDS["saturated_gpu_util_pct"]
+                        and _is_coalesced_sync_boundary(an_target)
                     ):
                         an["severity"] = "INFO"
 

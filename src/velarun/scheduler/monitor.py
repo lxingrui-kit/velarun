@@ -343,16 +343,24 @@ class Monitor:
                     continue
                 rec["live_rss_gb"] = round(float(rss_v), 3)
                 rec["peak_rss_gb"] = round(max(float(rec.get("peak_rss_gb") or 0.0), float(rss_v)), 3)
-                # Latch baseline RSS ONLY after a GPU worker has loaded model weights onto GPU
-                # (live_peak_gb >= 1.5) or entered active graph execution (`graph_mode`), never during
-                # cold `import torch/transformers/PIL` when RSS is already ~1.1 GiB before `from_pretrained`!
+                # Latch baseline RSS ONLY after a GPU worker has finished loading model weights
+                # (live_peak_gb >= max(1.5, 0.70 * vram_est)) or entered active execution
+                # (`graph_mode` or item/token progress), never mid-`from_pretrained` on shard #1!
                 started_m = float(rec.get("started") or 0.0)
                 gpu_slot = rec.get("gpu")
                 is_gpu_job = isinstance(gpu_slot, int) and gpu_slot >= 0
                 if is_gpu_job:
+                    vram_est = float(rec.get("vram_est") or 0.0)
+                    vram_ready_floor = max(1.5, 0.70 * vram_est) if vram_est > 0.0 else 1.5
+                    has_progress = (
+                        int(rec.get("done") or 0) > 0
+                        or int(rec.get("sub_done") or 0) > 0
+                        or int(rec.get("gen_tokens") or 0) > 0
+                    )
                     past_boot = (
-                        float(rec.get("live_peak_gb") or 0.0) >= 1.5
+                        float(rec.get("live_peak_gb") or 0.0) >= vram_ready_floor
                         or bool(rec.get("graph_mode"))
+                        or has_progress
                     )
                 else:
                     past_boot = float(rss_v) >= 0.5

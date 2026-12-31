@@ -15,6 +15,7 @@ from typing import Any
 from velarun._primitives import atomic_write_json as _atomic_write_json
 from velarun.profiler.analyzer import (
     _is_healthy_gpu_async_wait,
+    _is_healthy_gpu_for_python_overhead,
     _looks_startup_load,
     _short_func_label,
     detect_profile_anomalies,
@@ -884,8 +885,6 @@ class AutoProfSampler:
         if py_pct < thresh_pct:
             return None
 
-        if eff_gpu_util is not None and eff_gpu_util >= 75.0:
-            return None
         if self._py_overhead_alert_ts > 0.0 and (now - self._py_overhead_alert_ts) < self._py_overhead_alert_cooldown_s:
             return None
 
@@ -906,6 +905,8 @@ class AutoProfSampler:
                 return None
             culprit = _short_func_label(str(py_cand.get("hot_line") or py_cand.get("func") or "?"))
         if _looks_startup_load(culprit):
+            return None
+        if _is_healthy_gpu_for_python_overhead(eff_gpu_util, culprit):
             return None
 
         self._py_overhead_alert_ts = now
