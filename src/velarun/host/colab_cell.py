@@ -264,7 +264,11 @@ def discover_reachable_project_files(
     while worklist:
         cur = worklist.popleft()
         try:
-            tree = ast.parse(cur.read_text(encoding="utf-8", errors="ignore"))
+            import warnings as _warn
+
+            with _warn.catch_warnings():
+                _warn.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(cur.read_text(encoding="utf-8", errors="ignore"))
         except (OSError, SyntaxError):
             continue
 
@@ -386,7 +390,11 @@ def discover_required_imports(
 
     for fp in py_files:
         try:
-            tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
+            import warnings as _warn
+
+            with _warn.catch_warnings():
+                _warn.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(fp.read_text(encoding="utf-8", errors="ignore"))
         except (OSError, SyntaxError):
             continue
         sib_mods = {p.stem for p in fp.parent.glob("*.py") if p.stem != "__init__"}
@@ -570,7 +578,8 @@ def _fetch_bundle(proj: str, bname: str, dst: Path) -> None:
             shutil.rmtree(_stale, ignore_errors=True)
     with tarfile.open(dst, "r:gz") as tf:
         _safe_extract(tf, WORK_ROOT)
-    print(f"[Drive] Downloaded & extracted {{bname}} ({{dst.stat().st_size/1024:.1f}} KiB)", flush=True)
+    if os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes"):
+        print(f"[Drive] Downloaded & extracted {{bname}} ({{dst.stat().st_size/1024:.1f}} KiB)", flush=True)
 
 _fetch_bundle({proj!r}, {bundle_name!r}, WORK_ROOT / {bundle_name!r})
 _vr_src = str(WORK_ROOT / "velarun" / "src")

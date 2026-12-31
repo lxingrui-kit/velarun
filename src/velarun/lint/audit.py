@@ -93,7 +93,11 @@ def scan_bypass_audit_source(source: str, *, path: str = "<string>") -> list[Byp
         return entries
 
     try:
-        tree = ast.parse(source, filename=path)
+        import warnings as _warn
+
+        with _warn.catch_warnings():
+            _warn.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=path)
     except SyntaxError:
         return entries
 

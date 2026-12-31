@@ -37,7 +37,11 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
 
     findings: list[LintFinding] = []
     try:
-        tree = ast.parse(source, filename=path)
+        import warnings as _warn
+
+        with _warn.catch_warnings():
+            _warn.simplefilter("ignore", SyntaxWarning)
+            tree = ast.parse(source, filename=path)
     except SyntaxError as exc:
         findings.append(
             LintFinding(path=path, lineno=exc.lineno or 1, priority="P0", code="SYNTAX_ERROR", message=str(exc))

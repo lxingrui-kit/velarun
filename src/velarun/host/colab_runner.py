@@ -68,6 +68,37 @@ def _unassign_colab_runtime(reason: str) -> None:
         print(f"[Colab] unassign skipped: {exc}", flush=True)
 
 
+def _runtime_versions_tag(work_root: Path | None = None) -> str:
+    """Return compact `vr=<velarun> cel=<celeris>` version badge (bundle-aware, zero network)."""
+    vr_ver = "unknown"
+    try:
+        from velarun import __version__ as _vr_v
+
+        vr_ver = str(_vr_v)
+    except Exception:
+        pass
+    cel_ver = ""
+    if work_root is not None:
+        cel_init = work_root / "celeris" / "src" / "celeris" / "__init__.py"
+        if cel_init.is_file():
+            try:
+                for ln in cel_init.read_text(encoding="utf-8", errors="ignore").splitlines()[:40]:
+                    s = ln.strip()
+                    if s.startswith("__version__") and "=" in s:
+                        cel_ver = s.split("=", 1)[1].strip().strip("\"'")
+                        break
+            except Exception:
+                pass
+    if not cel_ver:
+        try:
+            import celeris as _cel  # type: ignore[import-not-found]
+
+            cel_ver = str(getattr(_cel, "__version__", "") or "")
+        except Exception:
+            cel_ver = ""
+    return f"vr={vr_ver} cel={cel_ver}" if cel_ver else f"vr={vr_ver}"
+
+
 def _emit_dark_cockpit_boot_digest(
     *,
     proj: str,
@@ -77,9 +108,12 @@ def _emit_dark_cockpit_boot_digest(
     triton_cache_meta: Mapping[str, Any] | None,
     accel_stats: Mapping[str, str],
     hf_status: str,
-) -> None:
-    """Emit deterministic 2-line `[Boot]` + `[Sync]` digest replacing 10+ interleaved prints."""
-    gpu_nm = str(gpu_info_hint.get("name") or "GPU")
+    suites: str = "",
+    work_root: Path | None = None,
+    verbose: bool = False,
+) -> str:
+    """Emit strict Dark Cockpit 1-line `[Boot]` digest with versions; return `[Sync]` detail for `run.log`."""
+    gpu_nm = str(gpu_info_hint.get("name") or "GPU").removeprefix("NVIDIA ").strip() or "GPU"
     tot_g = float(gpu_info_hint.get("total_vram_gb") or 0.0)
     used_g = float(gpu_info_hint.get("used_vram_gb") or 0.0)
     if tot_g > 0.0:
@@ -87,13 +121,25 @@ def _emit_dark_cockpit_boot_digest(
         gpu_desc = (
             f"{gpu_nm} ({used_g:.1f}/{tot_g:.1f}G used)"
             if used_g >= 0.2
-            else f"{gpu_nm} ({free_g:.1f}G free)"
+            else f"{gpu_nm} ({free_g:.1f}G)"
         )
     else:
         gpu_desc = gpu_nm
     run_mode_s = "resumed" if resume_stats.get("reused", True) else "fresh"
-    hf_warn = " | HF_TOKEN=missing" if hf_status == "missing" else ""
-    _cprint(f"[Boot] {proj} | {gpu_desc} | RUN_ID={run_id} ({run_mode_s}){hf_warn}")
+    ver_tag = _runtime_versions_tag(work_root)
+    proj_tag = f"{proj}({suites})" if suites else proj
+    warns: list[str] = []
+    if hf_status == "missing":
+        warns.append("HF_TOKEN=missing")
+    if accel_stats:
+        ok_acc = [k for k, v in accel_stats.items() if v == "ok"]
+        if not ok_acc:
+            warns.append("Accel WARN (none active)")
+        acc_s = f"Accel OK ({', '.join(ok_acc)})" if ok_acc else "Accel WARN (none active)"
+    else:
+        acc_s = "Accel checked"
+    warn_s = (" | " + " | ".join(warns)) if warns else ""
+    _cprint(f"[Boot] {proj_tag} | {ver_tag} | {gpu_desc} | {run_id} ({run_mode_s}){warn_s}")
 
     res_n = int(resume_stats.get("restored_files") or 0)
     res_b = int(resume_stats.get("restored_bytes") or 0)
@@ -120,12 +166,10 @@ def _emit_dark_cockpit_boot_digest(
     else:
         tc_s = "TritonCache off"
 
-    if accel_stats:
-        ok_acc = [k for k, v in accel_stats.items() if v == "ok"]
-        acc_s = f"Accel OK ({', '.join(ok_acc)})" if ok_acc else "Accel WARN (none active)"
-    else:
-        acc_s = "Accel checked"
-    _cprint(f"[Sync] {res_s} | {tc_s} | {acc_s}")
+    sync_line = f"[Sync] {res_s} | {tc_s} | {acc_s}"
+    if verbose:
+        _cprint(sync_line)
+    return sync_line
 
 
 def run_colab_launcher(
@@ -270,16 +314,18 @@ def run_colab_launcher(
             )
             st_timer.record("triton_cache_restore", time.perf_counter() - t_p)
 
-        if quiet_boot:
-            _emit_dark_cockpit_boot_digest(
-                proj=proj,
-                run_id=run_id,
-                gpu_info_hint=gpu_info_hint,
-                resume_stats=resume_stats,
-                triton_cache_meta=triton_cache_meta,
-                accel_stats=accel_stats,
-                hf_status=hf_status,
-            )
+        sync_detail_msg = _emit_dark_cockpit_boot_digest(
+            proj=proj,
+            run_id=run_id,
+            gpu_info_hint=gpu_info_hint,
+            resume_stats=resume_stats,
+            triton_cache_meta=triton_cache_meta,
+            accel_stats=accel_stats,
+            hf_status=hf_status,
+            suites=str(suites),
+            work_root=wroot,
+            verbose=verbose_st,
+        )
 
         if early_prefetch_model:
             importlib.invalidate_caches()
@@ -369,14 +415,9 @@ def run_colab_launcher(
         str(suites),
         *[str(x) for x in extra_cli_args],
     ]
+    launch_cmd_str = "[Launch] " + " ".join(cmd)
     if verbose_st:
-        print(wrap_console_line("[Launch] " + " ".join(cmd)), flush=True)
-    else:
-        extra_s = (" " + " ".join(str(x) for x in extra_cli_args)) if extra_cli_args else ""
-        print(
-            wrap_console_line(f"[Launch] {entry_path.name} --model {model_id} --suites {suites}{extra_s}"),
-            flush=True,
-        )
+        print(wrap_console_line(launch_cmd_str), flush=True)
 
     user_stopped = False
     rc = -1
@@ -384,6 +425,8 @@ def run_colab_launcher(
     try:
         with open(log_path, "a", encoding="utf-8") as logf:
             logf.write(f"\n===== RUN {run_id} START {datetime.now(timezone.utc).isoformat()} =====\n")
+            logf.write(sync_detail_msg + "\n")
+            logf.write(launch_cmd_str + "\n")
             logf.write(pre_launch_msg + "\n")
             logf.flush()
             spawn_t0 = time.perf_counter()
@@ -446,7 +489,8 @@ def run_colab_launcher(
             pf_cancel.set()
             pf_thr.join(timeout=5.0)
         syncer.stop_and_flush()
-        print(f"[Drive] Final sync complete -> gdrive:{proj}/runs/{run_id}", flush=True)
+        if verbose_st:
+            print(f"[Drive] Final sync complete -> gdrive:{proj}/runs/{run_id}", flush=True)
         if triton_cache_meta is not None and not user_stopped:
             _save_triton_cache(drive, proj, wroot, triton_cache_meta)
         if auto_unassign and not user_stopped:

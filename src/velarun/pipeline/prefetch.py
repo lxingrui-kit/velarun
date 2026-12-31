@@ -418,7 +418,10 @@ class AsyncAssetPool:
                     already_cached = cached_snapshot(spec.model_id) is not None
                 except Exception:
                     already_cached = False
-            if not already_cached and self._model_resolver is None:
+            if not already_cached and self._model_resolver is None and (
+                os.environ.get("VR_VERBOSE_PREFETCH", "").strip().lower() in ("1", "true", "yes")
+                or os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+            ):
                 try:
                     from velarun.logging import runlog as _rl
 
@@ -518,12 +521,16 @@ class AsyncAssetPool:
                     self._wake_deferred_locked()
                     self._schedule_prefetches_locked()
                     self._cv.notify_all()
-            try:
-                from velarun.logging import runlog as _rl
+            if (
+                os.environ.get("VR_VERBOSE_PREFETCH", "").strip().lower() in ("1", "true", "yes")
+                or os.environ.get("VR_VERBOSE_STARTUP", "").strip().lower() in ("1", "true", "yes")
+            ):
+                try:
+                    from velarun.logging import runlog as _rl
 
-                _rl.atomic_print(_rl.ok(f"[prefetch] {spec.kind} {key} ready ({dt:.1f}s)"))
-            except Exception:
-                pass
+                    _rl.atomic_print(_rl.ok(f"[prefetch] {spec.kind} {key} ready ({dt:.1f}s)"))
+                except Exception:
+                    pass
             return val
         except Exception as exc:
             dt = max(0.0, time.monotonic() - t0)

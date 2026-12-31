@@ -1026,6 +1026,11 @@ def preflight_check_imports(
         if verbose is None
         else bool(verbose)
     )
+    if not is_verbose:
+        # Strict Dark Cockpit: all imports verified -> stay completely silent on healthy path.
+        # Runtime bypasses still surface via `[celeris][BYPASS]` when a running job actually disables safeguards.
+        return req_sorted
+
     audit_entries: list[Any] = []
     audit_ok = False
     try:
@@ -1036,40 +1041,15 @@ def preflight_check_imports(
     except Exception:
         audit_ok = False
 
-    if is_verbose:
-        _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
-        if audit_ok:
-            for _aline in format_bypass_audit_lines(
-                audit_entries,
-                root=proj_root,
-                max_items=20,
-                prefix="[BypassAudit]",
-                project_name=proj_root.name,
-                show_low_risk=True,
-            ):
-                _cprint(_aline)
-        return req_sorted
-
-    high_bp = [e for e in audit_entries if getattr(e, "risk", "high") != "low"]
-    low_bp = [e for e in audit_entries if getattr(e, "risk", "high") == "low"]
-    if not audit_ok:
-        _cprint(f"[Preflight OK] {len(req_sorted)} imports verified under {proj_root.name}")
-    elif not audit_entries:
-        _cprint(f"[Preflight OK] {len(req_sorted)} imports | 0 bypasses / overrides in {proj_root.name}")
-    elif not high_bp:
-        _cprint(
-            f"[Preflight OK] {len(req_sorted)} imports | "
-            f"0 GPU/engine overrides in {proj_root.name} ({len(low_bp)} low-risk cpu/io pragmas folded)"
-        )
-    else:
-        _cprint(f"[Preflight OK] {len(req_sorted)} imports")
+    _cprint(f"[Preflight OK] Verified {len(req_sorted)} required imports under {proj_root.name}: {req_sorted}")
+    if audit_ok:
         for _aline in format_bypass_audit_lines(
             audit_entries,
             root=proj_root,
             max_items=20,
             prefix="[BypassAudit]",
             project_name=proj_root.name,
-            show_low_risk=False,
+            show_low_risk=True,
         ):
             _cprint(_aline)
     return req_sorted
