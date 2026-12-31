@@ -1372,7 +1372,6 @@ def run_batch(
                             nm, j_obj, j_cost, dev,
                             budget_by_card=budget_by_card, card_totals=card_totals, total_vram_gb=total_vram_gb,
                             max_per_card=max_per_card, inflight=inflight, admit_by_dev=admit_by_dev,
-                            pending=pending, by_name=by_name, edges=edges, done_set=done_set,
                         )
                         pending.remove(nm)
                         _submit_job(j_obj, dev, opt["variant"], j_cost, vram_budget_gb=proc_vram_budget)

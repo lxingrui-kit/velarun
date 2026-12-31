@@ -109,14 +109,15 @@ def compute_per_process_vram_budget(
     max_per_card: int,
     inflight: dict[Any, dict[str, Any]],
     admit_by_dev: dict[int, list[tuple[str, float]]],
-    pending: list[str],
-    by_name: dict[str, Job],
-    edges: dict[str, set[str]],
-    done_set: set[str],
 ) -> float | None:
-    """Split per-process `VR_VRAM_BUDGET_GB` across co-scheduled or staggered shareable lanes on `dev`."""
+    """Split per-process `VR_VRAM_BUDGET_GB` strictly across peers ACTUALLY co-scheduled on `dev`.
+
+    Single Source of Truth: only counts `inflight_on_dev` + `admit_by_dev[dev]` (already verified
+    against `ram_rem`, `free_rem`, `acct_rem`, `cpu_rem`, `group_rem`, `card_cap`, and `exclusive`
+    by `plan_admit()`). Never speculatively penalizes a solo job for pending jobs that cannot fit!
+    """
     eff_mpc = int(max_per_card) if int(max_per_card) > 0 else 16
-    if job.cpu or job.exclusive or eff_mpc <= 1:
+    if job.cpu or job.exclusive or eff_mpc <= 1 or (int(job.mpc or 0) == 1):
         return None
     card_bgt = float(budget_by_card.get(dev, card_totals.get(dev, float(total_vram_gb))))
     inflight_on_dev = [
@@ -128,24 +129,7 @@ def compute_per_process_vram_budget(
     planned_on_dev = [
         (n_d, c_d) for (n_d, c_d) in admit_by_dev.get(dev, ()) if n_d != job_name and n_d not in inflight_names
     ]
-    known = {job_name} | inflight_names | {x[0] for x in planned_on_dev}
-    extra_peers: list[tuple[str, float]] = []
-    rem_bgt = card_bgt - cost_gb - sum(c for _, c in inflight_on_dev) - sum(c for _, c in planned_on_dev)
-    cur_lanes = 1 + len(inflight_on_dev) + len(planned_on_dev)
-    for p_nm in pending:
-        if cur_lanes >= eff_mpc:
-            break
-        if p_nm in known:
-            continue
-        pj = by_name[p_nm]
-        if pj.cpu or pj.exclusive or not edges.get(p_nm, set()).issubset(done_set):
-            continue
-        p_c = float(pj.vram_gb)
-        if p_c <= rem_bgt:
-            extra_peers.append((p_nm, p_c))
-            rem_bgt -= p_c
-            cur_lanes += 1
-    all_peers = inflight_on_dev + planned_on_dev + extra_peers
+    all_peers = inflight_on_dev + planned_on_dev
     if not all_peers:
         return None
     sum_other = sum(c for _, c in all_peers)
