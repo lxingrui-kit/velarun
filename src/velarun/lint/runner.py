@@ -15,6 +15,7 @@ from velarun.lint.ast_utils import (
     _collect_scope_len_vars,
     _func_param_names,
     _is_test_path,
+    _iter_scope_stmts,
     build_lint_context,
 )
 from velarun.lint.audit import format_bypass_audit_lines, scan_bypass_audit
@@ -49,7 +50,8 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
         return findings
 
     ctx = build_lint_context(source, tree, path=path)
-    cpu_returning_fns, fn_cpu_params = _analyze_module_cpu_provenance(tree)
+    need_cpu_prov = ctx.has_cusolver_attr and (not ctx.is_internal) and (not ctx.is_test)
+    cpu_returning_fns, fn_cpu_params = _analyze_module_cpu_provenance(tree) if need_cpu_prov else ({}, {})
 
     def _visit_node(
         node: ast.AST,
@@ -114,13 +116,20 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                 )
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             pnames = _func_param_names(node)
+            fn_stmts = list(_iter_scope_stmts(node.body))
             child_env = _collect_scope_consts(node.body, env)
-            child_celeris = _collect_scope_celeris_vars(node.body, scope_celeris_vars, pnames)
-            child_len = _collect_scope_len_vars(node.body, scope_len_vars, pnames)
-            seeded_cpu = (set(scope_cpu_vars) - set(pnames)) | fn_cpu_params.get(node.name, set())
-            child_cpu = _collect_scope_cpu_vars(node.body, seeded_cpu, cpu_returning_fns, ())
+            child_celeris = _collect_scope_celeris_vars(node.body, scope_celeris_vars, pnames, scope_stmts=fn_stmts)
+            child_len = _collect_scope_len_vars(node.body, scope_len_vars, pnames, scope_stmts=fn_stmts)
+            if need_cpu_prov:
+                seeded_cpu = (set(scope_cpu_vars) - set(pnames)) | fn_cpu_params.get(node.name, set())
+                child_cpu = _collect_scope_cpu_vars(node.body, seeded_cpu, cpu_returning_fns, (), scope_stmts=fn_stmts)
+            else:
+                child_cpu = scope_cpu_vars
             if not ctx.is_internal and not ctx.is_test:
-                check_unclosed_celeris_in_scope(node.body, lines=ctx.lines, path=ctx.path, findings=findings)
+                if ctx.has_celeris_ctor:
+                    check_unclosed_celeris_in_scope(
+                        node.body, lines=ctx.lines, path=ctx.path, findings=findings, scope_stmts=fn_stmts
+                    )
                 if not _skip_zt_check:
                     check_zero_trust_anti_bugs_in_scope(
                         node.body,
@@ -128,6 +137,7 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                         lines=ctx.lines,
                         path=ctx.path,
                         findings=findings,
+                        scope_stmts=fn_stmts,
                     )
             for child in ast.iter_child_nodes(node):
                 _visit_node(child, child_env, child_celeris, child_len, child_cpu, in_loop=False, loop_ln=0, loop_depth=0)
@@ -157,18 +167,23 @@ def lint_source(source: str, *, path: str = "<string>") -> list[LintFinding]:
                     loop_depth=loop_depth,
                 )
 
+    mod_stmts = list(_iter_scope_stmts(tree.body))
     mod_env = _collect_scope_consts(tree.body)
-    mod_celeris = _collect_scope_celeris_vars(tree.body)
-    mod_len = _collect_scope_len_vars(tree.body)
-    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns)
+    mod_celeris = _collect_scope_celeris_vars(tree.body, scope_stmts=mod_stmts)
+    mod_len = _collect_scope_len_vars(tree.body, scope_stmts=mod_stmts)
+    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns, scope_stmts=mod_stmts) if need_cpu_prov else set()
     if not ctx.is_internal and not ctx.is_test:
-        check_unclosed_celeris_in_scope(tree.body, lines=ctx.lines, path=ctx.path, findings=findings)
+        if ctx.has_celeris_ctor:
+            check_unclosed_celeris_in_scope(
+                tree.body, lines=ctx.lines, path=ctx.path, findings=findings, scope_stmts=mod_stmts
+            )
         check_zero_trust_anti_bugs_in_scope(
             tree.body,
             imported_names=ctx.imported_names,
             lines=ctx.lines,
             path=ctx.path,
             findings=findings,
+            scope_stmts=mod_stmts,
         )
     for stmt in tree.body:
         _visit_node(stmt, mod_env, mod_celeris, mod_len, mod_cpu, in_loop=False, loop_ln=0)

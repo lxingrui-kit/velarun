@@ -37,22 +37,29 @@ def check_unclosed_celeris_in_scope(
     lines: list[str],
     path: str,
     findings: list[LintFinding],
+    scope_stmts: Sequence[ast.stmt] | None = None,
 ) -> None:
     """Flag `Celeris(...)` / `InferenceEngine(...)` instantiated outside `with` without `.close()` / ownership transfer."""
-    scope_stmts = list(_iter_scope_stmts(stmts))
+    s_list = scope_stmts if scope_stmts is not None else list(_iter_scope_stmts(stmts))
     safe_call_ids: set[int] = set()
     assigned_vars: list[tuple[str, int, int]] = []
     all_celeris_calls: list[tuple[int, int, str]] = []
+    closed_or_transferred: set[str] = set()
 
-    for stmt in scope_stmts:
+    for stmt in s_list:
         if isinstance(stmt, ast.With):
             for item in stmt.items:
-                if isinstance(item.context_expr, ast.Call) and _call_name(item.context_expr) in ("Celeris", "InferenceEngine"):
-                    safe_call_ids.add(id(item.context_expr))
+                cexpr = item.context_expr
+                if isinstance(cexpr, ast.Call) and _call_name(cexpr) in ("Celeris", "InferenceEngine"):
+                    safe_call_ids.add(id(cexpr))
+                elif isinstance(cexpr, ast.Name):
+                    closed_or_transferred.add(cexpr.id)
         elif isinstance(stmt, ast.Return) and stmt.value is not None:
             for sub in _iter_direct_returned_nodes(stmt.value):
                 if isinstance(sub, ast.Call) and _call_name(sub) in ("Celeris", "InferenceEngine"):
                     safe_call_ids.add(id(sub))
+                elif isinstance(sub, ast.Name):
+                    closed_or_transferred.add(sub.id)
         elif isinstance(stmt, ast.Assign):
             if isinstance(stmt.value, ast.Call) and _call_name(stmt.value) in ("Celeris", "InferenceEngine"):
                 cid = id(stmt.value)
@@ -62,6 +69,10 @@ def check_unclosed_celeris_in_scope(
                         safe_call_ids.add(cid)
                     elif isinstance(tgt, (ast.Attribute, ast.Subscript)):
                         safe_call_ids.add(cid)
+            if any(isinstance(t, (ast.Subscript, ast.Attribute)) for t in stmt.targets):
+                for sub in _iter_direct_returned_nodes(stmt.value):
+                    if isinstance(sub, ast.Name):
+                        closed_or_transferred.add(sub.id)
         elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
             if isinstance(stmt.value, ast.Call) and _call_name(stmt.value) in ("Celeris", "InferenceEngine"):
                 cid = id(stmt.value)
@@ -70,22 +81,39 @@ def check_unclosed_celeris_in_scope(
                     safe_call_ids.add(cid)
                 elif isinstance(stmt.target, (ast.Attribute, ast.Subscript)):
                     safe_call_ids.add(cid)
+            if isinstance(stmt.target, (ast.Subscript, ast.Attribute)):
+                for sub in _iter_direct_returned_nodes(stmt.value):
+                    if isinstance(sub, ast.Name):
+                        closed_or_transferred.add(sub.id)
 
         for sub in _iter_scope_exprs(stmt):
             if isinstance(sub, ast.Call):
                 cn = _call_name(sub)
                 if cn in ("Celeris", "InferenceEngine"):
                     all_celeris_calls.append((id(sub), getattr(sub, "lineno", 1), cn))
-                elif cn in ("enter_context", "set_engine", "get_or_create_engine"):
+                elif cn in ("close", "__exit__") and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
+                    closed_or_transferred.add(sub.func.value.id)
+                if cn in ("enter_context", "set_engine", "get_or_create_engine"):
                     for arg in list(sub.args) + [kw.value for kw in sub.keywords]:
                         if isinstance(arg, ast.Call) and _call_name(arg) in ("Celeris", "InferenceEngine"):
                             safe_call_ids.add(id(arg))
                         elif isinstance(arg, ast.Lambda) and isinstance(arg.body, ast.Call) and _call_name(arg.body) in ("Celeris", "InferenceEngine"):
                             safe_call_ids.add(id(arg.body))
+                        elif isinstance(arg, ast.Name):
+                            closed_or_transferred.add(arg.id)
+                elif cn in ("append", "extend", "setdefault", "update"):
+                    for arg in sub.args:
+                        if isinstance(arg, ast.Name):
+                            closed_or_transferred.add(arg.id)
+                    for kw in sub.keywords:
+                        if isinstance(kw.value, ast.Name):
+                            closed_or_transferred.add(kw.value.id)
             elif isinstance(sub, ast.Yield) and sub.value is not None:
                 for ysub in _iter_direct_returned_nodes(sub.value):
                     if isinstance(ysub, ast.Call) and _call_name(ysub) in ("Celeris", "InferenceEngine"):
                         safe_call_ids.add(id(ysub))
+                    elif isinstance(ysub, ast.Name):
+                        closed_or_transferred.add(ysub.id)
 
     for cid, ln, cn in all_celeris_calls:
         if cid not in safe_call_ids and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -101,46 +129,6 @@ def check_unclosed_celeris_in_scope(
                     ),
                 )
             )
-
-    if not assigned_vars:
-        return
-
-    closed_or_transferred: set[str] = set()
-    for stmt in scope_stmts:
-        if isinstance(stmt, ast.With):
-            for item in stmt.items:
-                if isinstance(item.context_expr, ast.Name):
-                    closed_or_transferred.add(item.context_expr.id)
-        elif isinstance(stmt, ast.Return) and stmt.value is not None:
-            for sub in _iter_direct_returned_nodes(stmt.value):
-                if isinstance(sub, ast.Name):
-                    closed_or_transferred.add(sub.id)
-        elif isinstance(stmt, ast.Assign):
-            if any(isinstance(t, (ast.Subscript, ast.Attribute)) for t in stmt.targets):
-                for sub in _iter_direct_returned_nodes(stmt.value):
-                    if isinstance(sub, ast.Name):
-                        closed_or_transferred.add(sub.id)
-        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, (ast.Subscript, ast.Attribute)) and stmt.value is not None:
-            for sub in _iter_direct_returned_nodes(stmt.value):
-                if isinstance(sub, ast.Name):
-                    closed_or_transferred.add(sub.id)
-
-        for sub in _iter_scope_exprs(stmt):
-            if isinstance(sub, ast.Call):
-                cn = _call_name(sub)
-                if cn in ("close", "__exit__") and isinstance(sub.func, ast.Attribute) and isinstance(sub.func.value, ast.Name):
-                    closed_or_transferred.add(sub.func.value.id)
-                elif cn in ("append", "extend", "setdefault", "update", "enter_context", "set_engine", "get_or_create_engine"):
-                    for arg in sub.args:
-                        if isinstance(arg, ast.Name):
-                            closed_or_transferred.add(arg.id)
-                    for kw in sub.keywords:
-                        if isinstance(kw.value, ast.Name):
-                            closed_or_transferred.add(kw.value.id)
-            elif isinstance(sub, ast.Yield) and sub.value is not None:
-                for ysub in _iter_direct_returned_nodes(sub.value):
-                    if isinstance(ysub, ast.Name):
-                        closed_or_transferred.add(ysub.id)
 
     for var_name, ln, _cid in assigned_vars:
         if var_name not in closed_or_transferred and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -166,38 +154,133 @@ def check_zero_trust_anti_bugs_in_scope(
     path: str,
     findings: list[LintFinding],
     enclosing_names: set[str] | None = None,
+    scope_stmts: Sequence[ast.stmt] | None = None,
 ) -> None:
-    """Zero-Trust P1 checks: BOUND_METHOD_CYCLE_RESTORE, UNMANAGED_RESIDENT_ENGINE, RAW_RESIDENT_EXTRAS_PLUMBING,
-    DUPLICATED_MODEL_CONFIG_GUESS, UNBOUNDED_CPU_TENSOR_CACHE, and UNMANAGED_PREFILL_CLOSURE_CACHE."""
-    scope_stmts = list(_iter_scope_stmts(stmts))
+    """Single-pass Zero-Trust P1 checks: BOUND_METHOD_CYCLE_RESTORE, UNMANAGED_RESIDENT_ENGINE,
+    RAW_RESIDENT_EXTRAS_PLUMBING, DUPLICATED_MODEL_CONFIG_GUESS, UNBOUNDED_CPU_TENSOR_CACHE,
+    and UNMANAGED_PREFILL_CLOSURE_CACHE."""
+    s_list = scope_stmts if scope_stmts is not None else list(_iter_scope_stmts(stmts))
+    check_resident_extras = bool(imported_names & {"celeris", "Celeris", "velarun", "EvalBatchClient"})
+    check_cfg_guess = bool(imported_names & {"celeris", "Celeris", "InferenceEngine"})
 
-    # 1) BOUND_METHOD_CYCLE_RESTORE
     bound_captures: dict[str, tuple[str, str]] = {}
-    for stmt in scope_stmts:
-        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
-            var = stmt.targets[0].id
-            val = stmt.value
-            if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
-                obj_nm, attr_nm = val.value.id, val.attr
-                if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
-                    bound_captures[var] = (obj_nm, attr_nm)
-            elif (
-                isinstance(val, ast.Call)
-                and isinstance(val.func, ast.Name)
-                and val.func.id == "getattr"
-                and len(val.args) >= 2
-                and isinstance(val.args[0], ast.Name)
-                and isinstance(val.args[1], ast.Constant)
-                and isinstance(val.args[1].value, str)
-            ):
-                obj_nm, attr_nm = val.args[0].id, val.args[1].value
-                if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
-                    bound_captures[var] = (obj_nm, attr_nm)
+    try_with_finally: list[ast.Try] = []
+    has_celeris_ctor = False
+    preloaded_engine_hits: list[int] = []
+    resident_extras_hits: list[int] = []
+    seen_re_lines: set[int] = set()
+    cfg_guess_hits: list[tuple[int, str]] = []
+    seen_guess_lines: set[int] = set()
+    cpu_clone_calls: list[int] = []
+    stores_into_cache_dict = False
+    scope_tokens: set[str] = set(enclosing_names) if enclosing_names else set()
+    pf_cache_writes: list[tuple[int, str]] = []
+    cleared_bases: set[str] = set()
+    seen_for_ids: set[int] = set()
 
-    if bound_captures:
-        for stmt in scope_stmts:
-            if not (isinstance(stmt, ast.Try) and stmt.finalbody):
-                continue
+    for stmt in s_list:
+        # 1) BOUND_METHOD_CYCLE_RESTORE capture + try/finally collector
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                var = stmt.targets[0].id
+                val = stmt.value
+                if isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+                    obj_nm, attr_nm = val.value.id, val.attr
+                    if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
+                        bound_captures[var] = (obj_nm, attr_nm)
+                elif (
+                    isinstance(val, ast.Call)
+                    and isinstance(val.func, ast.Name)
+                    and val.func.id == "getattr"
+                    and len(val.args) >= 2
+                    and isinstance(val.args[0], ast.Name)
+                    and isinstance(val.args[1], ast.Constant)
+                    and isinstance(val.args[1].value, str)
+                ):
+                    obj_nm, attr_nm = val.args[0].id, val.args[1].value
+                    if obj_nm not in imported_names and _looks_like_bound_method_attr(attr_nm):
+                        bound_captures[var] = (obj_nm, attr_nm)
+            for tgt in stmt.targets:
+                if isinstance(tgt, ast.Subscript):
+                    base = _root_attr_name(tgt.value).lower()
+                    if "cache" in base or "store" in base or "hist" in base or "prefix" in base:
+                        stores_into_cache_dict = True
+        elif isinstance(stmt, ast.Try) and stmt.finalbody:
+            try_with_finally.append(stmt)
+        elif isinstance(stmt, ast.For) and id(stmt) not in seen_for_ids:
+            # Walk each top-level `for` ONCE (O(N), avoiding O(depth * N) re-walking of nested loops).
+            for fsub in ast.walk(stmt):
+                if isinstance(fsub, ast.For):
+                    seen_for_ids.add(id(fsub))
+                elif isinstance(fsub, ast.Assign) and isinstance(fsub.value, ast.Call):
+                    fcall_low = _call_name(fsub.value).lower()
+                    if "prefill" in fcall_low and ("make_" in fcall_low or "build_" in fcall_low or "create_" in fcall_low):
+                        for tgt in fsub.targets:
+                            if isinstance(tgt, ast.Subscript):
+                                bname = _root_attr_name(tgt.value).lower()
+                                pf_cache_writes.append((getattr(fsub, "lineno", 1), bname))
+
+        # Single expression traversal per statement feeding rules 2, 2a, 2b, 3, and 3b!
+        for sub in _iter_scope_exprs(stmt):
+            if isinstance(sub, ast.Name):
+                scope_tokens.add(sub.id)
+            elif isinstance(sub, ast.Attribute):
+                scope_tokens.add(sub.attr)
+            elif isinstance(sub, ast.Call):
+                cn = _call_name(sub)
+                scope_tokens.add(cn)
+                if cn in ("Celeris", "InferenceEngine"):
+                    has_celeris_ctor = True
+                elif cn == "get" and isinstance(sub.func, ast.Attribute) and len(sub.args) >= 1 and isinstance(sub.args[0], ast.Constant):
+                    arg0 = sub.args[0].value
+                    if arg0 == "engine":
+                        recv = _root_attr_name(sub.func.value).lower()
+                        if "preloaded" in recv or "resident" in recv:
+                            preloaded_engine_hits.append(getattr(sub, "lineno", 1))
+                    elif check_resident_extras and arg0 == "resident_extras":
+                        ln = getattr(sub, "lineno", 1)
+                        if ln not in seen_re_lines:
+                            seen_re_lines.add(ln)
+                            resident_extras_hits.append(ln)
+                elif (
+                    check_cfg_guess
+                    and isinstance(sub.func, ast.Name)
+                    and sub.func.id == "getattr"
+                    and len(sub.args) >= 2
+                    and isinstance(sub.args[1], ast.Constant)
+                    and isinstance(sub.args[1].value, str)
+                    and sub.args[1].value in _DUPLICATED_MODEL_CFG_ATTRS
+                ):
+                    ln = getattr(sub, "lineno", 1)
+                    if ln not in seen_guess_lines:
+                        seen_guess_lines.add(ln)
+                        cfg_guess_hits.append((ln, sub.args[1].value))
+                elif cn in ("_clone_hybrid_cache", "clone_hybrid_cache", "clone_cache"):
+                    for kw in sub.keywords:
+                        if (
+                            kw.arg == "device"
+                            and isinstance(kw.value, ast.Constant)
+                            and isinstance(kw.value.value, str)
+                            and kw.value.value.lower() == "cpu"
+                        ):
+                            cpu_clone_calls.append(getattr(sub, "lineno", 1))
+                elif isinstance(sub.func, ast.Attribute) and sub.func.attr in ("clear", "pop"):
+                    cleared_bases.add(_root_attr_name(sub.func.value).lower())
+            elif isinstance(sub, ast.Subscript) and isinstance(sub.slice, ast.Constant):
+                sval = sub.slice.value
+                if sval == "engine":
+                    recv = _root_attr_name(sub.value).lower()
+                    if "preloaded" in recv or "resident" in recv:
+                        preloaded_engine_hits.append(getattr(sub, "lineno", 1))
+                elif check_resident_extras and sval == "resident_extras":
+                    ln = getattr(sub, "lineno", 1)
+                    if ln not in seen_re_lines:
+                        seen_re_lines.add(ln)
+                        resident_extras_hits.append(ln)
+
+    # Emit 1) BOUND_METHOD_CYCLE_RESTORE
+    if bound_captures and try_with_finally:
+        for stmt in try_with_finally:
             finally_safe = False
             for fnode in stmt.finalbody:
                 for sub in ast.walk(fnode):
@@ -259,33 +342,7 @@ def check_zero_trust_anti_bugs_in_scope(
                             )
                         )
 
-    # 2) UNMANAGED_RESIDENT_ENGINE
-    has_celeris_ctor = False
-    preloaded_engine_hits: list[int] = []
-    for stmt in scope_stmts:
-        for sub in _iter_scope_exprs(stmt):
-            if isinstance(sub, ast.Call):
-                cn = _call_name(sub)
-                if cn in ("Celeris", "InferenceEngine"):
-                    has_celeris_ctor = True
-                elif (
-                    cn == "get"
-                    and isinstance(sub.func, ast.Attribute)
-                    and len(sub.args) >= 1
-                    and isinstance(sub.args[0], ast.Constant)
-                    and sub.args[0].value == "engine"
-                ):
-                    recv = _root_attr_name(sub.func.value).lower()
-                    if "preloaded" in recv or "resident" in recv:
-                        preloaded_engine_hits.append(getattr(sub, "lineno", 1))
-            elif (
-                isinstance(sub, ast.Subscript)
-                and isinstance(sub.slice, ast.Constant)
-                and sub.slice.value == "engine"
-            ):
-                recv = _root_attr_name(sub.value).lower()
-                if "preloaded" in recv or "resident" in recv:
-                    preloaded_engine_hits.append(getattr(sub, "lineno", 1))
+    # Emit 2) UNMANAGED_RESIDENT_ENGINE
     if has_celeris_ctor and preloaded_engine_hits:
         for ln in preloaded_engine_hits:
             if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -303,103 +360,41 @@ def check_zero_trust_anti_bugs_in_scope(
                     )
                 )
 
-    # 2a) RAW_RESIDENT_EXTRAS_PLUMBING
-    if imported_names & {"celeris", "Celeris", "velarun", "EvalBatchClient"}:
-        seen_re_lines: set[int] = set()
-        for stmt in scope_stmts:
-            for sub in _iter_scope_exprs(stmt):
-                hit_ln: int | None = None
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Attribute)
-                    and sub.func.attr == "get"
-                    and len(sub.args) >= 1
-                    and isinstance(sub.args[0], ast.Constant)
-                    and sub.args[0].value == "resident_extras"
-                ):
-                    hit_ln = getattr(sub, "lineno", 1)
-                elif (
-                    isinstance(sub, ast.Subscript)
-                    and isinstance(sub.slice, ast.Constant)
-                    and sub.slice.value == "resident_extras"
-                ):
-                    hit_ln = getattr(sub, "lineno", 1)
-                if hit_ln is not None and hit_ln not in seen_re_lines and not _has_pragma(lines, hit_ln, _ALLOW_CELERIS_RE):
-                    seen_re_lines.add(hit_ln)
-                    findings.append(
-                        LintFinding(
-                            path=path,
-                            lineno=hit_ln,
-                            priority="P1",
-                            code="RAW_RESIDENT_EXTRAS_PLUMBING",
-                            message=(
-                                'Raw dict `preloaded["resident_extras"]` plumbing is error-prone! Pass strongly-typed '
-                                "`ResidentModelContext` (`slots=True`) and use `ctx.get_or_create_engine(...)` / "
-                                "`ctx.close_engine()` / `ctx.shared_cache` (or `# vr-lint-allow: <reason>`)."
-                            ),
-                        )
-                    )
+    # Emit 2a) RAW_RESIDENT_EXTRAS_PLUMBING
+    for hit_ln in resident_extras_hits:
+        if not _has_pragma(lines, hit_ln, _ALLOW_CELERIS_RE):
+            findings.append(
+                LintFinding(
+                    path=path,
+                    lineno=hit_ln,
+                    priority="P1",
+                    code="RAW_RESIDENT_EXTRAS_PLUMBING",
+                    message=(
+                        'Raw dict `preloaded["resident_extras"]` plumbing is error-prone! Pass strongly-typed '
+                        "`ResidentModelContext` (`slots=True`) and use `ctx.get_or_create_engine(...)` / "
+                        "`ctx.close_engine()` / `ctx.shared_cache` (or `# vr-lint-allow: <reason>`)."
+                    ),
+                )
+            )
 
-    # 2b) DUPLICATED_MODEL_CONFIG_GUESS
-    if imported_names & {"celeris", "Celeris", "InferenceEngine"}:
-        seen_guess_lines: set[int] = set()
-        for stmt in scope_stmts:
-            for sub in _iter_scope_exprs(stmt):
-                if (
-                    isinstance(sub, ast.Call)
-                    and isinstance(sub.func, ast.Name)
-                    and sub.func.id == "getattr"
-                    and len(sub.args) >= 2
-                    and isinstance(sub.args[1], ast.Constant)
-                    and isinstance(sub.args[1].value, str)
-                    and sub.args[1].value in _DUPLICATED_MODEL_CFG_ATTRS
-                ):
-                    ln = getattr(sub, "lineno", 1)
-                    if ln not in seen_guess_lines and not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
-                        seen_guess_lines.add(ln)
-                        attr_s = sub.args[1].value
-                        findings.append(
-                            LintFinding(
-                                path=path,
-                                lineno=ln,
-                                priority="P1",
-                                code="DUPLICATED_MODEL_CONFIG_GUESS",
-                                message=(
-                                    f"Hand-rolled `getattr(..., {attr_s!r})` duplicates HF config field guessing and breaks "
-                                    "across model families (Granite vs Nemotron-H vs Mamba2)! Use Single-Source "
-                                    "`celeris.inspect_model_geometry(model)` / `adapter.geometry` or `# vr-lint-allow: <reason>`."
-                                ),
-                            )
-                        )
+    # Emit 2b) DUPLICATED_MODEL_CONFIG_GUESS
+    for ln, attr_s in cfg_guess_hits:
+        if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
+            findings.append(
+                LintFinding(
+                    path=path,
+                    lineno=ln,
+                    priority="P1",
+                    code="DUPLICATED_MODEL_CONFIG_GUESS",
+                    message=(
+                        f"Hand-rolled `getattr(..., {attr_s!r})` duplicates HF config field guessing and breaks "
+                        "across model families (Granite vs Nemotron-H vs Mamba2)! Use Single-Source "
+                        "`celeris.inspect_model_geometry(model)` / `adapter.geometry` or `# vr-lint-allow: <reason>`."
+                    ),
+                )
+            )
 
-    # 3) UNBOUNDED_CPU_TENSOR_CACHE (dict storing CPU-cloned cache without byte budget)
-    cpu_clone_calls: list[int] = []
-    stores_into_cache_dict = False
-    scope_tokens: set[str] = set(enclosing_names) if enclosing_names else set()
-    for stmt in scope_stmts:
-        for sub in _iter_scope_exprs(stmt):
-            if isinstance(sub, ast.Name):
-                scope_tokens.add(sub.id)
-            elif isinstance(sub, ast.Attribute):
-                scope_tokens.add(sub.attr)
-            elif isinstance(sub, ast.Call):
-                cn = _call_name(sub)
-                scope_tokens.add(cn)
-                if cn in ("_clone_hybrid_cache", "clone_hybrid_cache", "clone_cache"):
-                    for kw in sub.keywords:
-                        if (
-                            kw.arg == "device"
-                            and isinstance(kw.value, ast.Constant)
-                            and isinstance(kw.value.value, str)
-                            and kw.value.value.lower() == "cpu"
-                        ):
-                            cpu_clone_calls.append(getattr(sub, "lineno", 1))
-        if isinstance(stmt, ast.Assign):
-            for tgt in stmt.targets:
-                if isinstance(tgt, ast.Subscript):
-                    base = _root_attr_name(tgt.value).lower()
-                    if "cache" in base or "store" in base or "hist" in base or "prefix" in base:
-                        stores_into_cache_dict = True
+    # Emit 3) UNBOUNDED_CPU_TENSOR_CACHE
     if cpu_clone_calls and stores_into_cache_dict and not (scope_tokens & _CPU_CACHE_BUDGET_TOKENS):
         for ln in cpu_clone_calls:
             if not _has_pragma(lines, ln, _ALLOW_CELERIS_RE):
@@ -417,22 +412,7 @@ def check_zero_trust_anti_bugs_in_scope(
                     )
                 )
 
-    # 3b) UNMANAGED_PREFILL_CLOSURE_CACHE
-    pf_cache_writes: list[tuple[int, str]] = []
-    cleared_bases: set[str] = set()
-    for stmt in scope_stmts:
-        for sub in _iter_scope_exprs(stmt):
-            if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute) and sub.func.attr in ("clear", "pop"):
-                cleared_bases.add(_root_attr_name(sub.func.value).lower())
-        if isinstance(stmt, ast.For):
-            for fsub in ast.walk(stmt):
-                if isinstance(fsub, ast.Assign) and isinstance(fsub.value, ast.Call):
-                    fcall_low = _call_name(fsub.value).lower()
-                    if "prefill" in fcall_low and ("make_" in fcall_low or "build_" in fcall_low or "create_" in fcall_low):
-                        for tgt in fsub.targets:
-                            if isinstance(tgt, ast.Subscript):
-                                bname = _root_attr_name(tgt.value).lower()
-                                pf_cache_writes.append((getattr(fsub, "lineno", 1), bname))
+    # Emit 3b) UNMANAGED_PREFILL_CLOSURE_CACHE
     managed_cache_tokens = {"ManagedLRUCache", "ByteBudgetCache", "create_cache", "HybridPrefixCache", "ProcessMemoryGC"}
     if pf_cache_writes and not (scope_tokens & managed_cache_tokens):
         for ln, bname in pf_cache_writes:

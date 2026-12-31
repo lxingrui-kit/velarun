@@ -13,6 +13,7 @@ from velarun.lint.config import (
     _BENIGN_TRY_CALLS,
     _BENIGN_TRY_OWNERS,
     _CLEANUP_METHOD_NAMES,
+    _CUSOLVER_LINALG_FUNCS,
     _EVAL_FILENAME_TOKENS,
     _GPU_HELPER_FILENAME_RE,
     _INFER_AST_SYMBOLS,
@@ -54,6 +55,8 @@ class LintContext:
     has_dead_eval_batch_client: bool
     imported_names: set[str]
     uses_segmented_prefill: bool
+    has_celeris_ctor: bool = False
+    has_cusolver_attr: bool = False
 
 
 def _has_pragma(lines: list[str], lineno: int, pattern: re.Pattern[str], *, whole_file: bool = False) -> bool:
@@ -343,11 +346,13 @@ def _iter_scope_stmts(stmts: Sequence[ast.stmt]) -> Iterable[ast.stmt]:
 
 def _iter_scope_exprs(node: ast.AST) -> Iterable[ast.AST]:
     """Walk expressions inside a single statement without descending into nested statements or defs/classes."""
-    yield node
-    for ch in ast.iter_child_nodes(node):
-        if isinstance(ch, ast.stmt):
-            continue
-        yield from _iter_scope_exprs(ch)
+    stack: list[ast.AST] = [node]
+    while stack:
+        cur = stack.pop()
+        yield cur
+        children = [ch for ch in ast.iter_child_nodes(cur) if not isinstance(ch, ast.stmt)]
+        if children:
+            stack.extend(reversed(children))
 
 
 def _func_param_names(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
@@ -364,12 +369,15 @@ def _collect_scope_celeris_vars(
     stmts: Sequence[ast.stmt],
     parent_vars: set[str] | None = None,
     shadowed_params: Sequence[str] = (),
+    *,
+    scope_stmts: Sequence[ast.stmt] | None = None,
 ) -> set[str]:
     """Collect variables bound to Celeris/ContinuousBatchDecoder within the current function/module scope only."""
     out = set(parent_vars) if parent_vars else set()
     for p in shadowed_params:
         out.discard(p.lower())
-    for stmt in _iter_scope_stmts(stmts):
+    iter_s = scope_stmts if scope_stmts is not None else _iter_scope_stmts(stmts)
+    for stmt in iter_s:
         if isinstance(stmt, ast.Assign) and isinstance(stmt.value, ast.Call):
             cn = _call_name(stmt.value)
             if cn in ("Celeris", "InferenceEngine", "ContinuousBatchDecoder"):
@@ -400,12 +408,15 @@ def _collect_scope_len_vars(
     stmts: Sequence[ast.stmt],
     parent_vars: set[str] | None = None,
     shadowed_params: Sequence[str] = (),
+    *,
+    scope_stmts: Sequence[ast.stmt] | None = None,
 ) -> set[str]:
     """Track variables bound to `len(...)` within the current scope (catches `n = len(items); range(0, n, bs)`)."""
     out = set(parent_vars) if parent_vars else set()
     for p in shadowed_params:
         out.discard(p)
-    for stmt in _iter_scope_stmts(stmts):
+    iter_s = scope_stmts if scope_stmts is not None else _iter_scope_stmts(stmts)
+    for stmt in iter_s:
         if isinstance(stmt, ast.Assign):
             is_len = _is_len_call(stmt.value)
             for tgt in stmt.targets:
@@ -478,26 +489,75 @@ def _base_var_name(node: ast.AST) -> str:
     return ""
 
 
-def _expr_is_cpu(node: ast.AST, cpu_vars: set[str]) -> bool:
-    if _expr_has_cuda_transfer(node):
+def _scan_device_transfer(node: ast.AST) -> int:
+    """Single-pass AST scan returning -1 if CUDA transfer present, +1 if CPU transfer present, else 0."""
+    has_cpu = False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Attribute):
+            attr = sub.func.attr
+            if attr == "cuda":
+                return -1
+            if attr in ("cpu", "numpy"):
+                has_cpu = True
+            elif attr == "to":
+                for arg in sub.args:
+                    if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
+                        low = arg.value.lower()
+                        if low.startswith("cuda"):
+                            return -1
+                        if low == "cpu":
+                            has_cpu = True
+                for kw in sub.keywords:
+                    if kw.arg == "device" and isinstance(kw.value, ast.Constant):
+                        low = str(kw.value.value).lower()
+                        if low.startswith("cuda"):
+                            return -1
+                        if low == "cpu":
+                            has_cpu = True
+            elif attr in ("tensor", "zeros", "ones", "empty", "randn", "rand", "eye"):
+                for kw in sub.keywords:
+                    if kw.arg == "device" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() == "cpu":
+                        has_cpu = True
+    return 1 if has_cpu else 0
+
+
+_CPU_PRESERVING_METHODS = frozenset(
+    (
+        "get", "values", "items", "float", "double", "half", "bfloat16", "detach",
+        "clone", "contiguous", "transpose", "permute", "reshape", "view", "squeeze",
+        "unsqueeze", "clamp", "clamp_min", "clamp_max", "flip",
+    )
+)
+
+
+def _expr_refs_cpu_var(node: ast.AST, cpu_vars: set[str]) -> bool:
+    """O(expr_size) check whether an expression without device transfers derives from `cpu_vars`."""
+    if not cpu_vars:
         return False
-    if _expr_has_cpu_transfer(node):
-        return True
     base = _base_var_name(node)
     if base and base in cpu_vars:
         return True
     if isinstance(node, ast.UnaryOp):
-        return _expr_is_cpu(node.operand, cpu_vars)
+        return _expr_refs_cpu_var(node.operand, cpu_vars)
     if isinstance(node, ast.BinOp):
-        return _expr_is_cpu(node.left, cpu_vars) or _expr_is_cpu(node.right, cpu_vars)
+        return _expr_refs_cpu_var(node.left, cpu_vars) or _expr_refs_cpu_var(node.right, cpu_vars)
     if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if node.func.attr in (
-            "get", "values", "items", "float", "double", "half", "bfloat16", "detach",
-            "clone", "contiguous", "transpose", "permute", "reshape", "view", "squeeze",
-            "unsqueeze", "clamp", "clamp_min", "clamp_max", "flip",
-        ):
-            return _expr_is_cpu(node.func.value, cpu_vars)
+        if node.func.attr in _CPU_PRESERVING_METHODS:
+            return _expr_refs_cpu_var(node.func.value, cpu_vars)
     return False
+
+
+def _expr_is_cpu(node: ast.AST, cpu_vars: set[str]) -> bool:
+    if isinstance(node, ast.Constant):
+        return False
+    if isinstance(node, ast.Name):
+        return node.id in cpu_vars
+    dev_sig = _scan_device_transfer(node)
+    if dev_sig < 0:
+        return False
+    if dev_sig > 0:
+        return True
+    return _expr_refs_cpu_var(node, cpu_vars)
 
 
 def _collect_scope_cpu_vars(
@@ -505,6 +565,8 @@ def _collect_scope_cpu_vars(
     parent_cpu_vars: set[str] | None = None,
     cpu_returning_fns: dict[str, set[int]] | None = None,
     shadowed_params: Sequence[str] = (),
+    *,
+    scope_stmts: Sequence[ast.stmt] | None = None,
 ) -> set[str]:
     """Track variables proven to hold CPU tensors/containers in the current scope."""
     cpu_vars = set(parent_cpu_vars) if parent_cpu_vars else set()
@@ -513,7 +575,8 @@ def _collect_scope_cpu_vars(
     fn_ret = cpu_returning_fns or {}
     sub_assign_cpu: dict[str, bool] = {}
 
-    for stmt in _iter_scope_stmts(stmts):
+    iter_s = scope_stmts if scope_stmts is not None else _iter_scope_stmts(stmts)
+    for stmt in iter_s:
         if isinstance(stmt, ast.Assign):
             val = stmt.value
             if isinstance(val, ast.Call):
@@ -554,12 +617,19 @@ def _analyze_module_cpu_provenance(tree: ast.Module) -> tuple[dict[str, set[int]
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             fn_defs[node.name] = node
+    if not fn_defs:
+        return {}, {}
 
+    fn_scope_stmts: dict[str, list[ast.stmt]] = {}
+    fn_init_cpu: dict[str, set[str]] = {}
     cpu_returning_fns: dict[str, set[int]] = {}
     for fn_name, fn in fn_defs.items():
-        c_vars = _collect_scope_cpu_vars(fn.body, set(), {})
+        s_list = list(_iter_scope_stmts(fn.body))
+        fn_scope_stmts[fn_name] = s_list
+        c_vars = _collect_scope_cpu_vars(fn.body, set(), {}, scope_stmts=s_list)
+        fn_init_cpu[fn_name] = c_vars
         ret_sets: list[set[int]] = []
-        for stmt in _iter_scope_stmts(fn.body):
+        for stmt in s_list:
             if isinstance(stmt, ast.Return) and stmt.value is not None:
                 cur_set: set[int] = set()
                 if isinstance(stmt.value, ast.Tuple):
@@ -575,14 +645,18 @@ def _analyze_module_cpu_provenance(tree: ast.Module) -> tuple[dict[str, set[int]
                 cpu_returning_fns[fn_name] = common
 
     call_param_status: dict[str, dict[str, list[bool]]] = {}
+    fn_pos_params: dict[str, list[str]] = {
+        nm: [a.arg for a in fn.args.posonlyargs] + [a.arg for a in fn.args.args]
+        for nm, fn in fn_defs.items()
+    }
 
-    def _scan_calls(stmts: Sequence[ast.stmt], c_vars: set[str]) -> None:
-        for stmt in _iter_scope_stmts(stmts):
+    def _scan_calls(s_list: Sequence[ast.stmt], c_vars: set[str]) -> None:
+        for stmt in s_list:
             for sub in _iter_scope_exprs(stmt):
                 if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in fn_defs:
-                    callee = fn_defs[sub.func.id]
-                    pos_params = [a.arg for a in callee.args.posonlyargs] + [a.arg for a in callee.args.args]
-                    rec = call_param_status.setdefault(sub.func.id, {})
+                    callee_nm = sub.func.id
+                    pos_params = fn_pos_params[callee_nm]
+                    rec = call_param_status.setdefault(callee_nm, {})
                     for i, arg in enumerate(sub.args):
                         if i < len(pos_params):
                             rec.setdefault(pos_params[i], []).append(_expr_is_cpu(arg, c_vars))
@@ -590,11 +664,19 @@ def _analyze_module_cpu_provenance(tree: ast.Module) -> tuple[dict[str, set[int]
                         if kw.arg is not None:
                             rec.setdefault(kw.arg, []).append(_expr_is_cpu(kw.value, c_vars))
 
-    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns)
-    _scan_calls(tree.body, mod_cpu)
-    for fn in fn_defs.values():
-        fn_cpu = _collect_scope_cpu_vars(fn.body, mod_cpu, cpu_returning_fns, _func_param_names(fn))
-        _scan_calls(fn.body, fn_cpu)
+    mod_stmts = list(_iter_scope_stmts(tree.body))
+    mod_cpu = _collect_scope_cpu_vars(tree.body, set(), cpu_returning_fns, scope_stmts=mod_stmts)
+    _scan_calls(mod_stmts, mod_cpu)
+    need_recollect = bool(mod_cpu or cpu_returning_fns)
+    for fn_name, fn in fn_defs.items():
+        s_list = fn_scope_stmts[fn_name]
+        if need_recollect:
+            fn_cpu = _collect_scope_cpu_vars(
+                fn.body, mod_cpu, cpu_returning_fns, _func_param_names(fn), scope_stmts=s_list
+            )
+        else:
+            fn_cpu = fn_init_cpu[fn_name]
+        _scan_calls(s_list, fn_cpu)
 
     fn_cpu_params: dict[str, set[str]] = {}
     for fn_name, param_map in call_param_status.items():
@@ -658,7 +740,11 @@ def _imports_pkg(tree: ast.AST, pkg: str) -> bool:
 
 
 def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
-    """Pure-AST detection of inference, JSON writing, resume, scheduler, model vars, and EvalBatchClient usage."""
+    """Single-pass pure-AST detection of imports, inference, JSON writing, resume, scheduler, and EvalBatchClient."""
+    imports_velarun = False
+    imports_celeris = False
+    imports_ml_gpu = False
+    imported_names: set[str] = set()
     uses_inference = False
     writes_json = False
     has_resume = False
@@ -673,23 +759,41 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
     eval_ctl_used_vars: set[str] = set()
     uses_celeris_resumable_helper = False
     has_declarative_celeris = False
+    has_celeris_ctor = False
+    has_cusolver_attr = False
 
-    parent_map: dict[ast.AST, ast.AST] = {}
-    for par in ast.walk(tree):
-        for ch in ast.iter_child_nodes(par):
-            parent_map[ch] = par
+    stack: list[tuple[ast.AST, ast.AST | None]] = [(tree, None)]
+    while stack:
+        node, par = stack.pop()
+        for ch in ast.iter_child_nodes(node):
+            stack.append((ch, node))
 
-    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                if alias.name == "velarun.scheduler" or alias.name.startswith("velarun.scheduler."):
-                    has_sched_markers = True
+                aname = alias.name
+                imported_names.add(alias.asname or aname.split(".", 1)[0])
+                if aname == "velarun" or aname.startswith("velarun."):
+                    imports_velarun = True
+                    if aname == "velarun.scheduler" or aname.startswith("velarun.scheduler."):
+                        has_sched_markers = True
+                elif aname == "celeris" or aname.startswith("celeris."):
+                    imports_celeris = True
+                elif aname in ("torch", "transformers") or aname.startswith(("torch.", "transformers.")):
+                    imports_ml_gpu = True
         elif isinstance(node, ast.ImportFrom):
             mod = node.module or ""
-            if mod == "velarun.scheduler" or mod.startswith("velarun.scheduler."):
-                has_sched_markers = True
+            if mod == "velarun" or mod.startswith("velarun."):
+                imports_velarun = True
+                if mod == "velarun.scheduler" or mod.startswith("velarun.scheduler."):
+                    has_sched_markers = True
+            elif mod == "celeris" or mod.startswith("celeris."):
+                imports_celeris = True
+            elif mod in ("torch", "transformers") or mod.startswith(("torch.", "transformers.")):
+                imports_ml_gpu = True
             for alias in node.names:
                 nm = alias.name
+                if nm != "*":
+                    imported_names.add(alias.asname or nm)
                 if nm in _SCHED_AST_SYMBOLS:
                     has_sched_markers = True
                 if nm in _RESUME_AST_SYMBOLS:
@@ -745,6 +849,7 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
                     writes_json = True
 
             if cn in ("Celeris", "InferenceEngine"):
+                has_celeris_ctor = True
                 explicit_dis = any(
                     kw.arg == "batch_ctl" and isinstance(kw.value, ast.Constant) and kw.value.value in (None, False, "none")
                     for kw in node.keywords
@@ -753,7 +858,6 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
                     has_declarative_celeris = True
             if cn == "EvalBatchClient":
                 eval_ctl_call_count += 1
-                par = parent_map.get(node)
                 if not isinstance(par, (ast.Assign, ast.AnnAssign, ast.Expr)):
                     eval_ctl_inline_used = True
 
@@ -780,6 +884,9 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
                             if _WORKER_TARGET_RE.search(sub.value):
                                 has_subprocess_worker_target = True
 
+        elif isinstance(node, ast.Attribute):
+            if node.attr in _CUSOLVER_LINALG_FUNCS:
+                has_cusolver_attr = True
         elif isinstance(node, ast.Return) and node.value is not None:
             if isinstance(node.value, ast.Name):
                 eval_ctl_used_vars.add(node.value.id)
@@ -797,6 +904,10 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
     )
 
     return {
+        "imports_velarun": imports_velarun,
+        "imports_celeris": imports_celeris,
+        "imports_ml_gpu": imports_ml_gpu,
+        "imported_names": imported_names,
         "uses_inference": uses_inference,
         "writes_json": writes_json,
         "has_resume": has_resume,
@@ -806,6 +917,8 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
         "model_var_names": model_var_names,
         "celeris_var_names": celeris_var_names,
         "has_declarative_celeris": has_declarative_celeris,
+        "has_celeris_ctor": has_celeris_ctor,
+        "has_cusolver_attr": has_cusolver_attr,
         "has_used_eval_batch_client": has_used_eval_batch_client,
         "has_dead_eval_batch_client": has_dead_eval_batch_client,
     }
@@ -814,10 +927,10 @@ def _inspect_ast_markers(tree: ast.Module) -> dict[str, Any]:
 def build_lint_context(source: str, tree: ast.Module, *, path: str) -> LintContext:
     p_obj = Path(path)
     lines = source.splitlines()
-    imports_velarun = _imports_pkg(tree, "velarun")
-    imports_celeris = _imports_pkg(tree, "celeris")
-    imports_ml_gpu = _imports_pkg(tree, "torch") or _imports_pkg(tree, "transformers")
     markers = _inspect_ast_markers(tree)
+    imports_velarun = bool(markers["imports_velarun"])
+    imports_celeris = bool(markers["imports_celeris"])
+    imports_ml_gpu = bool(markers["imports_ml_gpu"])
     fname = p_obj.name.lower()
     is_eval_script = any(tok in fname for tok in _EVAL_FILENAME_TOKENS)
     return LintContext(
@@ -844,6 +957,8 @@ def build_lint_context(source: str, tree: ast.Module, *, path: str) -> LintConte
         has_declarative_celeris=bool(markers.get("has_declarative_celeris", False)),
         has_used_eval_batch_client=bool(markers["has_used_eval_batch_client"]),
         has_dead_eval_batch_client=bool(markers["has_dead_eval_batch_client"]),
-        imported_names=_collect_imported_names(tree),
+        imported_names=markers["imported_names"],
         uses_segmented_prefill="SegmentedPrefillRunner" in source,
+        has_celeris_ctor=bool(markers["has_celeris_ctor"]),
+        has_cusolver_attr=bool(markers["has_cusolver_attr"]),
     )
