@@ -153,6 +153,7 @@ class SchedOptions:
     allow_preempt_gpu_lock: bool | None = None
     offline_if_cached: bool = False
     auto_evict_hf_models: str = "auto"
+    failed_log_tail_lines: int = 35
     nogo_check: Callable[[str, bool, int, str, dict[str, Any]], Any] | None = None
 
 
@@ -182,6 +183,26 @@ def _read_tail(path: str, max_bytes: int = 16384) -> str:
             return fh.read().decode("utf-8", errors="replace")
     except OSError:
         return ""
+
+
+def _emit_failed_worker_log_tail(
+    job_name: str,
+    log_path: str,
+    reason: str,
+    *,
+    max_lines: int = 35,
+) -> None:
+    """Dark-Cockpit failure tail: print last `max_lines` ONLY for permanently failed workers."""
+    if max_lines <= 0 or not log_path or not os.path.isfile(log_path):
+        return
+    tail_raw = _read_tail(log_path, max_bytes=32768)
+    lines = [ln for ln in tail_raw.splitlines() if ln.strip()][-int(max_lines) :]
+    if not lines:
+        return
+    bn = os.path.basename(log_path)
+    print(f"\n===== [vr-par] FAILED WORKER LOG TAIL: {bn} (job={job_name}, reason={reason}) =====", flush=True)
+    print("\n".join(lines), flush=True)
+    print(f"===== [vr-par] END FAILED WORKER LOG TAIL: {bn} =====", flush=True)
 
 
 def _load_vram_profile(path: str, namespace: str | None) -> dict[str, float]:
@@ -481,6 +502,7 @@ def run_batch(
     allow_preempt_gpu_lock: bool | None = None,
     offline_if_cached: bool = False,
     auto_evict_hf_models: str = "auto",
+    failed_log_tail_lines: int = 35,
     task_offset: int = 0,
     task_total: int = 0,
     on_job_done: Callable[[str, bool, float, int], None] | None = None,
@@ -1150,6 +1172,7 @@ def run_batch(
                 elif dec.action == "abort_all":
                     fail_list.append((job.name, dec.reason))
                     fail_set.add(job.name)
+                    _emit_failed_worker_log_tail(job.name, log_path, dec.reason, max_lines=failed_log_tail_lines)
                     for rem_nm in list(pending):
                         pending.remove(rem_nm)
                         skipped_set.add(rem_nm)
@@ -1159,6 +1182,7 @@ def run_batch(
                 else:
                     fail_list.append((job.name, dec.reason))
                     fail_set.add(job.name)
+                    _emit_failed_worker_log_tail(job.name, log_path, dec.reason, max_lines=failed_log_tail_lines)
                     if on_job_done:
                         on_job_done(job.name, False, elapsed_s, rc)
 
@@ -1534,7 +1558,9 @@ class Scheduler:
             write_failed_json=opts.write_failed_json, exclusive_gpu_lock=opts.exclusive_gpu_lock,
             gpu_lock_timeout_s=opts.gpu_lock_timeout_s, preempt_gpu_lock=opts.preempt_gpu_lock,
             allow_preempt_gpu_lock=opts.allow_preempt_gpu_lock, offline_if_cached=opts.offline_if_cached,
-            auto_evict_hf_models=opts.auto_evict_hf_models, nogo_check=opts.nogo_check,
+            auto_evict_hf_models=opts.auto_evict_hf_models,
+            failed_log_tail_lines=opts.failed_log_tail_lines,
+            nogo_check=opts.nogo_check,
         )
         rc = DEADLINE_EXIT_CODE if st.get("deadline_stopped") else (NOGO_EXIT_CODE if st.get("nogo_triggered") else (3 if st.get("disk_full") else (1 if fails else 0)))
         return RunResult(
