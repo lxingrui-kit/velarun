@@ -2,7 +2,7 @@
 
 > **Zero-dependency single-node (single- & multi-GPU) cloud GPU orchestration, persistent resident execution, live dynamic batching, item-level resumable eval, zero-touch profiling, anti-bypass linting, dual-track sync, and auto-shutdown runtime for Vast.ai, RunPod, and Google Colab Pro+.**
 >
-> **Version**: `0.16.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
+> **Version**: `0.17.0` | **License**: MIT | **Companion Inference Engine**: [Celeris](https://github.com/lxingrui-kit/celeris) (`VelaRun` orchestrates any workload — SFT/RL training, vLLM, SGLang, or Celeris — with zero hard coupling)
 
 ---
 
@@ -26,7 +26,7 @@
   - **Deterministic Zero-Leak Teardown & Fault Isolation**: detaches GPU parameter/buffer storage on unload, clears Celeris/Accelerate/cuBLAS/cuFFT workspaces, recursively clears traceback frames on isolated task failures, and runs O(k) sort-first `_diagnose_cuda_leaks` (including `view._base` detection).
 - **Default-On Item-Level Resumable Eval & Dynamic NO-GO Gates (`velarun.pipeline.eval_runner`, `velarun.worker`)**:
   - `run_resumable_eval` and one-stop `run_celeris_resumable_eval` wire `EvalBatchClient`, `Celeris`, coalesced `*.partial.jsonl` atomic append/fsync (`config_sig`-tagged), `PartialHeartbeatThread` background push, and `check_session_deadline` out of the box.
-  - Dynamic per-arm early stopping via `ArmNoGoMonitor` & `DeltaPpGate` (`rc=87` scheduler IPC preemption), pure-Python `wilson_ci` / `exact_mcnemar_two_sided`, and `batched_gram_svdvals` / `batched_top_r_left_singular` (GPU Gram + CPU LAPACK `eigvalsh`/`eigh`, up to 16.5x faster than GPU cuSOLVER on small recurrent-state matrices, with `return_on_cpu=True`).
+  - Dynamic per-arm early stopping via `ArmNoGoMonitor` & `DeltaPpGate` (`rc=87` scheduler IPC preemption), pure-Python `wilson_ci` / `exact_mcnemar_two_sided`, GPU Tensor-Core `cholesky_qr`, `batched_gram_svdvals` / `batched_top_r_left_singular`, and thermal-drift-resistant `interleaved_cuda_bench` (CUDA Event shuffled A/B micro-benchmarking with median/IQR/p95 & drift diagnostics).
 - **Zero-Touch Statistical Profiler & Live `[ALERT]` Detectors (`velarun.profiler` / `vr-prof`)**:
   - Subprocess `sitecustomize.py` hook (`VR_AUTOPROF=1`, 4 Hz main-thread stack sampler, `<0.1%` overhead, zero CUDA sync) with sliding-window live `[ALERT]` emission: `PYTHON_OVERHEAD`, `CUDA_HOST_SYNC`, `VRAM_MONOTONIC_LEAK`, and `GPU_UNDERUTILIZED`.
   - Attributes GPU small-matrix stalls to `cusolver_linalg`, tracks `[step-hb]` phase timelines, and emits machine-readable `perf_ticket.json` + Markdown summaries.

@@ -26,6 +26,11 @@ from velarun.worker.ipc_schema import (
     write_ack_msg,
     write_ctrl_msg,
 )
+from velarun.worker.bench import (
+    ArmBenchSummary,
+    InterleavedBenchReport,
+    interleaved_cuda_bench,
+)
 from velarun.worker.io import atomic_write_json, atomic_write_text, replace_with_retry
 from velarun.worker.linalg import batched_gram_svdvals, batched_top_r_left_singular, cholesky_qr
 from velarun.worker.nogo import (
@@ -87,6 +92,7 @@ from velarun.worker.torch_guard import (
 )
 
 __all__ = [
+    "ArmBenchSummary",
     "ArmNoGoMonitor",
     "ByteBudgetCache",
     "DEADLINE_EXIT_CODE",
@@ -94,6 +100,7 @@ __all__ = [
     "EVAL_BS_ACK_ENV",
     "EVAL_BS_CTRL_ENV",
     "FLASH_ATTN_EXIT_CODE",
+    "InterleavedBenchReport",
     "NOGO_EXIT_CODE",
     "NOGO_GROUP_ENV",
     "NOGO_JOB_ENV",
@@ -129,6 +136,7 @@ __all__ = [
     "exact_mcnemar_two_sided",
     "flash_attn_guard",
     "get_process_memory_gc",
+    "interleaved_cuda_bench",
     "is_cuda_oom",
     "is_nogo_triggered",
     "left_pad_encode",

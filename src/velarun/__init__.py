@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.16.0"
+__version__ = "0.17.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -232,12 +232,14 @@ from velarun.worker import (
     NOGO_SCOPE_ENV,
     NOGO_SIGNAL_ENV,
     VALID_NOGO_SCOPES,
+    ArmBenchSummary,
     ArmNoGoMonitor,
     ByteBudgetCache,
     CtrlCommand,
     DeltaPpGate,
     EvalBatchClient,
     FlashAttentionEvictedError,
+    InterleavedBenchReport,
     NoGoTriggeredError,
     OomBackoffConfig,
     ProcessMemoryGC,
@@ -260,6 +262,7 @@ from velarun.worker import (
     exact_mcnemar_two_sided,
     flash_attn_guard,
     get_process_memory_gc,
+    interleaved_cuda_bench,
     is_cuda_oom,
     is_nogo_triggered,
     left_pad_encode,
@@ -292,6 +295,7 @@ from velarun.worker import (
 __all__ = [
     "__version__",
     "AdaptiveTaskPlugin",
+    "ArmBenchSummary",
     "ArmExperimentRunner",
     "ArmNoGoMonitor",
     "ArmRunContext",
@@ -338,6 +342,7 @@ __all__ = [
     "IS_COLAB",
     "IS_LOCAL",
     "IS_VAST",
+    "InterleavedBenchReport",
     "IsolatedChainSummary",
     "IsolatedGroupResult",
     "IsolatedModelGroupRunner",
@@ -447,6 +452,7 @@ __all__ = [
     "gpu_lock_key",
     "host_avail_ram_gb",
     "install_clean_console",
+    "interleaved_cuda_bench",
     "is_bootstrap_warm",
     "is_colab",
     "is_local",
