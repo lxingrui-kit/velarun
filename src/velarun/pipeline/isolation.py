@@ -132,6 +132,7 @@ class TaskAuditReport:
     tainted: bool = False
     taint_reasons: list[str] = field(default_factory=list)
     stripped_hooks: int = 0
+    cleared_param_grads: int = 0
     restored_forward_patches: int = 0
     restored_module_patches: int = 0
     restored_globals: list[str] = field(default_factory=list)
@@ -148,6 +149,7 @@ class TaskAuditReport:
             "tainted": bool(self.tainted),
             "taint_reasons": list(self.taint_reasons),
             "stripped_hooks": int(self.stripped_hooks),
+            "cleared_param_grads": int(self.cleared_param_grads),
             "restored_forward_patches": int(self.restored_forward_patches),
             "restored_module_patches": int(self.restored_module_patches),
             "restored_globals": list(self.restored_globals),
@@ -405,6 +407,16 @@ class TaskSandbox:
                             else:
                                 md["forward"] = orig_f
                             rep.restored_forward_patches += 1
+
+        # 1b. Clear any leaked parameter `.grad` buffers left behind by backward/attribution probes
+        if model is not None and callable(getattr(model, "parameters", None)):
+            try:
+                for p in model.parameters():
+                    if getattr(p, "grad", None) is not None:
+                        p.grad = None
+                        rep.cleared_param_grads += 1
+            except Exception:
+                pass
 
         # 2. Audit & restore module-level kernel monkeypatches (e.g. `mamba2_chunk_scan`, `chunk_gated_delta_rule`)
         for mod_obj, attr_name, orig_val in snap.mod_attrs:
