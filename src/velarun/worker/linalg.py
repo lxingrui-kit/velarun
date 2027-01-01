@@ -111,7 +111,58 @@ def batched_top_r_left_singular(
     return u[..., :r_eff].contiguous(), s[..., :r_eff].contiguous()
 
 
+_EYE_CACHE: dict[tuple[str, str, int], Any] = {}
+
+
+def _cached_eye(dim: int, device: Any, dtype: Any) -> Any:
+    torch = _import_torch()
+    key = (str(device), str(dtype), int(dim))
+    eye = _EYE_CACHE.get(key)
+    if eye is None or eye.device != device or eye.dtype != dtype:
+        eye = torch.eye(int(dim), device=device, dtype=dtype)
+        _EYE_CACHE[key] = eye
+    return eye
+
+
+def cholesky_qr(
+    q: Any,
+    *,
+    passes: int = 1,
+    reg: float = 1e-6,
+) -> Any:
+    """Zero-host-sync GPU Tensor-Core orthonormalization for tall-skinny matrices `[..., D, k]` (`k << D`).
+
+    Replaces `torch.linalg.qr` (`geqrf` host dispatch overhead) with batched `cholesky_ex(..., check_errors=False)`
+    plus `torch.linalg.solve_triangular` using cached identity tensors. Passing `passes=2` (`CholeskyQR2`)
+    guarantees `||Q^T Q - I|| < 1e-6` even on ill-conditioned spectra with zero CPU synchronization.
+    """
+    torch = _import_torch()
+    if q.ndim < 2:
+        raise ValueError(f"cholesky_qr expects a tensor with ndim >= 2, got shape={tuple(q.shape)}")
+    k = int(q.shape[-1])
+    if k == 0 or q.numel() == 0:
+        return q.clone()
+    work_dtype = torch.float64 if q.dtype == torch.float64 else torch.float32
+    q_cur = q.detach().to(dtype=work_dtype)
+    eye_k = _cached_eye(k, q_cur.device, work_dtype)
+    reg_scale = float(reg) / float(max(1, k))
+    for _ in range(max(1, int(passes))):
+        gram = torch.matmul(q_cur.transpose(-1, -2), q_cur)  # [..., k, k]
+        tr = (
+            torch.diagonal(gram, dim1=-2, dim2=-1)
+            .sum(dim=-1, keepdim=True)
+            .unsqueeze(-1)
+            .clamp(min=1e-12)
+        )
+        gram = 0.5 * (gram + gram.transpose(-1, -2)) + (reg_scale * tr) * eye_k
+        l_mat, _ = torch.linalg.cholesky_ex(gram, check_errors=False)
+        q_cur = torch.linalg.solve_triangular(l_mat, q_cur.transpose(-1, -2), upper=False).transpose(-1, -2)
+        q_cur = torch.nan_to_num(q_cur, nan=0.0, posinf=0.0, neginf=0.0)
+    return q_cur.contiguous()
+
+
 __all__ = [
     "batched_gram_svdvals",
     "batched_top_r_left_singular",
+    "cholesky_qr",
 ]

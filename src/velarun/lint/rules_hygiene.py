@@ -724,7 +724,7 @@ def check_hygiene_node(
                 if kw_name == "resident_group":
                     if not (ok_c and (val is None or val == "")):
                         has_res_grp = True
-                elif kw_name == "entry":
+                elif kw_name in ("entry", "stream_entry"):
                     if not (ok_c and (val is None or val == "")):
                         has_entry = True
                 elif kw_name == "cpu":

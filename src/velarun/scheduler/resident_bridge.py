@@ -232,11 +232,11 @@ def coalesce_resident_jobs(
     orig_by_name = {j.name: j for j in orig_jobs}
     manifest_idx = {j.name: i for i, j in enumerate(orig_jobs)}
 
-    # 1. Detect duplicate-weight black-box CLI jobs (non-CPU, no `entry`)
+    # 1. Detect duplicate-weight black-box CLI jobs (non-CPU, no `entry` / `stream_entry`)
     cli_groups: dict[str, list[str]] = {}
     cli_display_label: dict[str, str] = {}
     for j in orig_jobs:
-        if j.cpu or j.entry:
+        if j.cpu or j.entry or j.stream_entry:
             continue
         raw_lbl = j.resident_group.strip() or (resolve_job_model_key(j, plugin) or "")
         norm_k = normalize_model_key(raw_lbl)
@@ -250,8 +250,8 @@ def coalesce_resident_jobs(
         if len(names) >= 2
     }
 
-    # 2. Identify declarative `entry=` GPU jobs
-    entry_jobs = [j for j in orig_jobs if (not j.cpu) and bool(j.entry)]
+    # 2. Identify declarative `entry=` / `stream_entry=` GPU jobs
+    entry_jobs = [j for j in orig_jobs if (not j.cpu) and (bool(j.entry) or bool(j.stream_entry))]
     if not entry_jobs:
         return CoalesceResult(
             jobs=orig_jobs,
@@ -370,6 +370,7 @@ def coalesce_resident_jobs(
             spec_tasks.append({
                 "name": j.name,
                 "entry": j.entry,
+                "stream_entry": j.stream_entry,
                 "payload": dict(j.payload or {}),
                 "done": list(j.done),
                 "out": j.out,
@@ -584,12 +585,55 @@ def _all_done_files_present(done_files: Sequence[str], workdir: str) -> bool:
     return True
 
 
+def _stream_builder_needs_ctx(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(params) >= 2:
+        return True
+    if len(params) == 1:
+        return params[0].name.lower() in ("ctx", "context", "resident_ctx", "model_ctx")
+    return False
+
+
+def _invoke_stream_builder(fn: Callable[..., Any], payload: dict[str, Any], ctx: Any | None = None) -> Any:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return fn(payload) if ctx is None else fn(ctx, payload)
+    params = [
+        p
+        for p in sig.parameters.values()
+        if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+    ]
+    if len(params) == 0:
+        return fn()
+    if len(params) == 1:
+        p0 = params[0].name.lower()
+        if p0 in ("ctx", "context", "resident_ctx", "model_ctx"):
+            return fn(ctx)
+        return fn(payload)
+    p0 = params[0].name.lower()
+    if p0 in ("payload", "spec", "cfg", "config", "args", "task_payload"):
+        return fn(payload, ctx)
+    return fn(ctx, payload)
+
+
 def _run_spec(spec_path: str) -> int:
+    from velarun.pipeline.eval_runner import StreamTaskSpec, run_celeris_fused_stream
     from velarun.pipeline.resident import (
         ResidentChainRunner,
         ResidentTaskSpec,
         TaintedWorkerExit,
+        _coerce_model_context,
     )
+    from velarun.scheduler.prewarm_barrier import PREWARM_ABORT_EXIT_CODE, await_gpu_turn
     from velarun.worker.batch_client import EvalBatchClient
     from velarun.worker.ipc_schema import EVAL_BS_CTRL_ENV
 
@@ -602,17 +646,32 @@ def _run_spec(spec_path: str) -> int:
     if os.path.isdir(workdir):
         os.chdir(workdir)
 
+    synth_name = str(spec.get("synthetic_name") or "")
     model_id = str(spec.get("model_id") or "")
     loader_spec = str(spec.get("loader") or "").strip()
     report_path = str(spec.get("report_path") or "")
     tasks_raw = list(spec.get("tasks") or ())
 
+    # Phase 0 (Zero-VRAM CPU/IO prewarm): resolve callables, prefetch HF files + PageCache, prep CPU streams!
     loader_fn = _resolve_callable(loader_spec) if loader_spec else default_hf_loader
-    batch_ctl = (
-        EvalBatchClient(initial_batch_size=1, tag="[ResidentWorker]")
-        if os.environ.get(EVAL_BS_CTRL_ENV, "").strip()
-        else None
-    )
+    resolved_entries: dict[str, Callable[..., Any]] = {}
+    resolved_streams: dict[str, Callable[..., Any]] = {}
+    prebuilt_streams: dict[str, StreamTaskSpec] = {}
+    for t_doc in tasks_raw:
+        t_nm = str(t_doc["name"])
+        ep = str(t_doc.get("entry") or "").strip()
+        sp = str(t_doc.get("stream_entry") or "").strip()
+        if ep:
+            resolved_entries[t_nm] = _resolve_callable(ep)
+        if sp:
+            sfn = _resolve_callable(sp)
+            resolved_streams[t_nm] = sfn
+            if not _stream_builder_needs_ctx(sfn):
+                t_done = list(t_doc.get("done") or ())
+                if not _all_done_files_present(t_done, workdir):
+                    built = _invoke_stream_builder(sfn, dict(t_doc.get("payload") or {}), ctx=None)
+                    if isinstance(built, StreamTaskSpec):
+                        prebuilt_streams[t_nm] = built
 
     env_pf = os.environ.get("VR_RESIDENT_PREFETCH", "").strip().lower()
     if env_pf in ("0", "false", "no", "off"):
@@ -622,20 +681,42 @@ def _run_spec(spec_path: str) -> int:
     else:
         prefetch_enabled = (not bool(loader_spec)) and (not model_id.startswith("__solo__:"))
 
+    prefetched_local_path: str | None = None
+    if prefetch_enabled and model_id and not model_id.startswith("__solo__:"):
+        try:
+            from velarun.models.download import resolve_model_path
+            from velarun.pipeline.prefetch import prewarm_safetensors_pagecache
+
+            prefetched_local_path = resolve_model_path(model_id)
+            if prefetched_local_path:
+                prewarm_safetensors_pagecache(prefetched_local_path)
+        except Exception:
+            prefetched_local_path = None
+
+    # Zero-VRAM Tail-Overlap Barrier: wait here until Scheduler frees GPU 100% and signals "go"!
+    if not await_gpu_turn(label=synth_name or model_id):
+        return PREWARM_ABORT_EXIT_CODE
+
+    batch_ctl = (
+        EvalBatchClient(initial_batch_size=1, tag="[ResidentWorker]")
+        if os.environ.get(EVAL_BS_CTRL_ENV, "").strip()
+        else None
+    )
+
     completed_records: list[dict[str, Any]] = []
     skipped_done: list[str] = []
     skipped_upstream: list[str] = []
     failed_map: dict[str, str] = {}
     failed_or_skipped_internal: set[str] = set()
 
-    def _write_report(*, model_loads: int = 0, hot_switches: int = 0, taint_recycles: int = 0) -> None:
+    def _write_report(*, model_loads: int = 0, hot_switches: int = 0, taint_recycles: int = 0, fused_streams: int = 0) -> None:
         if not report_path:
             return
         try:
             atomic_write_json(
                 report_path,
                 {
-                    "synthetic_name": str(spec.get("synthetic_name") or ""),
+                    "synthetic_name": synth_name,
                     "model_id": model_id,
                     "completed": completed_records,
                     "skipped_done": skipped_done,
@@ -644,16 +725,101 @@ def _run_spec(spec_path: str) -> int:
                     "model_loads": int(model_loads),
                     "hot_switches": int(hot_switches),
                     "taint_recycles": int(taint_recycles),
+                    "fused_streams": int(fused_streams),
                 },
                 indent=2,
             )
         except OSError:
             pass
 
+    # Fast Path: All tasks in this resident wave are `stream_entry` with no internal DAG barriers ->
+    # fuse ALL of them into ONE continuous `run_celeris_fused_stream()` batch (ZERO tail waste!).
+    all_pure_streams = bool(tasks_raw) and all(
+        bool(t.get("stream_entry")) and not bool(t.get("entry")) and not bool(t.get("internal_after"))
+        for t in tasks_raw
+    )
+    if all_pure_streams:
+        pending_stream_docs: list[dict[str, Any]] = []
+        for t_doc in tasks_raw:
+            t_nm = str(t_doc["name"])
+            if _all_done_files_present(list(t_doc.get("done") or ()), workdir):
+                skipped_done.append(t_nm)
+            else:
+                pending_stream_docs.append(t_doc)
+        if not pending_stream_docs:
+            _write_report(model_loads=0, fused_streams=0)
+            return 0
+
+        t_f0 = time.perf_counter()
+        raw_loaded = loader_fn(model_id, prefetched_local_path)
+        ld_s = time.perf_counter() - t_f0
+        ctx = _coerce_model_context(raw_loaded, model_id=model_id, local_model_path=prefetched_local_path, load_s=ld_s)
+        if batch_ctl is not None and isinstance(ctx.extras, dict):
+            ctx.extras["eval_batch_client"] = batch_ctl
+
+        stream_specs: list[StreamTaskSpec] = []
+        doc_by_spec_name: dict[str, str] = {}
+        try:
+            for t_doc in pending_stream_docs:
+                t_nm = str(t_doc["name"])
+                sp_obj = prebuilt_streams.get(t_nm)
+                if sp_obj is None:
+                    sfn = resolved_streams[t_nm]
+                    sp_obj = _invoke_stream_builder(sfn, dict(t_doc.get("payload") or {}), ctx=ctx)
+                if not isinstance(sp_obj, StreamTaskSpec):
+                    raise TypeError(
+                        f"stream_entry for task {t_nm!r} must return StreamTaskSpec, got {type(sp_obj).__name__}"
+                    )
+                stream_specs.append(sp_obj)
+                doc_by_spec_name[sp_obj.name] = t_nm
+
+            names_disp = "+".join(s.name for s in stream_specs)
+            print(
+                f"\n[ResidentWorker] (1/{len(stream_specs)}) Task={names_disp} | model={model_id} [FUSED-STREAM]",
+                flush=True,
+            )
+            t_run0 = time.perf_counter()
+            run_celeris_fused_stream(
+                stream_specs,
+                model=ctx.model,
+                tokenizer=ctx.tokenizer,
+                engine=ctx.engine,
+                batch_ctl=batch_ctl,
+                phase=synth_name or names_disp,
+            )
+            tot_run_s = time.perf_counter() - t_run0
+            per_s = round(tot_run_s / max(1, len(stream_specs)), 3)
+            for sp_obj in stream_specs:
+                completed_records.append({"name": doc_by_spec_name[sp_obj.name], "elapsed_s": per_s})
+            _write_report(model_loads=1, hot_switches=max(0, len(stream_specs) - 1), fused_streams=len(stream_specs))
+            return 0
+        except BaseException as exc:
+            err_s = f"{type(exc).__name__}: {exc}"
+            for t_doc in pending_stream_docs:
+                t_nm = str(t_doc["name"])
+                if not any(c["name"] == t_nm for c in completed_records):
+                    failed_map[t_nm] = err_s
+            _write_report(model_loads=1, fused_streams=len(stream_specs))
+            raise
+        finally:
+            try:
+                ctx.close_engine()
+            except Exception:
+                pass
+            ctx.model = None
+            ctx.tokenizer = None
+            try:
+                from velarun.worker.torch_guard import clear_cuda
+
+                clear_cuda(release_workspaces=True)
+            except Exception:
+                pass
+
     resident_specs: list[ResidentTaskSpec] = []
     for t_doc in tasks_raw:
         t_name = str(t_doc["name"])
-        t_entry = str(t_doc["entry"])
+        t_entry = str(t_doc.get("entry") or "")
+        t_stream = str(t_doc.get("stream_entry") or "")
         t_payload = dict(t_doc.get("payload") or {})
         t_done = list(t_doc.get("done") or ())
         t_int_after = list(t_doc.get("internal_after") or ())
@@ -663,7 +829,9 @@ def _run_spec(spec_path: str) -> int:
                 return None
             return lambda _df=df: _all_done_files_present(_df, workdir)
 
-        def _make_run_fn(nm: str, ep: str, pl: dict[str, Any], int_deps: list[str]) -> Callable[[Any, Any], Any]:
+        def _make_run_fn(
+            nm: str, ep: str, sp: str, pl: dict[str, Any], int_deps: list[str]
+        ) -> Callable[[Any, Any], Any]:
             def _run(ctx: Any, _dataset: Any) -> Any:
                 blocked_by = [d for d in int_deps if d in failed_or_skipped_internal]
                 if blocked_by:
@@ -676,7 +844,17 @@ def _run_spec(spec_path: str) -> int:
                     return None
                 if batch_ctl is not None and hasattr(ctx, "extras") and isinstance(ctx.extras, dict):
                     ctx.extras["eval_batch_client"] = batch_ctl
-                fn = _resolve_callable(ep)
+                if sp and not ep:
+                    sp_obj = prebuilt_streams.get(nm) or _invoke_stream_builder(resolved_streams[nm], pl, ctx=ctx)
+                    return run_celeris_fused_stream(
+                        [sp_obj],
+                        model=ctx.model,
+                        tokenizer=ctx.tokenizer,
+                        engine=ctx.engine,
+                        batch_ctl=batch_ctl,
+                        phase=nm,
+                    )
+                fn = resolved_entries.get(nm) or _resolve_callable(ep)
                 return _invoke_task_entry(fn, ctx, pl)
 
             return _run
@@ -685,7 +863,7 @@ def _run_spec(spec_path: str) -> int:
             ResidentTaskSpec(
                 name=t_name,
                 model_id=model_id,
-                run_fn=_make_run_fn(t_name, t_entry, t_payload, t_int_after),
+                run_fn=_make_run_fn(t_name, t_entry, t_stream, t_payload, t_int_after),
                 is_done_fn=_make_is_done(t_done),
                 payload=t_payload,
             )
@@ -700,9 +878,12 @@ def _run_spec(spec_path: str) -> int:
         failed_map[task.name] = f"{type(exc).__name__}: {exc}"
         failed_or_skipped_internal.add(task.name)
 
+    def _loader_with_prefetched(mid: str, lp: str | None = None) -> Any:
+        return loader_fn(mid, lp or prefetched_local_path)
+
     runner = ResidentChainRunner(
-        model_loader=loader_fn,
-        prefetch_enabled=prefetch_enabled,
+        model_loader=_loader_with_prefetched,
+        prefetch_enabled=(prefetch_enabled and prefetched_local_path is None),
         isolate_errors=True,
         batch_ctl=batch_ctl,
         on_task_complete=_on_complete,

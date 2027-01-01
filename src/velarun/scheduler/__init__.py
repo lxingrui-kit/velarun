@@ -9,6 +9,7 @@ from velarun.scheduler import (
     monitor,
     perf,
     planner,
+    prewarm_barrier,
     process_runner,
     resident_bridge,
     retry_policy,
@@ -75,6 +76,12 @@ from velarun.scheduler.plugin import (
     eval_rung_eff,
     load_plugin,
 )
+from velarun.scheduler.prewarm_barrier import (
+    PREWARM_ABORT_EXIT_CODE,
+    await_gpu_turn,
+    is_card_in_tail,
+    is_job_prewarm_capable,
+)
 from velarun.scheduler.resident_bridge import (
     CoalesceResult,
     CoalescedGroup,
@@ -101,6 +108,7 @@ __all__ = [
     "Manifest",
     "ManifestError",
     "NOGO_EXIT_CODE",
+    "PREWARM_ABORT_EXIT_CODE",
     "RAM_PRESSURE_RECYCLE_EXIT_CODE",
     "RunResult",
     "SchedOptions",
@@ -110,6 +118,7 @@ __all__ = [
     "TaskPlugin",
     "Variant",
     "admission",
+    "await_gpu_turn",
     "batch_control",
     "budget",
     "build_edges",
@@ -126,6 +135,8 @@ __all__ = [
     "gpu",
     "host_avail_ram_gb",
     "hot_ctrl",
+    "is_card_in_tail",
+    "is_job_prewarm_capable",
     "is_model_load_oom_log",
     "is_oom_log",
     "lane_marginal_weight",
@@ -141,6 +152,7 @@ __all__ = [
     "plan_admit",
     "planner",
     "predict_vram_gb",
+    "prewarm_barrier",
     "process_runner",
     "ranks_s",
     "raw_remaining_session_s",

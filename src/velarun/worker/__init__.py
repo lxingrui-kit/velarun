@@ -27,7 +27,7 @@ from velarun.worker.ipc_schema import (
     write_ctrl_msg,
 )
 from velarun.worker.io import atomic_write_json, atomic_write_text, replace_with_retry
-from velarun.worker.linalg import batched_gram_svdvals, batched_top_r_left_singular
+from velarun.worker.linalg import batched_gram_svdvals, batched_top_r_left_singular, cholesky_qr
 from velarun.worker.nogo import (
     NOGO_EXIT_CODE,
     NOGO_GROUP_ENV,
@@ -121,6 +121,7 @@ __all__ = [
     "batched_gram_svdvals",
     "batched_top_r_left_singular",
     "check_session_deadline",
+    "cholesky_qr",
     "clear_cuda",
     "collect_eos_ids",
     "emit_eval_heartbeat",

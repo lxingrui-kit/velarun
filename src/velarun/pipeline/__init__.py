@@ -12,6 +12,8 @@ from velarun.pipeline.checkpoint import (
 from velarun.pipeline.engine import Pipeline, PipelineContext, PipelineError, StageResult
 from velarun.pipeline.eval_runner import (
     PartialHeartbeatThread,
+    StreamTaskSpec,
+    run_celeris_fused_stream,
     run_celeris_resumable_eval,
     run_resumable_eval,
 )
@@ -96,6 +98,7 @@ __all__ = [
     "Stage",
     "StagePrefetchSpec",
     "StageResult",
+    "StreamTaskSpec",
     "TaintedWorkerExit",
     "TaskAuditReport",
     "TaskIsolationPolicy",
@@ -113,6 +116,7 @@ __all__ = [
     "render_experiment_verdict_md",
     "reset_managed_engine",
     "round_half_even",
+    "run_celeris_fused_stream",
     "run_celeris_resumable_eval",
     "run_resumable_eval",
     "sanitize_json",

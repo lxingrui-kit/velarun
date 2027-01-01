@@ -1,7 +1,7 @@
 """VelaRun: reusable Vast.ai / RunPod / Colab GPU runtime, modular resource scheduler, profiler & pipeline platform."""
 from __future__ import annotations
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 from velarun.data import DatasetRegistry, TaskDataInterface
 from velarun.host import (
@@ -119,6 +119,7 @@ from velarun.pipeline import (
     Stage,
     StagePrefetchSpec,
     StageResult,
+    StreamTaskSpec,
     TaintedWorkerExit,
     TaskAuditReport,
     TaskIsolationPolicy,
@@ -135,6 +136,7 @@ from velarun.pipeline import (
     render_experiment_verdict_md,
     reset_managed_engine,
     round_half_even,
+    run_celeris_fused_stream,
     run_celeris_resumable_eval,
     run_resumable_eval,
     sanitize_json,
@@ -164,6 +166,7 @@ from velarun.scheduler import (
     DEADLINE_EXIT_CODE,
     FLASH_EVICT_EXIT_CODE,
     NOGO_EXIT_CODE,
+    PREWARM_ABORT_EXIT_CODE,
     RAM_PRESSURE_RECYCLE_EXIT_CODE,
     TAINTED_RECYCLE_EXIT_CODE,
     AdaptiveTaskPlugin,
@@ -185,6 +188,7 @@ from velarun.scheduler import (
     ShapeKey,
     TaskPlugin,
     Variant,
+    await_gpu_turn,
     coalesce_resident_jobs,
     default_hf_loader,
     eval_rung_eff,
@@ -248,6 +252,7 @@ from velarun.worker import (
     batched_gram_svdvals,
     batched_top_r_left_singular,
     check_session_deadline,
+    cholesky_qr,
     clear_cuda,
     collect_eos_ids,
     emit_eval_heartbeat,
@@ -359,6 +364,7 @@ __all__ = [
     "PipelineContext",
     "PipelineError",
     "PrefetchResult",
+    "PREWARM_ABORT_EXIT_CODE",
     "RAM_PRESSURE_RECYCLE_EXIT_CODE",
     "RamCheckResult",
     "ReadyRegistry",
@@ -377,6 +383,7 @@ __all__ = [
     "Stage",
     "StagePrefetchSpec",
     "StageResult",
+    "StreamTaskSpec",
     "SyncConfig",
     "TAINTED_RECYCLE_EXIT_CODE",
     "TaintedWorkerExit",
@@ -398,8 +405,10 @@ __all__ = [
     "append_partial_records",
     "atomic_write_json",
     "atomic_write_text",
+    "await_gpu_turn",
     "build_worker_env",
     "check_gpu_preempt_request",
+    "cholesky_qr",
     "clear_cuda",
     "clear_gpu_preempt_request",
     "disk_avail_gb",
@@ -490,6 +499,7 @@ __all__ = [
     "resource_scope",
     "round_half_even",
     "run_batch",
+    "run_celeris_fused_stream",
     "run_celeris_resumable_eval",
     "run_resumable_eval",
     "runlog",

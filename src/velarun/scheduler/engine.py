@@ -80,6 +80,16 @@ from velarun.scheduler.process_runner import (
     parse_oom_gb,
     run_one,
 )
+from velarun.scheduler.prewarm_barrier import (
+    PREWARM_ABORT_EXIT_CODE,
+    PREWARM_GATE_ENV,
+    PREWARM_READY_ENV,
+    cleanup_prewarm_files,
+    create_prewarm_gate,
+    is_card_in_tail,
+    is_job_prewarm_capable,
+    signal_prewarm_gate,
+)
 from velarun.scheduler.retry_policy import JobRetryState, drop_dead_profile as _drop_dead_profile
 from velarun.scheduler.resident_bridge import (
     CoalesceResult,
@@ -115,6 +125,8 @@ class SchedOptions:
     max_per_card: int = 0
     max_same_model_per_card: int = 2
     coalesce_resident: bool = True
+    enable_tail_prewarm: bool = True
+    prewarm_lead_s: float = 60.0
     oom_retries: int = 2
     retry_backoff_s: float = 2.0
     admit_retry_s: float = 1.0
@@ -476,6 +488,8 @@ def run_batch(
     max_per_card: int = 0,
     max_same_model_per_card: int = 2,
     coalesce_resident: bool = True,
+    enable_tail_prewarm: bool = True,
+    prewarm_lead_s: float = 60.0,
     oom_retries: int = 2,
     retry_backoff_s: float = 2.0,
     admit_retry_s: float = 1.0,
@@ -540,6 +554,7 @@ def run_batch(
         ("resident_coalesced_waves", 0),
         ("resident_coalesced_members", 0),
         ("duplicate_cli_model_groups", {}),
+        ("tail_prewarms", 0),
     ):
         st.setdefault(k, default)
 
@@ -733,6 +748,7 @@ def run_batch(
     skipped_set: set[str] = set()
 
     inflight: dict[Future, dict[str, Any]] = {}
+    prewarming_by_card: dict[int, dict[str, Any]] = {}
     acct_used: dict[int, float] = {g: 0.0 for g in card_ids}
     running_cnt: dict[int, int] = {g: 0 for g in card_ids}
     running_models: dict[int, set[str]] = {g: set() for g in card_ids}
@@ -802,6 +818,7 @@ def run_batch(
         if scope == "run":
             st["nogo_triggered"] = True
             nogo_applied_run = True
+            _abort_all_prewarms()
             for nm in list(pending):
                 _mark_pending_skipped(nm)
             for m_inf in inflight.values():
@@ -962,7 +979,58 @@ def run_batch(
                         _mark_pending_skipped(nm)
                         changed = True
 
-    def _submit_job(job: Job, dev: int, var: Variant, cost_gb: float, *, vram_budget_gb: float | None = None) -> None:
+    def _abort_all_prewarms() -> None:
+        for _d_pw, _m_pw in list(prewarming_by_card.items()):
+            _m_pw["prewarm_aborted"] = True
+            signal_prewarm_gate(str(_m_pw.get("gate_path") or ""), "abort")
+
+    def _promote_prewarm_job(dev: int) -> bool:
+        """Promote a CPU/IO-prewarmed job on `dev` to active GPU ownership and release its barrier."""
+        meta_pw = prewarming_by_card.pop(dev, None)
+        if meta_pw is None:
+            return False
+        fut_pw: Future = meta_pw["fut"]
+        if fut_pw.done():
+            # Already exited before promotion; let main loop reap it cleanly.
+            prewarming_by_card[dev] = meta_pw
+            return False
+        job_pw: Job = meta_pw["job"]
+        cost_pw = float(meta_pw["cost"])
+        var_pw: Variant = meta_pw["variant"]
+        ctrl_pw = meta_pw["ctrl"]
+        meta_pw["prewarm"] = False
+        meta_pw["started"] = time.monotonic()
+        meta_pw["lanes_at_start"] = 1
+        acct_used[dev] = acct_used.get(dev, 0.0) + cost_pw
+        running_cnt[dev] = running_cnt.get(dev, 0) + 1
+        mk_pw = job_model_keys.get(job_pw.name)
+        if mk_pw:
+            running_models[dev].add(mk_pw)
+            launched_models.add(mk_pw)
+        if job_pw.group:
+            running_groups[job_pw.group] = running_groups.get(job_pw.group, 0) + 1
+        inflight[fut_pw] = meta_pw
+        monitor.register_job(
+            job_pw.name,
+            {
+                "gpu": dev, "started": meta_pw["started"], "started_wall": time.time(),
+                "vram_est": cost_pw, "live_peak_gb": 0.0, "eval_ctrl": ctrl_pw,
+                "cur_bs": ctrl_pw.cur_bs if ctrl_pw else (var_pw.micro_bs or None),
+            },
+        )
+        last_launch_ts[dev] = time.monotonic()
+        signal_prewarm_gate(str(meta_pw.get("gate_path") or ""), "go")
+        return True
+
+    def _submit_job(
+        job: Job,
+        dev: int,
+        var: Variant,
+        cost_gb: float,
+        *,
+        vram_budget_gb: float | None = None,
+        prewarm_mode: bool = False,
+    ) -> None:
         nonlocal running_cpu_jobs
         ctrl: EvalBatchController | None = None
         hot_st: BatchPolicyState | None = None
@@ -1049,6 +1117,12 @@ def run_batch(
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
         if warm_bs_override is not None:
             env["VR_WARM_EVAL_BS"] = str(int(warm_bs_override))
+        gate_path: str | None = None
+        ready_path: str | None = None
+        if prewarm_mode and (not job.cpu) and runner is None:
+            gate_path, ready_path = create_prewarm_gate(log_dir, job.name)
+            env[PREWARM_GATE_ENV] = gate_path
+            env[PREWARM_READY_ENV] = ready_path
         if (not job.cpu) and dev in lock_coord.held_locks:
             env[gpu_lock_mod.GPU_LOCK_HELD_ENV] = gpu_lock_mod.format_held_env_value(
                 lock_coord.held_locks[dev], env.get(gpu_lock_mod.GPU_LOCK_HELD_ENV)
@@ -1121,6 +1195,20 @@ def run_batch(
                 cancel_event=cancel_ev, ram_recycle_event=ram_recycle_ev,
             )
 
+        if prewarm_mode and (not job.cpu):
+            meta_pw = {
+                "fut": fut, "name": job.name, "job": job, "gpu": dev, "variant": var,
+                "cost": cost_gb, "vram_budget_gb": vram_budget_gb, "started": time.monotonic(),
+                "ctrl": ctrl, "hot_state": hot_st, "lanes_at_start": 1,
+                "hs_path": hs_path, "worker_tmpdir": worker_tmpdir,
+                "gate_path": gate_path, "ready_path": ready_path,
+                "cancel_event": cancel_ev, "ram_recycle_event": ram_recycle_ev,
+                "ram_recycle_requested": False, "nogo_cancelled": False, "gpu_preempted": False,
+                "prewarm": True, "prewarm_aborted": False,
+            }
+            prewarming_by_card[dev] = meta_pw
+            return
+
         lanes_now = 1
         if job.cpu:
             running_cpu_jobs += 1
@@ -1137,12 +1225,14 @@ def run_batch(
             launched_models.add(job_model_keys[job.name])
 
         meta = {
-            "name": job.name, "job": job, "gpu": -1 if job.cpu else dev, "variant": var,
+            "fut": fut, "name": job.name, "job": job, "gpu": -1 if job.cpu else dev, "variant": var,
             "cost": cost_gb, "vram_budget_gb": vram_budget_gb, "started": time.monotonic(),
             "ctrl": ctrl, "hot_state": hot_st, "lanes_at_start": lanes_now,
             "hs_path": hs_path, "worker_tmpdir": worker_tmpdir,
+            "gate_path": gate_path, "ready_path": ready_path,
             "cancel_event": cancel_ev, "ram_recycle_event": ram_recycle_ev,
             "ram_recycle_requested": False, "nogo_cancelled": False, "gpu_preempted": False,
+            "prewarm": False, "prewarm_aborted": False,
         }
         inflight[fut] = meta
         monitor.register_job(
@@ -1157,7 +1247,52 @@ def run_batch(
             last_launch_ts[dev] = time.monotonic()
 
     try:
-        while pending or inflight:
+        while pending or inflight or prewarming_by_card:
+            # 0. Reap any prewarming child that exited BEFORE promotion (aborted cleanly or failed during CPU prep)
+            for dev_pw, meta_pw in list(prewarming_by_card.items()):
+                fut_pw: Future = meta_pw["fut"]
+                if not fut_pw.done():
+                    continue
+                prewarming_by_card.pop(dev_pw, None)
+                job_pw: Job = meta_pw["job"]
+                try:
+                    _nm, ok_pw, el_pw, lp_pw, _pid, rc_pw = fut_pw.result()
+                except Exception as exc_pw:
+                    ok_pw, el_pw, lp_pw, rc_pw = False, time.monotonic() - meta_pw["started"], "", 1
+                    print(f"[vr-par] prewarm exception for {job_pw.name}: {exc_pw}", file=sys.stderr, flush=True)
+                if meta_pw.get("ctrl") is not None:
+                    meta_pw["ctrl"].cleanup()
+                if meta_pw.get("hs_path") and os.path.exists(meta_pw["hs_path"]):
+                    try:
+                        os.remove(meta_pw["hs_path"])
+                    except OSError:
+                        pass
+                cleanup_prewarm_files(meta_pw.get("gate_path"), meta_pw.get("ready_path"))
+                if meta_pw.get("worker_tmpdir"):
+                    shutil.rmtree(meta_pw["worker_tmpdir"], ignore_errors=True)
+                if rc_pw == PREWARM_ABORT_EXIT_CODE or meta_pw.get("prewarm_aborted"):
+                    _mark_pending_skipped(job_pw.name)
+                elif ok_pw:
+                    if job_pw.name in coalesce_res.groups_by_synth:
+                        _expand_coalesced_outcome(job_pw, ok=True, elapsed_s=el_pw, log_path=lp_pw, rc=rc_pw)
+                    else:
+                        done_list.append((job_pw.name, round(el_pw, 3)))
+                        done_set.add(job_pw.name)
+                        if on_job_done:
+                            on_job_done(job_pw.name, True, el_pw, rc_pw)
+                else:
+                    rsn_pw = f"prewarm_failed (rc={rc_pw})"
+                    if job_pw.name in coalesce_res.groups_by_synth:
+                        _expand_coalesced_outcome(job_pw, ok=False, elapsed_s=el_pw, log_path=lp_pw, rc=rc_pw, fail_reason=rsn_pw)
+                    else:
+                        fail_list.append((job_pw.name, rsn_pw))
+                        fail_set.add(job_pw.name)
+                        if on_job_done:
+                            on_job_done(job_pw.name, False, el_pw, rc_pw)
+                    _emit_failed_worker_log_tail(job_pw.name, lp_pw, rsn_pw, max_lines=failed_log_tail_lines)
+                if running_cnt.get(dev_pw, 0) == 0:
+                    lock_coord.release_card(dev_pw)
+
             # 1. Reap completed futures
             for fut in [f for f in list(inflight) if f.done()]:
                 meta = inflight.pop(fut)
@@ -1173,7 +1308,15 @@ def run_batch(
                     running_cnt[dev] = max(0, running_cnt.get(dev, 0) - 1)
                     if running_cnt[dev] == 0:
                         running_models[dev].clear()
-                        lock_coord.release_card(dev)
+                        promoted = (
+                            (dev in prewarming_by_card)
+                            and (not nogo_applied_run)
+                            and (not st.get("deadline_stopped"))
+                            and (not st.get("disk_full"))
+                            and _promote_prewarm_job(dev)
+                        )
+                        if not promoted:
+                            lock_coord.release_card(dev)
                 if job.group:
                     running_groups[job.group] = max(0, running_groups.get(job.group, 0) - 1)
 
@@ -1207,6 +1350,7 @@ def run_batch(
                             os.remove(fp_clean)
                         except OSError:
                             pass
+                cleanup_prewarm_files(meta.get("gate_path"), meta.get("ready_path"))
                 if meta.get("worker_tmpdir"):
                     shutil.rmtree(meta["worker_tmpdir"], ignore_errors=True)
                 watchdog.clear_worker(job.name)
@@ -1361,6 +1505,7 @@ def run_batch(
             lock_coord.check_incoming_preemptions(inflight)
             if pending and watchdog.deadline_reached():
                 st["deadline_stopped"] = True
+                _abort_all_prewarms()
                 for nm in list(pending):
                     _mark_pending_skipped(nm)
 
@@ -1375,6 +1520,7 @@ def run_batch(
                             pass
                 if d_res.abort_triggered:
                     st["disk_full"] = True
+                    _abort_all_prewarms()
                     if disk_notify:
                         try:
                             notify.send(f"{d_res.message}; aborting {len(pending)} pending jobs.", title="velarun disk full")
@@ -1577,6 +1723,51 @@ def run_batch(
                     if admitted_now > 0:
                         starve_since = None
 
+                    # 6b-tail. Cross-Model Tail-Overlap Zero-VRAM Pre-Warm Barrier
+                    if enable_tail_prewarm and runner is None and pending:
+                        rem_pw_cands = [
+                            c for c in cands
+                            if c["name"] in pending and is_job_prewarm_capable(by_name[c["name"]])
+                        ]
+                        if rem_pw_cands:
+                            rem_pw_cands.sort(key=lambda c: (-float(c["prio_w"]), str(c["name"])))
+                            active_snap_pw = monitor.active_jobs()
+                            for dev_pw in card_ids:
+                                if not rem_pw_cands:
+                                    break
+                                if running_cnt.get(dev_pw, 0) <= 0 or dev_pw in prewarming_by_card:
+                                    continue
+                                card_recs = [
+                                    rec for rec in active_snap_pw.values() if int(rec.get("gpu", -1)) == dev_pw
+                                ]
+                                if not is_card_in_tail(card_recs, tail_lead_s=prewarm_lead_s):
+                                    continue
+                                chosen_pw = None
+                                for cand_pw in rem_pw_cands:
+                                    j_pw = by_name[cand_pw["name"]]
+                                    if j_pw.group and j_pw.group in g_caps and running_groups.get(j_pw.group, 0) >= g_caps[j_pw.group]:
+                                        continue
+                                    if ram_rem is not None and ram_rem < max(4.0, float(j_pw.host_ram_gb)):
+                                        continue
+                                    chosen_pw = cand_pw
+                                    break
+                                if chosen_pw is None:
+                                    continue
+                                rem_pw_cands.remove(chosen_pw)
+                                nm_pw = chosen_pw["name"]
+                                j_pw = by_name[nm_pw]
+                                opt_pw = chosen_pw["opts"][0]
+                                pending.remove(nm_pw)
+                                _submit_job(j_pw, dev_pw, opt_pw["variant"], float(opt_pw["cost"]), prewarm_mode=True)
+                                st["tail_prewarms"] = int(st.get("tail_prewarms", 0)) + 1
+                                print(
+                                    runlog.paint(
+                                        f"[vr-par][PREWARM] gpu{dev_pw} tail -> CPU/IO prewarming '{nm_pw}' (0 VRAM)",
+                                        "cyan",
+                                    ),
+                                    flush=True,
+                                )
+
             # 6c. Deadlock / starvation escape
             if pending and not inflight and not ready_names:
                 if starve_since is None:
@@ -1604,15 +1795,24 @@ def run_batch(
                 )
                 last_hb_log = time.monotonic()
 
-            if pending or inflight:
+            # Promote any idle prewarmer if card emptied before promotion
+            for dev_pw in list(prewarming_by_card.keys()):
+                if running_cnt.get(dev_pw, 0) == 0 and not nogo_applied_run and not st.get("deadline_stopped") and not st.get("disk_full"):
+                    _promote_prewarm_job(dev_pw)
+
+            if pending or inflight or prewarming_by_card:
                 wait_s = max(0.01, float(admit_retry_s))
-                if inflight:
-                    futures_wait(list(inflight), timeout=wait_s, return_when=FIRST_COMPLETED)
+                wait_futs = list(inflight) + [m["fut"] for m in prewarming_by_card.values()]
+                if wait_futs:
+                    futures_wait(wait_futs, timeout=wait_s, return_when=FIRST_COMPLETED)
                 else:
                     time.sleep(wait_s)
     finally:
+        _abort_all_prewarms()
         monitor.stop()
         pool.shutdown(wait=True)
+        for _m_pw in list(prewarming_by_card.values()):
+            cleanup_prewarm_files(_m_pw.get("gate_path"), _m_pw.get("ready_path"))
         lock_coord.cleanup_all()
 
     wall_s = round(time.monotonic() - t_batch0, 2)
@@ -1737,7 +1937,8 @@ class Scheduler:
             ram_growth_alert_gb=opts.ram_growth_alert_gb, isolate_worker_tmpdir=opts.isolate_worker_tmpdir,
             max_taint_recycles=opts.max_taint_recycles, min_job_gb=opts.min_job_gb, peak_margin=opts.peak_margin,
             max_per_card=opts.max_per_card, max_same_model_per_card=opts.max_same_model_per_card,
-            coalesce_resident=opts.coalesce_resident, oom_retries=opts.oom_retries, retry_backoff_s=opts.retry_backoff_s,
+            coalesce_resident=opts.coalesce_resident, enable_tail_prewarm=opts.enable_tail_prewarm,
+            prewarm_lead_s=opts.prewarm_lead_s, oom_retries=opts.oom_retries, retry_backoff_s=opts.retry_backoff_s,
             admit_retry_s=opts.admit_retry_s, sample_s=opts.sample_s, heartbeat_s=opts.heartbeat_s,
             step_timeout_s=opts.step_timeout_s, eta_overrun_ratio=opts.eta_overrun_ratio,
             profile_path=prof_path, perf_path=perf_path, attrs=attrs, group_caps=opts.group_caps,
@@ -1794,6 +1995,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ram-reserve-gb", type=float, default=0.0)
     ap.add_argument("--max-per-card", type=int, default=0)
     ap.add_argument("--max-same-model-per-card", type=int, default=2, help="Max concurrent same-model black-box processes per card (0=unlimited)")
+    ap.add_argument("--no-tail-prewarm", action="store_true", help="Disable zero-VRAM tail-overlap prewarming for next model")
+    ap.add_argument("--prewarm-lead-s", type=float, default=60.0, help="Tail ETA window (s) to trigger next-model CPU/IO prewarm")
     ap.add_argument("--cpu-cap", type=int, default=0)
     ap.add_argument("--group-cap", action="append", default=[], help="Group cap 'name=N' (repeatable)")
     ap.add_argument("--oom-retries", type=int, default=2)
@@ -1830,6 +2033,7 @@ def main(argv: list[str] | None = None) -> int:
         eta_overrun_ratio=args.eta_overrun_ratio, budget_ratio=args.budget_ratio,
         reserve_gb=args.reserve_gb, ram_reserve_gb=args.ram_reserve_gb, max_per_card=args.max_per_card,
         max_same_model_per_card=args.max_same_model_per_card,
+        enable_tail_prewarm=not args.no_tail_prewarm, prewarm_lead_s=args.prewarm_lead_s,
         cpu_cap=args.cpu_cap, group_caps=_parse_group_caps(args.group_cap), oom_retries=args.oom_retries,
         disk_warn_gb=args.disk_warn_gb, disk_abort_gb=args.disk_abort_gb, total_vram_gb=args.vram_gb,
         gpu_override=gpu_ov, flash_evict_policy=args.flash_evict_policy, max_eval_bs=args.max_eval_bs,

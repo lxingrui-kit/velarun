@@ -17,7 +17,8 @@ Supported 4th-column `;`-separated attributes:
     group=<name>                   Resource group tag (for per-group caps / reporting / NO-GO scope).
     resident_group=<model_id>      Model/resident group tag for 1-process zero-copy weight sharing.
     entry=<pkg.mod:func>           Python task entrypoint for native Scheduler resident coalescing.
-    loader=<pkg.mod:func>          Optional model loader for `entry=` jobs (defaults to HF auto loader).
+    stream_entry=<pkg.mod:func>    Python builder returning `StreamTaskSpec` for zero-tail fused continuous batching.
+    loader=<pkg.mod:func>          Optional model loader for `entry=` / `stream_entry=` jobs (defaults to HF auto loader).
     mpc=<int>                      Per-card concurrency cap override for this job (0=unlimited).
     nogo_scope=run|group|job       Default scope if this job emits a dynamic NO-GO signal (rc=87).
 """
@@ -42,6 +43,7 @@ _KNOWN_ATTRS = frozenset({
     "group",
     "resident_group",
     "entry",
+    "stream_entry",
     "loader",
     "mpc",
     "nogo_scope",
@@ -125,6 +127,7 @@ class Job:
     group: str = ""
     resident_group: str = ""
     entry: str = ""
+    stream_entry: str = ""
     payload: dict[str, Any] = field(default_factory=dict)
     loader: str = ""
     mpc: int | None = None
@@ -159,6 +162,8 @@ class Job:
             d["resident_group"] = self.resident_group
         if self.entry and "entry" not in d:
             d["entry"] = self.entry
+        if self.stream_entry and "stream_entry" not in d:
+            d["stream_entry"] = self.stream_entry
         if self.loader and "loader" not in d:
             d["loader"] = self.loader
         if self.mpc is not None and "mpc" not in d:
@@ -191,6 +196,8 @@ class Job:
             parts.append("resident_group=" + self.resident_group)
         if self.entry:
             parts.append("entry=" + self.entry)
+        if self.stream_entry:
+            parts.append("stream_entry=" + self.stream_entry)
         if self.loader:
             parts.append("loader=" + self.loader)
         if self.mpc is not None:
@@ -201,7 +208,7 @@ class Job:
 
     def to_tsv_line(self) -> str:
         attr_str = self.format_attrs()
-        cols = [self.name, f"{float(self.vram_gb):g}", self.cmd or ("-" if self.entry else "")]
+        cols = [self.name, f"{float(self.vram_gb):g}", self.cmd or ("-" if (self.entry or self.stream_entry) else "")]
         if attr_str:
             cols.append(attr_str)
         return "\t".join(cols)
@@ -217,10 +224,12 @@ class Manifest:
             self.add(job)
 
     def add(self, job: Job) -> None:
-        if not job.name or (not job.cmd and not job.entry):
-            raise ManifestError(f"Job name and either cmd or entry must be non-empty: {job!r}")
+        if not job.name or (not job.cmd and not job.entry and not job.stream_entry):
+            raise ManifestError(f"Job name and one of cmd/entry/stream_entry must be non-empty: {job!r}")
         if job.entry and ":" not in str(job.entry):
             raise ManifestError(f"Job {job.name!r} entry must be 'module:func', got {job.entry!r}")
+        if job.stream_entry and ":" not in str(job.stream_entry):
+            raise ManifestError(f"Job {job.name!r} stream_entry must be 'module:func', got {job.stream_entry!r}")
         if job.loader and ":" not in str(job.loader):
             raise ManifestError(f"Job {job.name!r} loader must be 'module:func', got {job.loader!r}")
         if job.name in self._by_name:
@@ -293,6 +302,7 @@ class Manifest:
                 group = ""
                 resident_group = ""
                 entry_spec = ""
+                stream_entry_spec = ""
                 loader_spec = ""
                 mpc: int | None = None
                 nogo_scope = ""
@@ -368,6 +378,13 @@ class Manifest:
                                 )
                             entry_spec = val_str
                             gate[k] = val_str
+                        elif k == "stream_entry":
+                            if ":" not in val_str:
+                                raise ManifestError(
+                                    f"{path}:{ln} stream_entry= must be 'module:func': {v[:40]!r}"
+                                )
+                            stream_entry_spec = val_str
+                            gate[k] = val_str
                         elif k == "loader":
                             if ":" not in val_str:
                                 raise ManifestError(
@@ -400,10 +417,10 @@ class Manifest:
                                 f"{path}:{ln} column 2 must be numeric VRAM GiB: {parts[1][:40]!r}"
                             ) from exc
                     cmd = parts[2].strip()
-                    if entry_spec and cmd == "-":
+                    if (entry_spec or stream_entry_spec) and cmd == "-":
                         cmd = ""
 
-                if not name or (not cmd and not entry_spec):
+                if not name or (not cmd and not entry_spec and not stream_entry_spec):
                     raise ManifestError(f"{path}:{ln} empty job name or command/entry: {line[:80]}")
                 if vram < 0 or (vram <= 0 and not cpu_flag):
                     raise ManifestError(
@@ -430,6 +447,7 @@ class Manifest:
                         group=group,
                         resident_group=resident_group,
                         entry=entry_spec,
+                        stream_entry=stream_entry_spec,
                         loader=loader_spec,
                         mpc=mpc,
                         nogo_scope=nogo_scope,

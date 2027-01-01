@@ -13,6 +13,7 @@ Eliminates boilerplate so every eval script gets:
 """
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import gc
 import inspect
 import json
@@ -984,3 +985,398 @@ def run_celeris_resumable_eval(
         phase=phase,
         **resumable_kwargs,
     )
+
+
+@dataclass
+class StreamTaskSpec:
+    """Declarative benchmark stream spec for zero-tail cross-benchmark slot-filling (`run_celeris_fused_stream`).
+
+    Multiple `StreamTaskSpec`s sharing a resident model run in ONE continuous `Celeris.generate()`
+    batching stream: when Task A enters its tail (`remaining < bs`), Task B's items immediately
+    backfill the exact same Full CUDA Graph slots while each task maintains independent item-level
+    `*.partial.jsonl` resume and finalizes its own `target_json_path` the instant its last item finishes.
+    """
+
+    name: str
+    items: Sequence[Any]
+    target_json_path: str | os.PathLike[str]
+    prompt_fn: Callable[[Any], Any]
+    score_fn: Callable[..., dict[str, Any]]
+    config_sig: str
+    id_field: str = "id"
+    id_fn: Callable[[Any], str] | None = None
+    max_new_tokens: int = 256
+    prefill_group: str | None = None
+    prefill_fn: Callable[[Any], Any] | None = None
+    prefill_batch_fn: Callable[[list[Any]], list[Any]] | None = None
+    prepare_fn: Callable[[Any], Any] | None = None
+    finalize_fn: Callable[[dict[str, dict[str, Any]]], dict[str, Any]] | None = None
+    skip_special_tokens: bool = True
+    is_complete_fn: Callable[[dict[str, Any]], bool] | None = None
+    extra_decode_kwargs: dict[str, Any] = field(default_factory=dict)
+
+
+def _score_fn_wants_three(fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(fn)
+        pos_params = [
+            p
+            for p in sig.parameters.values()
+            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+        ]
+        has_varargs = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
+        return has_varargs or len(pos_params) >= 3
+    except (TypeError, ValueError):
+        return False
+
+
+def _estimate_prompt_len_fast(raw_prompt: Any) -> int:
+    if isinstance(raw_prompt, dict):
+        if raw_prompt.get("prompt_len") is not None:
+            try:
+                return int(raw_prompt["prompt_len"])
+            except (TypeError, ValueError):
+                pass
+        for k in ("prompt_ids", "input_ids"):
+            v = raw_prompt.get(k)
+            if v is not None:
+                return int(v.shape[-1]) if hasattr(v, "shape") else len(v)
+        p = raw_prompt.get("prompt")
+        if isinstance(p, str):
+            return len(p) // 4
+    if isinstance(raw_prompt, str):
+        return len(raw_prompt) // 4
+    if isinstance(raw_prompt, (list, tuple)):
+        return len(raw_prompt)
+    return 0
+
+
+def run_celeris_fused_stream(
+    tasks: Sequence[StreamTaskSpec],
+    *,
+    model: Any = None,
+    tokenizer: Any | None = None,
+    engine: Any | None = None,
+    batch_ctl: Any | None = None,
+    phase: str = "fused_stream",
+    initial_batch_size: int = 8,
+    min_batch_size: int = 1,
+    max_batch_size: int = 0,
+    decode_kwargs: dict[str, Any] | None = None,
+    celeris_kwargs: dict[str, Any] | None = None,
+    item_resume: bool = True,
+    partial_heartbeat: bool = True,
+    heartbeat_interval_s: float | None = None,
+    heartbeat_push_fn: Callable[[Path], Any] | None = None,
+    fsync_interval_s: float = 5.0,
+    fsync_batch_n: int = 256,
+    check_deadline: bool = True,
+    clean_console: bool = True,
+) -> dict[str, dict[str, Any]]:
+    """Run multiple same-model benchmarks in ONE continuous batching stream to eliminate tail waste.
+
+    - Each `StreamTaskSpec` preserves independent `config_sig` item-level `*.partial.jsonl` resume.
+    - Pending items are queued in `(task_idx, prompt_len)` order with per-item `max_new_tokens` and
+      `prefill_group` so as soon as Task `i` enters its tail (`remaining < cur_bs`), Task `i+1`
+      immediately backfills idle slots in the exact same CUDA Graph batch.
+    - Each task finalizes its own `target_json_path` and cleans up its `.partial.jsonl` the exact
+      moment its final item completes — while subsequent tasks keep the GPU at 100%.
+    """
+    from velarun.worker.batch_client import EvalBatchClient, verify_scheduler_handshake
+    from velarun.worker.runtime import DEADLINE_EXIT_CODE, check_session_deadline
+
+    if clean_console:
+        term.install_clean_console()
+
+    task_list = list(tasks)
+    if not task_list:
+        return {}
+
+    summaries: dict[str, dict[str, Any]] = {}
+    task_states: list[dict[str, Any]] = []
+    fused_prompts: list[dict[str, Any]] = []
+    item_meta: list[tuple[int, int, str, Any]] = []  # (state_idx, orig_idx, key_id, raw_item)
+
+    for task in task_list:
+        all_items = list(task.items)
+        keyed: list[tuple[str, Any]] = [
+            (str(task.id_fn(it)) if task.id_fn is not None else _default_item_id(it, i, task.id_field), it)
+            for i, it in enumerate(all_items)
+        ]
+        valid_keys = {k for k, _ in keyed}
+        done_map: dict[str, dict[str, Any]] = {}
+        compact_complete: dict[str, Any] | None = None
+
+        if item_resume:
+            prev_done, compact_complete = _load_completed_json_state(
+                task.target_json_path,
+                config_sig=task.config_sig,
+                n_expected=len(all_items),
+                id_field=task.id_field,
+                valid_keys=valid_keys,
+                is_complete_fn=task.is_complete_fn,
+            )
+            if prev_done:
+                done_map.update(prev_done)
+            loaded = load_partial_records(
+                task.target_json_path,
+                config_sig=task.config_sig,
+                id_field=task.id_field,
+                valid_keys=valid_keys,
+            )
+            assert isinstance(loaded, dict)
+            done_map.update(loaded)
+
+        if compact_complete is not None and not done_map and len(all_items) > 0:
+            term.ok("resume", f"fused[{task.name}] already complete via compact summary — skipping")
+            summaries[task.name] = compact_complete
+            continue
+
+        pending_pairs = [(i, k, it) for i, (k, it) in enumerate(keyed) if k not in done_map]
+        if not pending_pairs:
+            if task.finalize_fn is not None:
+                s_doc = task.finalize_fn(done_map)
+                if isinstance(s_doc, dict):
+                    s_doc.setdefault("config_sig", task.config_sig)
+                    s_doc.setdefault("n_done", len(done_map))
+            else:
+                ordered = [done_map[k] for k, _ in keyed if k in done_map]
+                s_doc = {
+                    "phase": task.name,
+                    "config_sig": task.config_sig,
+                    "n_total": len(all_items),
+                    "n_done": len(ordered),
+                    "records": ordered,
+                }
+            atomic_write_json(str(task.target_json_path), s_doc)
+            if item_resume:
+                cleanup_partial(task.target_json_path)
+            summaries[task.name] = s_doc
+            continue
+
+        st_idx = len(task_states)
+        psess = (
+            PartialAppendSession(
+                task.target_json_path,
+                config_sig=task.config_sig,
+                fsync=True,
+                fsync_interval_s=fsync_interval_s,
+                fsync_batch_n=fsync_batch_n,
+            )
+            if item_resume
+            else None
+        )
+        hb_thr: PartialHeartbeatThread | None = None
+        if partial_heartbeat and item_resume:
+            hb_thr = PartialHeartbeatThread(
+                task.target_json_path,
+                interval_s=heartbeat_interval_s,
+                push_fn=heartbeat_push_fn,
+                flush_sync_fn=(psess.flush_sync if psess is not None else None),
+            )
+            hb_thr.start()
+
+        task_states.append({
+            "task": task,
+            "all_items": all_items,
+            "keyed": keyed,
+            "done_map": done_map,
+            "partial_sess": psess,
+            "hb": hb_thr,
+            "wants_three": _score_fn_wants_three(task.score_fn),
+            "finalized": False,
+        })
+
+        for orig_i, k_id, raw_it in pending_pairs:
+            p_raw = task.prompt_fn(raw_it)
+            if isinstance(p_raw, dict):
+                p_dict = dict(p_raw)
+            elif isinstance(p_raw, str):
+                p_dict = {"prompt": p_raw}
+            else:
+                p_dict = {"prompt_ids": list(p_raw)}
+            p_dict["_vr_stream_task"] = st_idx
+            p_dict["_vr_stream_idx"] = len(fused_prompts)
+            p_dict.setdefault("max_new_tokens", int(task.max_new_tokens))
+            p_dict.setdefault("prefill_group", task.prefill_group or task.name)
+            p_dict["_vr_len_est"] = _estimate_prompt_len_fast(p_dict)
+            fused_prompts.append(p_dict)
+            item_meta.append((st_idx, orig_i, k_id, raw_it))
+
+    if not fused_prompts:
+        return summaries
+
+    if len(fused_prompts) > 1:
+        verify_scheduler_handshake(require_eval_ctrl=False, context=f"run_celeris_fused_stream({phase})")
+
+    total_fused = len(fused_prompts)
+    finished_fused = [0]
+    t0_fused = time.monotonic()
+    last_hb_ts = [0.0]
+    lock = threading.Lock()
+    _emit_resumable_step_hb(phase, 0, total_fused, t0_fused, 0)
+
+    def _finalize_task_state(st: dict[str, Any], *, partial_ok: bool = False) -> None:
+        if st["finalized"]:
+            return
+        st["finalized"] = True
+        task: StreamTaskSpec = st["task"]
+        if st["partial_sess"] is not None:
+            st["partial_sess"].close()
+            st["partial_sess"] = None
+        if st["hb"] is not None:
+            st["hb"].stop(final_flush=True)
+            st["hb"] = None
+        done_map = st["done_map"]
+        all_items = st["all_items"]
+        if task.finalize_fn is not None:
+            summary = task.finalize_fn(done_map)
+            if isinstance(summary, dict):
+                summary.setdefault("config_sig", task.config_sig)
+                summary.setdefault("n_done", len(done_map))
+        else:
+            ordered = [done_map[k] for k, _ in st["keyed"] if k in done_map]
+            summary = {
+                "phase": task.name,
+                "config_sig": task.config_sig,
+                "n_total": len(all_items),
+                "n_done": len(ordered),
+                "records": ordered,
+            }
+        is_inc = len(done_map) < len(all_items)
+        if is_inc and not partial_ok and isinstance(summary, dict):
+            summary.setdefault("incomplete", True)
+            summary.setdefault("n_missing", len(all_items) - len(done_map))
+        atomic_write_json(str(task.target_json_path), summary)
+        if item_resume and not is_inc:
+            cleanup_partial(task.target_json_path)
+        summaries[task.name] = summary
+
+    any_custom_pf = any(
+        (st["task"].prefill_fn is not None or st["task"].prefill_batch_fn is not None)
+        for st in task_states
+    )
+    any_prepare = any(st["task"].prepare_fn is not None for st in task_states)
+
+    def _make_dispatch_prefill_batch(eng_ref: Any) -> Callable[[list[Any]], list[Any]] | None:
+        if not any_custom_pf:
+            return None
+
+        def _dispatch_batch(batch_entries: list[Any]) -> list[Any]:
+            out: list[Any] = [None] * len(batch_entries)
+            by_task: dict[int, list[tuple[int, Any]]] = {}
+            for pos, e in enumerate(batch_entries):
+                t_i = int(e.get("_vr_stream_task", 0)) if isinstance(e, dict) else 0
+                by_task.setdefault(t_i, []).append((pos, e))
+            for t_i, pairs in by_task.items():
+                tk: StreamTaskSpec = task_states[t_i]["task"]
+                sub_e = [e for _, e in pairs]
+                if tk.prefill_batch_fn is not None:
+                    slots = tk.prefill_batch_fn(sub_e)
+                elif tk.prefill_fn is not None:
+                    slots = [tk.prefill_fn(e) for e in sub_e]
+                elif hasattr(eng_ref, "prefill_batch"):
+                    slots = eng_ref.prefill_batch(sub_e)
+                else:
+                    raise RuntimeError(
+                        f"StreamTaskSpec {tk.name!r} has no prefill_fn while sibling task uses custom prefill "
+                        "and engine lacks `.prefill_batch(...)`"
+                    )
+                for (pos, _), sl in zip(pairs, slots):
+                    out[pos] = sl
+            return out
+
+        return _dispatch_batch
+
+    def _dispatch_prepare(entry: Any) -> Any:
+        if isinstance(entry, dict) and "_vr_stream_task" in entry:
+            t_i = int(entry["_vr_stream_task"])
+            pfn = task_states[t_i]["task"].prepare_fn
+            if pfn is not None:
+                res = pfn(entry)
+                if isinstance(res, dict):
+                    res.setdefault("_vr_stream_task", t_i)
+                    res.setdefault("_vr_stream_idx", entry.get("_vr_stream_idx"))
+                return res
+        return entry
+
+    def _on_finish(slot: Any) -> None:
+        idx = int(getattr(slot, "item_key", 0))
+        st_idx, _orig_i, k_id, raw_item = item_meta[idx]
+        st = task_states[st_idx]
+        tk: StreamTaskSpec = st["task"]
+        gen_ids = getattr(slot, "gen_ids", None)
+        if tokenizer is not None and gen_ids is not None:
+            text = tokenizer.decode(gen_ids, skip_special_tokens=tk.skip_special_tokens)
+        else:
+            text = str(getattr(slot, "text", ""))
+        if st["wants_three"]:
+            rec = dict(tk.score_fn(raw_item, text, slot))
+        else:
+            out_val = text if (tokenizer is not None or hasattr(slot, "text")) else slot
+            rec = dict(tk.score_fn(raw_item, out_val))
+        rec.setdefault(tk.id_field, k_id)
+        if st["partial_sess"] is not None:
+            st["partial_sess"].append(rec)
+        with lock:
+            st["done_map"][str(rec[tk.id_field])] = rec
+            finished_fused[0] += 1
+            cur_f = finished_fused[0]
+            task_done_now = len(st["done_map"]) >= len(st["all_items"])
+            now_m = time.monotonic()
+            if cur_f == total_fused or cur_f == 1 or (now_m - last_hb_ts[0]) >= 5.0:
+                last_hb_ts[0] = now_m
+                _emit_resumable_step_hb(phase, cur_f, total_fused, t0_fused, 0)
+        if task_done_now:
+            _finalize_task_state(st)
+        if check_deadline and check_session_deadline(phase=phase, done=finished_fused[0], total=total_fused):
+            sys.exit(DEADLINE_EXIT_CODE)
+
+    ctl = batch_ctl
+    if ctl is None and engine is None:
+        ctl = EvalBatchClient(
+            initial_batch_size,
+            min_batch_size=min_batch_size,
+            max_batch_size=max_batch_size,
+            tag=f"[{phase}]",
+        )
+
+    gen_kw = dict(decode_kwargs or {})
+    max_nt_global = max(int(st["task"].max_new_tokens) for st in task_states)
+    gen_kw.setdefault("max_new_tokens", max_nt_global)
+    gen_kw.setdefault("phase", phase)
+    gen_kw["on_finish"] = _on_finish
+    gen_kw.setdefault(
+        "queue_sort_key",
+        lambda entry: (
+            int(entry.get("_vr_stream_task", 0)) if isinstance(entry, dict) else 0,
+            int(entry.get("_vr_len_est", 0)) if isinstance(entry, dict) else 0,
+        ),
+    )
+    if any_prepare and "prepare_fn" not in gen_kw:
+        gen_kw["prepare_fn"] = _dispatch_prepare
+
+    try:
+        if engine is not None:
+            pf_disp = _make_dispatch_prefill_batch(engine)
+            if pf_disp is not None:
+                gen_kw["prefill_batch_fn"] = pf_disp
+            engine.generate(fused_prompts, **gen_kw)
+        else:
+            from celeris import Celeris  # type: ignore[import-not-found]
+
+            ckw = dict(celeris_kwargs or {})
+            if tokenizer is not None:
+                ckw.setdefault("tokenizer", tokenizer)
+            if ctl is not None:
+                ckw["batch_ctl"] = ctl
+            with Celeris(model, **ckw) as eng:
+                pf_disp = _make_dispatch_prefill_batch(eng)
+                if pf_disp is not None:
+                    gen_kw["prefill_batch_fn"] = pf_disp
+                eng.generate(fused_prompts, **gen_kw)
+    finally:
+        for st in task_states:
+            _finalize_task_state(st)
+
+    return summaries
