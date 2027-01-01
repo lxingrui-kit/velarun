@@ -46,33 +46,76 @@ _LIBC_MALLOC_TRIM: Any = None
 _LIBC_MALLOC_TRIM_PROBED: bool = False
 
 
-def trim_host_heap() -> bool:
-    """Ask Linux `glibc` (`malloc_trim(0)`) to return freed heap pages immediately to the OS.
+_WIN_HEAPMIN: Any = None
+_WIN_HEAPMIN_PROBED = False
 
-    Prevents fragmented multi-GB CPU tensor/cache frees (e.g. 1-2 MiB recurrent state caches
-    caught under glibc's dynamic 32 MiB `M_MMAP_THRESHOLD` ratchet) from staying permanently
-    pinned in process RSS across tasks or model switches. Safe no-op on non-Linux platforms.
+
+def trim_host_heap(*, trim_working_set: bool = True) -> bool:
+    """Return freed Host RAM pages to the OS on BOTH Linux (`malloc_trim`) and Windows (`_heapmin` + WS trim) + PyArrow pool.
+
+    Prevents fragmented multi-GB CPU tensor/dataset/cache frees from staying permanently pinned
+    in process RSS / Working Set across tasks, waves, or model switches.
     """
-    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED
-    if not sys.platform.startswith("linux"):
-        return False
-    if not _LIBC_MALLOC_TRIM_PROBED:
-        _LIBC_MALLOC_TRIM_PROBED = True
+    global _LIBC_MALLOC_TRIM, _LIBC_MALLOC_TRIM_PROBED, _WIN_HEAPMIN, _WIN_HEAPMIN_PROBED
+    trimmed = False
+    pa = sys.modules.get("pyarrow")
+    if pa is not None:
         try:
-            libc = ctypes.CDLL("libc.so.6")
-            fn = getattr(libc, "malloc_trim", None)
-            if fn is not None:
-                fn.argtypes = [ctypes.c_size_t]
-                fn.restype = ctypes.c_int
-                _LIBC_MALLOC_TRIM = fn
+            pool_fn = getattr(pa, "default_memory_pool", None)
+            if callable(pool_fn):
+                pool_fn().release_unused()
+                trimmed = True
         except Exception:
-            _LIBC_MALLOC_TRIM = None
-    if _LIBC_MALLOC_TRIM is None:
-        return False
-    try:
-        return bool(_LIBC_MALLOC_TRIM(0))
-    except Exception:
-        return False
+            pass
+    if sys.platform.startswith("linux"):
+        if not _LIBC_MALLOC_TRIM_PROBED:
+            _LIBC_MALLOC_TRIM_PROBED = True
+            try:
+                libc = ctypes.CDLL("libc.so.6")
+                fn = getattr(libc, "malloc_trim", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_size_t]
+                    fn.restype = ctypes.c_int
+                    _LIBC_MALLOC_TRIM = fn
+            except Exception:
+                _LIBC_MALLOC_TRIM = None
+        if _LIBC_MALLOC_TRIM is not None:
+            try:
+                if _LIBC_MALLOC_TRIM(0):
+                    trimmed = True
+            except Exception:
+                pass
+        return trimmed
+    if os.name == "nt":
+        if not _WIN_HEAPMIN_PROBED:
+            _WIN_HEAPMIN_PROBED = True
+            for dll_name in ("ucrtbase", "msvcrt"):
+                try:
+                    crt = ctypes.CDLL(dll_name)
+                    fn = getattr(crt, "_heapmin", None)
+                    if fn is not None:
+                        fn.restype = ctypes.c_int
+                        _WIN_HEAPMIN = fn
+                        break
+                except Exception:
+                    continue
+        if _WIN_HEAPMIN is not None:
+            try:
+                if _WIN_HEAPMIN() == 0:
+                    trimmed = True
+            except Exception:
+                pass
+        if trim_working_set:
+            try:
+                k32 = ctypes.windll.kernel32
+                h_proc = k32.GetCurrentProcess()
+                sz_neg1 = ctypes.c_size_t(-1)
+                if k32.SetProcessWorkingSetSize(h_proc, sz_neg1, sz_neg1):
+                    trimmed = True
+            except Exception:
+                pass
+        return trimmed
+    return trimmed
 
 
 from velarun.sys.hw import process_rss_gb
@@ -565,10 +608,17 @@ def load_causal_lm_safe(
         if device is not None
         else torch.device("cuda" if torch.cuda.is_available() else "cpu")
     )
+    _early_lock_key: str | None = None
     if dev.type == "cuda":
+        from velarun.host.gpu_lock import acquire_early_gpu_lock
         from velarun.worker.batch_client import verify_scheduler_handshake
 
         verify_scheduler_handshake(require_eval_ctrl=False, device=dev, context="load_causal_lm_safe")
+        # Acquire machine-wide exclusive GPU lock BEFORE touching CUDA / WDDM guard / reading weights
+        # so queued processes stay at 0 VRAM & minimal RAM instead of colliding during weight load!
+        _ek, _is_new = acquire_early_gpu_lock(dev, owner="velarun.load_model", label=str(model_id)[:80])
+        if _is_new:
+            _early_lock_key = _ek
         if os.name == "nt":
             enforce_wddm_vram_guard(dev)
 
@@ -610,13 +660,23 @@ def load_causal_lm_safe(
             _loader_cls = _HFMamba2ForCausalLM
         except Exception:
             _loader_cls = AutoModelForCausalLM
-    model = load_with_native_preferred(_loader_cls.from_pretrained, load_source, **kw)
-    if "device_map" not in kw:
-        model = model.to(dev)
-    model.eval()
-    if freeze:
-        for p in model.parameters():
-            p.requires_grad_(False)
+    try:
+        model = load_with_native_preferred(_loader_cls.from_pretrained, load_source, **kw)
+        if "device_map" not in kw:
+            model = model.to(dev)
+        model.eval()
+        if freeze:
+            for p in model.parameters():
+                p.requires_grad_(False)
+    except BaseException:
+        if _early_lock_key is not None:
+            try:
+                from velarun.host.gpu_lock import release_unclaimed_early_gpu_lock
+
+                release_unclaimed_early_gpu_lock(_early_lock_key)
+            except Exception:
+                pass
+        raise
     if install_triton_kernels and dev.type == "cuda":
         try:
             from celeris.triton_conv1d import (  # type: ignore[import-not-found]
@@ -722,7 +782,12 @@ def clear_cuda(
     if should_trim:
         trim_host_heap()
     torch = _import_torch()
-    if torch is not None and torch.cuda.is_available():
+    _cuda_inited = (
+        bool(getattr(torch.cuda, "is_initialized", lambda: True)())
+        if (torch is not None and hasattr(torch, "cuda"))
+        else False
+    )
+    if torch is not None and torch.cuda.is_available() and _cuda_inited:
         if release_workspaces:
             try:
                 torch.cuda.synchronize()
@@ -753,6 +818,14 @@ def clear_cuda(
                     ipc_collect()
                 except Exception:
                     pass
+        try:
+            _chk_dev = device if (device is not None and getattr(device, "type", "") == "cuda") else 0
+            if int(torch.cuda.memory_allocated(_chk_dev)) < 64 * 1024 * 1024:
+                from velarun.host.gpu_lock import release_unclaimed_early_gpu_lock
+
+                release_unclaimed_early_gpu_lock(_chk_dev)
+        except Exception:
+            pass
         if reset_peak and device is not None and getattr(device, "type", "") == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
 
