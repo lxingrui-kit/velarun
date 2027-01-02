@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 from velarun.scheduler.manifest import Job, Variant
 from velarun.scheduler.process_runner import (
+    DETERMINISTIC_CODE_BUG_EXCS,
     FLASH_EVICT_EXIT_CODE,
     RAM_PRESSURE_RECYCLE_EXIT_CODE,
     TAINTED_RECYCLE_EXIT_CODE,
@@ -15,6 +16,7 @@ from velarun.scheduler.process_runner import (
     is_model_load_oom_log,
     is_oom_log,
     is_resident_isolated_failure_log,
+    normalize_fail_fast_mode,
     parse_oom_gb,
 )
 
@@ -79,8 +81,31 @@ class JobRetryState:
         retry_backoff_s: float,
         max_taint_recycles: int,
         flash_evict_policy: str,
+        fail_fast: str | None = "deterministic",
     ) -> RetryDecision:
         """Pure state transition for a failed worker execution (`rc=88/89/86/137`/CUDA OOM/error)."""
+        ff_mode = normalize_fail_fast_mode(fail_fast)
+
+        def _terminal_fail(
+            reason: str,
+            *,
+            learned_vram_gb: float | None = None,
+            stat_key: str = "",
+            log_msg: str = "",
+            log_color: str = "",
+            log_stderr: bool = False,
+            is_code_bug: bool = False,
+        ) -> RetryDecision:
+            should_abort = (ff_mode == "all") or (ff_mode == "deterministic" and is_code_bug)
+            return RetryDecision(
+                action="abort_all" if should_abort else "fail",
+                reason=reason,
+                learned_vram_gb=learned_vram_gb,
+                stat_key=stat_key,
+                log_msg=log_msg,
+                log_color=log_color,
+                log_stderr=log_stderr,
+            )
         # A0. Zero-Trust worker recycle (rc=88 tainted isolation / rc=89 Host-RAM watchdog)
         if rc in (TAINTED_RECYCLE_EXIT_CODE, RAM_PRESSURE_RECYCLE_EXIT_CODE):
             cur_recycles = self.taint_recycles.get(job.name, 0)
@@ -95,9 +120,8 @@ class JobRetryState:
                     self.ram_zero_progress_recycles[job.name] = 0
                 self.ram_last_progress_sig[job.name] = cur_sig
                 if self.ram_zero_progress_recycles[job.name] >= 2:
-                    return RetryDecision(
-                        action="fail",
-                        reason=(
+                    return _terminal_fail(
+                        (
                             f"Host-RAM watchdog aborted after {self.ram_zero_progress_recycles[job.name]} "
                             f"consecutive zero-progress recycles (progress={cur_sig})"
                         ),
@@ -116,10 +140,7 @@ class JobRetryState:
                     ),
                     log_color="yellow",
                 )
-            return RetryDecision(
-                action="fail",
-                reason=f"exceeded max_taint_recycles={max_taint_recycles} (last rc={rc})",
-            )
+            return _terminal_fail(f"exceeded max_taint_recycles={max_taint_recycles} (last rc={rc})")
 
         # A. FlashAttention eviction guard (rc=86)
         if rc == FLASH_EVICT_EXIT_CODE:
@@ -149,9 +170,8 @@ class JobRetryState:
                     self.oom_attempts[job.name] = self.oom_attempts.get(job.name, 0) + 1
                     job.exclusive = True
                     return RetryDecision(action="requeue", backoff_s=float(retry_backoff_s), stat_key="oom_events")
-                return RetryDecision(
-                    action="fail",
-                    reason="CUDA OOM during model load (not batch-size OOM)",
+                return _terminal_fail(
+                    "CUDA OOM during model load (not batch-size OOM)",
                     stat_key="oom_events",
                     log_msg=(
                         f"[vr-par] Skipping batch-size OOM downshift for {job.name}: "
@@ -177,22 +197,21 @@ class JobRetryState:
                     learned_vram_gb=learned,
                     stat_key="oom_events",
                 )
-            return RetryDecision(
-                action="fail",
-                reason=f"CUDA OOM after {self.oom_attempts.get(job.name, 0) + 1} attempts",
+            return _terminal_fail(
+                f"CUDA OOM after {self.oom_attempts.get(job.name, 0) + 1} attempts",
                 learned_vram_gb=learned,
                 stat_key="oom_events",
             )
 
-        # D. Deterministic non-retryable failure (fast fail)
+        # D. Deterministic non-retryable failure (fast fail + optional global abort_all on code bugs)
         det_exc = None if missing_done else is_deterministic_nonretryable_log(tail)
         if det_exc is not None:
-            return RetryDecision(
-                action="fail",
-                reason=f"deterministic {det_exc} (rc={rc})",
+            return _terminal_fail(
+                f"deterministic {det_exc} (rc={rc})",
                 log_msg=f"[vr-par] Skipping retry for {job.name}: deterministic {det_exc} (rc={rc})",
                 log_color="orange_red",
                 log_stderr=True,
+                is_code_bug=(det_exc in DETERMINISTIC_CODE_BUG_EXCS),
             )
 
         # E. Generic transient failure (1 retry)
@@ -201,7 +220,7 @@ class JobRetryState:
             return RetryDecision(action="requeue", backoff_s=float(retry_backoff_s))
 
         reason = f"missing done files {missing_done}" if missing_done else f"exit rc={rc}"
-        return RetryDecision(action="fail", reason=reason)
+        return _terminal_fail(reason)
 
 
 __all__ = [

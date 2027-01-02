@@ -898,6 +898,9 @@ def _run_spec(spec_path: str) -> int:
         return int(exc.code)
 
     skipped_done.extend(summary.skipped)
+    for ab_nm in summary.aborted:
+        if ab_nm not in skipped_upstream:
+            skipped_upstream.append(ab_nm)
     for k, v in summary.failed.items():
         failed_map.setdefault(k, v)
     _write_report(

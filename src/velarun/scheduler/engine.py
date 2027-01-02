@@ -77,6 +77,7 @@ from velarun.scheduler.process_runner import (
     is_model_load_oom_log,
     is_oom_log,
     is_resident_isolated_failure_log,
+    normalize_fail_fast_mode,
     parse_oom_gb,
     run_one,
 )
@@ -160,6 +161,7 @@ class SchedOptions:
     enable_autoprof: bool = False
     enable_warm_state: bool = False
     flash_evict_policy: str = "retry_solo"
+    fail_fast: str | None = None  # None -> VR_FAIL_FAST env or default "deterministic" ("deterministic"|"all"|"off")
     start_gap_s: float = 0.0
     starvation_timeout_s: float = 600.0
     max_eval_bs: int = 0
@@ -188,6 +190,9 @@ class RunResult:
     nogo_triggered: bool = False
     nogo: dict[str, Any] | None = None
     nogo_jobs: list[str] = field(default_factory=list)
+    fail_fast_triggered: bool = False
+    fail_fast_reason: str = ""
+    fail_fast_job: str = ""
     wall_s: float = 0.0
     rc: int = 0
     stats: dict[str, Any] = field(default_factory=dict)
@@ -513,6 +518,7 @@ def run_batch(
     enable_autoprof: bool = False,
     enable_warm_state: bool = False,
     flash_evict_policy: str = "retry_solo",
+    fail_fast: str | None = None,
     start_gap_s: float = 0.0,
     starvation_timeout_s: float = 600.0,
     max_eval_bs: int = 0,
@@ -545,6 +551,10 @@ def run_batch(
         ("nogo", None),
         ("nogo_jobs", []),
         ("nogo_groups", []),
+        ("fail_fast_mode", ""),
+        ("fail_fast_triggered", False),
+        ("fail_fast_reason", ""),
+        ("fail_fast_job", ""),
         ("oom_events", 0),
         ("hot_upshifts", 0),
         ("taint_recycles", 0),
@@ -557,6 +567,9 @@ def run_batch(
         ("tail_prewarms", 0),
     ):
         st.setdefault(k, default)
+
+    eff_fail_fast = normalize_fail_fast_mode(fail_fast)
+    st["fail_fast_mode"] = eff_fail_fast
 
     nogo_signal_path = os.path.join(log_dir, ".vr_nogo.json")
     nogo_verdict_path = os.path.join(log_dir, "nogo_verdict.json")
@@ -1117,6 +1130,7 @@ def run_batch(
             env.setdefault("VR_WARM_MAX_ACTIVE_TOKENS", str(warm_max_tokens[var.profile_key]))
         if warm_bs_override is not None:
             env["VR_WARM_EVAL_BS"] = str(int(warm_bs_override))
+        env["VR_FAIL_FAST"] = eff_fail_fast
         gate_path: str | None = None
         ready_path: str | None = None
         if prewarm_mode and (not job.cpu) and runner is None:
@@ -1311,6 +1325,7 @@ def run_batch(
                         promoted = (
                             (dev in prewarming_by_card)
                             and (not nogo_applied_run)
+                            and (not st.get("fail_fast_triggered"))
                             and (not st.get("deadline_stopped"))
                             and (not st.get("disk_full"))
                             and _promote_prewarm_job(dev)
@@ -1378,6 +1393,19 @@ def run_batch(
                         st["skipped"].append(job.name)
                     if on_job_done:
                         on_job_done(job.name, False, elapsed_s, NOGO_EXIT_CODE)
+                    continue
+
+                if meta.get("fail_fast_cancelled"):
+                    if job.name in coalesce_res.groups_by_synth:
+                        for m_nm in coalesce_res.groups_by_synth[job.name].member_names:
+                            if m_nm not in done_set and m_nm not in fail_set and m_nm not in skipped_set:
+                                skipped_set.add(m_nm)
+                                st["skipped"].append(m_nm)
+                    elif job.name not in skipped_set:
+                        skipped_set.add(job.name)
+                        st["skipped"].append(job.name)
+                    if on_job_done:
+                        on_job_done(job.name, False, elapsed_s, rc)
                     continue
 
                 if rc == NOGO_EXIT_CODE:
@@ -1456,6 +1484,7 @@ def run_batch(
                     variants_count=len(variants_by_job.get(job.name, ())),
                     oom_retries=oom_retries, retry_backoff_s=retry_backoff_s,
                     max_taint_recycles=max_taint_recycles, flash_evict_policy=flash_evict_policy,
+                    fail_fast=eff_fail_fast,
                 )
                 if dec.stat_key:
                     st[dec.stat_key] = int(st.get(dec.stat_key, 0)) + 1
@@ -1482,8 +1511,26 @@ def run_batch(
                         if on_job_done:
                             on_job_done(job.name, False, elapsed_s, rc)
                     _emit_failed_worker_log_tail(job.name, log_path, dec.reason, max_lines=failed_log_tail_lines)
+                    st["fail_fast_triggered"] = True
+                    if not st.get("fail_fast_reason"):
+                        st["fail_fast_reason"] = dec.reason
+                        st["fail_fast_job"] = job.name
+                    _abort_all_prewarms()
+                    n_pend_skip = len(pending)
                     for rem_nm in list(pending):
                         _mark_pending_skipped(rem_nm)
+                    n_inf_cancel = 0
+                    for m_inf in inflight.values():
+                        if not m_inf.get("fail_fast_cancelled") and not m_inf.get("nogo_cancelled"):
+                            m_inf["fail_fast_cancelled"] = True
+                            m_inf["cancel_event"].set()
+                            n_inf_cancel += 1
+                    if n_pend_skip > 0 or n_inf_cancel > 0:
+                        ff_msg = (
+                            f"[vr-par][FAIL-FAST] Aborting remaining {n_pend_skip} pending / {n_inf_cancel} inflight "
+                            f"job(s) after {job.name}: {dec.reason} (opt-out: --no-fail-fast / fail_fast='off')"
+                        )
+                        print(runlog.paint(ff_msg, "bold_red"), file=sys.stderr, flush=True)
                 else:
                     if job.name in coalesce_res.groups_by_synth:
                         _expand_coalesced_outcome(
@@ -1797,7 +1844,7 @@ def run_batch(
 
             # Promote any idle prewarmer if card emptied before promotion
             for dev_pw in list(prewarming_by_card.keys()):
-                if running_cnt.get(dev_pw, 0) == 0 and not nogo_applied_run and not st.get("deadline_stopped") and not st.get("disk_full"):
+                if running_cnt.get(dev_pw, 0) == 0 and not nogo_applied_run and not st.get("fail_fast_triggered") and not st.get("deadline_stopped") and not st.get("disk_full"):
                     _promote_prewarm_job(dev_pw)
 
             if pending or inflight or prewarming_by_card:
@@ -1835,6 +1882,10 @@ def run_batch(
                     "nogo_triggered": bool(st.get("nogo_triggered")),
                     "nogo": st.get("nogo"),
                     "nogo_jobs": list(st.get("nogo_jobs") or []),
+                    "fail_fast_mode": str(st.get("fail_fast_mode") or ""),
+                    "fail_fast_triggered": bool(st.get("fail_fast_triggered")),
+                    "fail_fast_reason": str(st.get("fail_fast_reason") or ""),
+                    "fail_fast_job": str(st.get("fail_fast_job") or ""),
                 },
                 indent=1,
             )
@@ -1945,7 +1996,7 @@ class Scheduler:
             gpu_ids=g_ids, gpu_name=g_name, cpu_cap=opts.cpu_cap, workdir=self.workdir,
             plugin=self.plugin, run_id=run_id, enable_hot_eval_bs=opts.enable_hot_eval_bs,
             enable_autoprof=opts.enable_autoprof, enable_warm_state=opts.enable_warm_state,
-            flash_evict_policy=opts.flash_evict_policy, start_gap_s=opts.start_gap_s,
+            flash_evict_policy=opts.flash_evict_policy, fail_fast=opts.fail_fast, start_gap_s=opts.start_gap_s,
             starvation_timeout_s=opts.starvation_timeout_s, max_eval_bs=opts.max_eval_bs,
             allow_multilane_upshift=opts.allow_multilane_upshift, enable_rollout=opts.enable_rollout,
             write_failed_json=opts.write_failed_json, exclusive_gpu_lock=opts.exclusive_gpu_lock,
@@ -1960,7 +2011,11 @@ class Scheduler:
             done=done, fails=fails, skipped=list(st.get("skipped") or []),
             disk_full=bool(st.get("disk_full")), deadline_stopped=bool(st.get("deadline_stopped")),
             nogo_triggered=bool(st.get("nogo_triggered")), nogo=st.get("nogo"),
-            nogo_jobs=list(st.get("nogo_jobs") or []), wall_s=float(st.get("wall_s") or 0.0), rc=rc, stats=st,
+            nogo_jobs=list(st.get("nogo_jobs") or []),
+            fail_fast_triggered=bool(st.get("fail_fast_triggered")),
+            fail_fast_reason=str(st.get("fail_fast_reason") or ""),
+            fail_fast_job=str(st.get("fail_fast_job") or ""),
+            wall_s=float(st.get("wall_s") or 0.0), rc=rc, stats=st,
         )
 
 
@@ -2005,6 +2060,30 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--vram-gb", type=float, default=None, help="Override total VRAM per GPU (GiB)")
     ap.add_argument("--devices", default="", help="Comma-separated GPU device indices (e.g. '0,1')")
     ap.add_argument("--flash-evict-policy", choices=("retry_solo", "abort"), default="retry_solo")
+    ff_grp = ap.add_mutually_exclusive_group()
+    ff_grp.add_argument(
+        "--fail-fast-deterministic",
+        dest="fail_fast",
+        action="store_const",
+        const="deterministic",
+        help="Abort remaining pending/inflight jobs on deterministic Python code/import/bypass errors (DEFAULT)",
+    )
+    ff_grp.add_argument(
+        "--fail-fast",
+        dest="fail_fast",
+        action="store_const",
+        const="all",
+        help="Abort remaining pending/inflight jobs on ANY permanent job failure",
+    )
+    ff_grp.add_argument(
+        "--no-fail-fast",
+        "--keep-going",
+        dest="fail_fast",
+        action="store_const",
+        const="off",
+        help="Disable global fail-fast; continue independent jobs even after deterministic code errors",
+    )
+    ap.set_defaults(fail_fast=None)
     ap.add_argument("--max-eval-bs", type=int, default=0, help="Explicit cap on dynamic eval batch size (0=uncapped)")
     ap.add_argument("--start-gap", type=float, default=0.0, help="Stagger seconds between launches on same GPU")
     ap.add_argument("--allow-multilane-upshift", action="store_true")
@@ -2036,7 +2115,7 @@ def main(argv: list[str] | None = None) -> int:
         enable_tail_prewarm=not args.no_tail_prewarm, prewarm_lead_s=args.prewarm_lead_s,
         cpu_cap=args.cpu_cap, group_caps=_parse_group_caps(args.group_cap), oom_retries=args.oom_retries,
         disk_warn_gb=args.disk_warn_gb, disk_abort_gb=args.disk_abort_gb, total_vram_gb=args.vram_gb,
-        gpu_override=gpu_ov, flash_evict_policy=args.flash_evict_policy, max_eval_bs=args.max_eval_bs,
+        gpu_override=gpu_ov, flash_evict_policy=args.flash_evict_policy, fail_fast=args.fail_fast, max_eval_bs=args.max_eval_bs,
         start_gap_s=args.start_gap, allow_multilane_upshift=args.allow_multilane_upshift,
         enable_rollout=not args.no_rollout, no_gpu_probe=args.no_gpu_probe, no_cpu_probe=args.no_cpu_probe,
         no_ram_probe=args.no_ram_probe, enable_hot_eval_bs=not args.no_hot_eval_bs,

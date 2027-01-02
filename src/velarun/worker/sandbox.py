@@ -118,6 +118,9 @@ class ScopedPatchGroup:
         self._records.append((obj, attr, had_own, orig_own))
         return prev_val
 
+    # Convenient pytest-compatible alias (`scope.patches.setattr(obj, attr, value)` == `.patch(...)`)
+    setattr = patch
+
     def wrap(self, obj: Any, attr: str, wrapper_factory: Callable[[Any], Any]) -> Any:
         """Fetch current `obj.<attr>`, build `wrapper_factory(orig)`, and install cycle-free."""
         had_own, orig_own = _object_has_own_attr(obj, attr)

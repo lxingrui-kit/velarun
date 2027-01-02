@@ -41,6 +41,32 @@ _DETERMINISTIC_NONRETRYABLE_PAT = re.compile(
     r"(VelarunBypassError|CelerisBypassError|GPUExclusiveLockTimeoutError|ModuleNotFoundError|ImportError|"
     r"SyntaxError|IndentationError|NameError|TypeError|AttributeError|UnboundLocalError)\s*:"
 )
+# Subset of deterministic failures that are guaranteed code/import/contract bugs (NOT transient lock
+# contention like GPUExclusiveLockTimeoutError), eligible to trip global `--fail-fast-deterministic`.
+DETERMINISTIC_CODE_BUG_EXCS: frozenset[str] = frozenset({
+    "VelarunBypassError",
+    "CelerisBypassError",
+    "ModuleNotFoundError",
+    "ImportError",
+    "SyntaxError",
+    "IndentationError",
+    "NameError",
+    "TypeError",
+    "AttributeError",
+    "UnboundLocalError",
+})
+
+
+def normalize_fail_fast_mode(mode: str | None = None) -> str:
+    """Resolve `fail_fast` policy (`'deterministic'` | `'all'` | `'off'`), honoring `VR_FAIL_FAST` env."""
+    raw = str(mode if mode is not None else os.environ.get("VR_FAIL_FAST", "deterministic")).strip().lower()
+    if raw in ("0", "false", "no", "off", "none", "keep_going", "keep-going"):
+        return "off"
+    if raw in ("1", "true", "yes", "all", "any", "strict"):
+        return "all"
+    if raw in ("deterministic", "det", "code", "code_bug", ""):
+        return "deterministic"
+    raise ValueError(f"Unsupported fail_fast mode={mode!r}; expected 'deterministic', 'all', or 'off'")
 _OOM_INUSE_RE = re.compile(r"Process(?:\s+\d+)?\s+has\s+([0-9.]+)\s*(GiB|MiB)\s+memory in use", re.IGNORECASE)
 _OOM_ALLOC_RE = re.compile(r"([0-9.]+)\s*(GiB|MiB)\s+already allocated", re.IGNORECASE)
 _OOM_TRIED_RE = re.compile(r"Tried to allocate\s+([0-9.]+)\s*(GiB|MiB)", re.IGNORECASE)

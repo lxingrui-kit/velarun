@@ -347,6 +347,7 @@ class ResidentChainSummary:
 
     completed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
+    aborted: list[str] = field(default_factory=list)
     failed: dict[str, str] = field(default_factory=dict)
     hot_switches: int = 0
     model_loads: int = 0
@@ -363,6 +364,7 @@ class ResidentChainSummary:
         return {
             "completed": list(self.completed),
             "skipped": list(self.skipped),
+            "aborted": list(self.aborted),
             "failed": dict(self.failed),
             "hot_switches": int(self.hot_switches),
             "model_loads": int(self.model_loads),
@@ -426,6 +428,7 @@ class ResidentChainRunner:
         model_resolver: Callable[..., str] | None = None,
         can_prefetch_model_fn: Callable[..., tuple[bool, str, dict[str, Any] | None]] | None = None,
         isolate_errors: bool = True,
+        fail_fast: str | None = None,
         clear_cuda_between_tasks: bool = True,
         record_autoprof: bool = True,
         detach_model_storage_on_unload: bool = True,
@@ -446,6 +449,7 @@ class ResidentChainRunner:
         self.model_resolver = model_resolver
         self.can_prefetch_model_fn = can_prefetch_model_fn
         self.isolate_errors = bool(isolate_errors)
+        self.fail_fast = fail_fast
         self.clear_cuda_between_tasks = bool(clear_cuda_between_tasks)
         self.record_autoprof = bool(record_autoprof)
         self.detach_model_storage_on_unload = bool(detach_model_storage_on_unload)
@@ -682,6 +686,7 @@ class ResidentChainRunner:
         steady_vram_gb: float | None = None
         steady_rss_gb: float | None = None
         completed: list[str] = []
+        aborted: list[str] = []
         failed: dict[str, str] = {}
         task_telemetry: list[dict[str, Any]] = []
         audit_reports: list[dict[str, Any]] = []
@@ -717,6 +722,7 @@ class ResidentChainRunner:
                 pf_res = None
                 did_hot_switch = False
                 task_failed = False
+                fail_fast_abort = False
                 next_task = pending[idx] if idx < len(pending) else None
                 next_same_model = next_task is not None and next_task.model_id == task.model_id
                 sb_snap = None
@@ -809,11 +815,28 @@ class ResidentChainRunner:
                     _clear_exception_frames(exc)
                     if self.on_task_error is not None:
                         self.on_task_error(task, exc, tb_str)
+                    exc_type_name = type(exc).__name__
                     del exc
-                    _atomic_print(
-                        f"{self.log_prefix}[ERROR] Isolated failure in task={task.name}: {err_repr} "
-                        f"— continuing remaining tasks!\n{tb_str}"
+                    from velarun.scheduler.process_runner import (
+                        DETERMINISTIC_CODE_BUG_EXCS,
+                        normalize_fail_fast_mode,
                     )
+
+                    eff_ff = normalize_fail_fast_mode(self.fail_fast)
+                    should_ff = (eff_ff == "all") or (
+                        eff_ff == "deterministic" and exc_type_name in DETERMINISTIC_CODE_BUG_EXCS
+                    )
+                    if should_ff:
+                        fail_fast_abort = True
+                        _atomic_print(
+                            f"{self.log_prefix}[ERROR][FAIL-FAST] Deterministic/fatal failure in task={task.name}: "
+                            f"{err_repr} -> aborting remaining resident tasks!\n{tb_str}"
+                        )
+                    else:
+                        _atomic_print(
+                            f"{self.log_prefix}[ERROR] Isolated failure in task={task.name}: {err_repr} "
+                            f"— continuing remaining tasks!\n{tb_str}"
+                        )
                 finally:
                     if cur_ctx is not None:
                         cur_ctx.current_assets.clear()
@@ -895,6 +918,16 @@ class ResidentChainRunner:
 
                 if tainted_exit_exc is not None:
                     raise tainted_exit_exc
+                if fail_fast_abort:
+                    for rem_t in pending[idx:]:
+                        if (
+                            rem_t.name not in aborted
+                            and rem_t.name not in skipped
+                            and rem_t.name not in completed
+                            and rem_t.name not in failed
+                        ):
+                            aborted.append(rem_t.name)
+                    break
         finally:
             pf_stats = prefetcher.stats()
             if self.record_autoprof:
@@ -933,6 +966,7 @@ class ResidentChainRunner:
         return ResidentChainSummary(
             completed=completed,
             skipped=skipped,
+            aborted=aborted,
             failed=failed,
             hot_switches=hot_switches,
             model_loads=model_loads,
